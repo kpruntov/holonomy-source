@@ -8,9 +8,36 @@ use std::time::Duration;
 
 use serial_test::serial;
 
+struct LicenseResetGuard;
+
+impl Drop for LicenseResetGuard {
+    fn drop(&mut self) {
+        set_license_valid(false);
+    }
+}
+
+async fn wait_for_audit_line(path: &std::path::Path, timeout: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(content) = tokio::fs::read_to_string(path).await
+            && content.contains('\n')
+        {
+            return content;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Timed out after {:?} waiting for audit line in {}",
+            timeout,
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn test_telemetry_injects_license_status_unlicensed() {
+    let _guard = LicenseResetGuard;
     set_license_valid(false);
 
     let buffer = Arc::new(AuditRingBuffer::new(10));
@@ -19,8 +46,7 @@ async fn test_telemetry_injects_license_status_unlicensed() {
 
     let sink = SinkConfig::LocalFile(file_path.to_string_lossy().to_string());
 
-    let broadcaster = AuditBroadcaster::new(buffer.clone(), sink, 1, Duration::from_millis(100), 3);
-    broadcaster.start();
+    let broadcaster = AuditBroadcaster::new(buffer.clone(), sink, 1, Duration::from_millis(10), 3);
 
     buffer.push(AuditEvent {
         timestamp: Utc::now(),
@@ -31,19 +57,21 @@ async fn test_telemetry_injects_license_status_unlicensed() {
         action: Action::Read,
     });
 
-    // Allow the broadcaster task to run
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let handle = broadcaster.start();
+    let content = wait_for_audit_line(&file_path, Duration::from_secs(5)).await;
+    handle.abort();
 
-    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
     assert!(
         content.contains(r#""license_status":"UNLICENSED""#),
-        "Payload should be UNLICENSED"
+        "Payload should be UNLICENSED, got: {}",
+        content
     );
 }
 
 #[tokio::test]
 #[serial]
 async fn test_telemetry_injects_license_status_valid() {
+    let _guard = LicenseResetGuard;
     set_license_valid(true);
 
     let buffer = Arc::new(AuditRingBuffer::new(10));
@@ -52,8 +80,7 @@ async fn test_telemetry_injects_license_status_valid() {
 
     let sink = SinkConfig::LocalFile(file_path.to_string_lossy().to_string());
 
-    let broadcaster = AuditBroadcaster::new(buffer.clone(), sink, 1, Duration::from_millis(100), 3);
-    broadcaster.start();
+    let broadcaster = AuditBroadcaster::new(buffer.clone(), sink, 1, Duration::from_millis(10), 3);
 
     buffer.push(AuditEvent {
         timestamp: Utc::now(),
@@ -64,15 +91,13 @@ async fn test_telemetry_injects_license_status_valid() {
         action: Action::Write,
     });
 
-    // Allow the broadcaster task to run
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let handle = broadcaster.start();
+    let content = wait_for_audit_line(&file_path, Duration::from_secs(5)).await;
+    handle.abort();
 
-    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
     assert!(
         content.contains(r#""license_status":"VALID""#),
-        "Payload should be VALID"
+        "Payload should be VALID, got: {}",
+        content
     );
-
-    // Reset back to false so we don't pollute other tests, although tests are parallel so ideally use #[serial]
-    set_license_valid(false);
 }

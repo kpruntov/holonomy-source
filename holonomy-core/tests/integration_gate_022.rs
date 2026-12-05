@@ -169,8 +169,14 @@ async fn verify_integration_gate_022_admin_telemetry() {
         write_result.err().unwrap()
     );
 
-    // Wait briefly for the broadcaster to pick up and dispatch the event
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Poll until the broadcaster dispatches the webhook event (avoids fixed-sleep CI races)
+    let webhook_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !mock_webhook.matched_async().await {
+        if tokio::time::Instant::now() >= webhook_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     // Verify webhook received the audit event
     mock_webhook.assert_async().await;

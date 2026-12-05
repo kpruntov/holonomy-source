@@ -106,6 +106,8 @@ impl AuditBroadcaster {
                                 file.write_all(format!("{}\n", body_json).as_bytes()).await
                             {
                                 eprintln!("Failed to write to local audit file: {}", e);
+                            } else if let Err(e) = file.flush().await {
+                                eprintln!("Failed to flush local audit file: {}", e);
                             }
                         }
                         Err(e) => {

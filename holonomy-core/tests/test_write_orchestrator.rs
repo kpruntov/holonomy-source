@@ -221,8 +221,14 @@ async fn test_multipart_drop_guard_aborts_via_mock_s3() {
     );
     drop(tx);
 
-    // Yield briefly so the background abort task spawned by MultipartUploadGuard::drop finishes
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    // Poll until the background abort task spawned by MultipartUploadGuard::drop completes
+    let abort_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !abort_mock.matched_async().await {
+        if tokio::time::Instant::now() >= abort_deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 
     create_mock.assert_async().await;
     part_mock.assert_async().await;
