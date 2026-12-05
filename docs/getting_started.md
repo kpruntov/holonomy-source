@@ -1,21 +1,20 @@
-# 2. Getting Started & Installation
+# Getting Started & Installation
 
-## 2.1. System Requirements
-Holonomy is designed to run anywhere you can run Python, without requiring users to compile Rust code themselves. 
+## System Requirements
+Holonomy runs anywhere you can run Python, with precompiled wheels for primary platforms and source distribution (`sdist`) fallback elsewhere.
 
-**Supported Operating Systems:**
+**Supported Platforms (Prebuilt Wheels):**
 
-- Linux (x86_64, aarch64)
-- macOS (Intel, Apple Silicon / ARM64)
-- Windows (AMD64)
+- Linux (`x86_64`)
+- macOS (`x86_64`, Apple Silicon / `aarch64`)
+- Windows (`x86_64` / `AMD64`)
 
 **Supported Environments:**
 
-- Python 3.10+ 
-- Rust compilation toolchain is **not** required for end-users, as Holonomy is distributed via PyPI as pre-compiled `maturin` wheels.
+- Python 3.8+ (`requires-python >= 3.8`). Prebuilt wheels currently target CPython 3.14; installing on other Python versions or architectures (such as Linux `aarch64`) builds from the source distribution and requires a Rust toolchain.
 - Dependencies: Requires `pyarrow` for in-memory FFI handoffs.
 
-## 2.2. Installation Guide
+## Installation Guide
 Because Holonomy bundles its Rust-compiled `core` and its standalone `cli` directly into the Python wheel, installation is completely unified. 
 
 **Using `pip`:**
@@ -38,17 +37,18 @@ python -c "import holonomy; print('Holonomy successfully loaded')"
 holonomy --help
 ```
 
-## 2.3. Zero-Config Local Dev Mode
+## Local Dev Mode
 
-If you simply install Holonomy and execute a script without configuring anything, the SDK automatically falls back to **Local Dev Mode**. It makes the following assumptions:
+To run Holonomy locally without cloud infrastructure, explicitly configure **Local Dev Mode** using `holonomy.init(kms_provider="mock", policy_bucket="local", identity_provider="mock")` (or the equivalent `HOLONOMY_*` environment variables). Note that omitting `policy_bucket` fails closed with an error rather than silently falling back:
 
-- **KMS Endpoint:** Defaults to an internal **Local Mock KMS** that encrypts/decrypts using a local RAM session key.
-- **Policy Storage:** Defaults to checking the local `./` directory. For a frictionless Developer Experience (DX), any raw YAML/JSON policies found here are automatically cryptographically signed in-memory using an ephemeral keypair during engine startup. This ensures the Engine's strict signature verification logic remains active and identical to production, while allowing you to simply write plain-text rules locally. If no policies exist, it permits local execution.
-- **Audit Logs:** Defaults to writing events locally to `~/.holonomy/audit.log` instead of streaming them to a SaaS control plane.
+- **KMS Provider (`mock`):** Uses an internal **Local Mock KMS** that wraps/unwraps DEKs in RAM without contacting AWS, GCP, or Vault.
+- **Policy Storage (`local`):** Reads raw JSON/YAML policies in the current working directory. Any raw policy files loaded in local mode are automatically signed in-memory using an ephemeral keypair during startup so the signature verification path still executes identically.
+- **Identity Provider (`mock`):** Accepts local identity strings (such as `"data-sci-role"`) instead of requiring OIDC/JWKS token verification.
+- **Audit Logs:** Asynchronous audit telemetry activates only when `telemetry.endpoint` (`HOLONOMY_TELEMETRY_ENDPOINT`) is configured.
 
-This allows you to test Parquet Modular Encryption (PME) completely locally without needing AWS, HashiCorp Vault, or S3 credentials. Once you move to production, simply set environment variables (e.g., `HOLONOMY_KMS_ENDPOINT`) and the exact same code securely connects to your real infrastructure!
+This lets you test Parquet Modular Encryption (PME), schema contracts, and masking rules locally without AWS, GCP, Vault, or S3 credentials. Once you move to staging or production, point your configuration cascade at your real KMS, policy bucket, and IdP.
 
-## 2.4. Configuration Reference & 6-Tier Cascade
+## Configuration Reference & 6-Tier Cascade
 
 When you are ready to configure Holonomy for a real environment, you can supply configuration via a **6-Tier Hierarchical Cascade**. This deterministic resolution matrix ensures that infrastructure variables are abstracted away from primary query execution paths, allowing your code to remain 100% portable across environments.
 
@@ -56,7 +56,7 @@ The configuration engine resolves parameters implicitly and exactly once. The ex
 
 1. **Programmatic Overrides:** Arguments explicitly passed into `holonomy.init(...)`.
 2. **Environment Variables:** Standard `HOLONOMY_*` environment variables (e.g., via standard shell exports or `.env` files).
-3. **Project Config:** Reading from `./.holonomy.toml` in the current working directory.
+3. **Project Config:** Reading from `./.holonomy.toml` in the current working directory (crawling upward to find the project config).
 4. **User Config:** Reading from `~/.config/holonomy/config.toml` (or the OS-specific user config directory).
 5. **System Global Config:** Reading from `/etc/holonomy/config.toml` (or the OS-specific system config directory).
 6. **System Fail-Safe Defaults:** Automatic fallbacks (e.g., `cache_ttl_hours = 24`).
@@ -65,42 +65,40 @@ The configuration engine resolves parameters implicitly and exactly once. The ex
 
 It is vital to distinguish between **Configuration** (how Holonomy behaves) and **Credentials** (how Holonomy proves its identity to third-party services).
 
-#### 1. Core Configuration (Engine Settings)
-Variables such as your KMS endpoint, policy bucket URI, storage routing, telemetry target, and IdP definitions belong in the Holonomy configuration cascade. We recommend keeping these in `.holonomy.toml` or `HOLONOMY_*` environment variables.
+#### Core Configuration (Engine Settings)
+Variables such as your KMS provider/key ID, policy bucket URI, storage routing, telemetry target, and IdP definitions belong in the Holonomy configuration cascade. We recommend keeping these in `.holonomy.toml` or `HOLONOMY_*` environment variables.
 
 *Example `.holonomy.toml` structure:*
 ```toml
 [kms]
-provider = "gcp" # Optional, defaults to auto-discovery
-key_id = "projects/.../cryptoKeys/holonomy-kms-test1"
+provider = "gcp" # "aws", "gcp", "vault", or "mock"
+key_id = "projects/<project-id>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>"
 
 [storage]
-endpoint = "https://<your-s3-endpoint>.com"
+endpoint = "https://<account-id>.r2.cloudflarestorage.com"
 region = "auto"
 
 [policy]
-central_bucket = "r2://holonomy-test-policy-bucket"
-public_key = "e67b56a920edf3d693d2a1884ecfcb4b7d1da89e123c7bbed97d53552b9428ec"
+central_bucket = "r2://<your-policy-bucket>"
+public_key = "<64-hex-char-ed25519-public-key>"
 
 [auth]
-jwks_url = "http://localhost:8080/realms/holonomy-test/protocol/openid-connect/certs"
-issuer = "http://localhost:8080/realms/holonomy-test"
+jwks_url = "https://<idp-host>/realms/<realm>/protocol/openid-connect/certs"
+issuer = "https://<idp-host>/realms/<realm>"
 ```
 
-#### 2. Holonomy Authentication Credentials (JWT Identity)
-For Holonomy to prove *your identity* during policy evaluation, it requires an OIDC/JWT token. This is resolved natively by the Holonomy config engine cascade via:
+#### Holonomy Authentication Credentials (JWT Identity)
+For Holonomy to prove *your identity* during policy evaluation, it requires an OIDC/JWT token. This is resolved via:
 
 - `credential_file` config / `HOLONOMY_CREDENTIAL_FILE`: Path to a dynamically rotating token file (ideal for Kubernetes service accounts).
-- Standard Fallbacks: If omitted, Holonomy searches standard identity paths like AWS/Azure Federated tokens or the local `~/.holonomy/credentials` file (which is automatically generated when you use the CLI command `holonomy auth login`).
+- `HOLONOMY_JWT`: Direct token string (useful in CI/headless scripts).
+- Standard Fallbacks: If omitted, Holonomy checks standard identity paths (`AWS_WEB_IDENTITY_TOKEN_FILE`, `AZURE_FEDERATED_TOKEN_FILE`, Kubernetes service account token) and the local `~/.holonomy/credentials` file written by `holonomy auth login`.
 
-#### 3. Third-Party Infrastructure Credentials (AWS/GCP/S3)
-**Holonomy does NOT parse or store third-party infrastructure credentials (like `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, or `GOOGLE_APPLICATION_CREDENTIALS`) in its TOML files.**
-Instead, Holonomy securely delegates infrastructure authentication directly to the native Cloud SDKs (e.g., `aws-config`, `gcp-auth`). 
+#### Third-Party Infrastructure Credentials (AWS/GCP/Vault)
+**Holonomy does NOT parse or store cloud storage access keys (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) in its TOML files.**
+Storage access is delegated directly to the native AWS SDK (`~/.aws/credentials`, environment variables, IAM roles), and GCP/AWS KMS use native cloud credential discovery (ADC / IAM) with optional KMS overrides (`kms.token_file_path` / `kms.credential` for GCP token files or Vault tokens).
 
-- **Cloud Credentials MUST remain in standard environment variables (e.g., loaded via a `.env` file) or native OS config files (e.g., `~/.aws/credentials`).**
-- Do NOT place cloud access keys into `.holonomy.toml`.
-
-## 2.5. Quick-Start Tutorial
+## Quick-Start Tutorial
 
 ### Step 1: Initialization
 
@@ -119,8 +117,8 @@ holonomy.init(
 )
 ```
 
-### Step 1.5: Defining a Local Governance Policy
-Holonomy's core strength is its Decoupled Governance Engine. By default in Local Dev Mode (which we enabled above), Holonomy looks for JSON policies in a `` directory relative to where your script is running. 
+### Local Governance Policy
+Holonomy's core strength is its Decoupled Governance Engine. In Local Dev Mode (`policy_bucket="local"`), Holonomy looks for JSON policies in the current working directory where your script is running. 
 
 Let's create a local policy that tells Holonomy to automatically redact the `email` column for anyone acting as the `data-sci-role`. 
 
@@ -273,7 +271,7 @@ df = pl.from_arrow(stream).filter(pl.col("id") == 1)
 print(df)
 ```
 
-## 2.6. Configuring your Identity Provider (IdP) for the CLI
+## Configuring your Identity Provider (IdP) for the CLI
 
 If you intend to use the interactive `holonomy auth login` command (which implements the OAuth 2.0 Device Authorization Grant - RFC 8628), you must configure your IdP (e.g., Keycloak, Auth0, Okta) as follows:
 

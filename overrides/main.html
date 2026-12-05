@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Holonomy | Column-level encryption and masking for local Python analytics</title>
+    <title>Holonomy | Client-side data minimization for Parquet in Python</title>
     <link href="https://fonts.googleapis.com/css2?family=Oswald:ital,wght@1,500;1,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -357,12 +357,12 @@
         <div class="block header-block">
             <div class="content" style="align-items: center;">
                 <h1>Holonomy</h1>
-                <div class="hero-subtitle">Column-level encryption and masking for local Python analytics</div>
+                <div class="hero-subtitle">Client-side data minimization for Parquet in Python</div>
                 <p class="hero-description">
-                    Holonomy is a data minimisation tool that applies masking and hashing policies on personal data in local compute or containers. Single S3 can be shared across different roles for different processing purposes in Python analytics.
+                    Holonomy is a library for reading and writing encrypted Parquet files with per-role, per-purpose visibility rules. Instead of duplicating tables for every team or routing queries through a proxy, each Python process fetches only the columns KMS allows and masks or filters the rest in memory. KMS is the hard security boundary; in-process masking and telemetry are pragmatic guardrails for trusted teams, not adversarial isolation.
                 </p>
                 <div class="hero-actions">
-                    <a href="{{ base_url }}/1_introduction_and_core_concepts/" class="docs-btn">
+                    <a href="{{ base_url }}/introduction/" class="docs-btn">
                         <span>Read the Documentation &rarr;</span>
                     </a>
                     <div class="install-box">
@@ -420,7 +420,10 @@
             <div class="content" style="align-items: center;">
                 <h2>Pragmatic Guardrails Instead of Enclaves</h2>
                 <p>
-                    Most data leaks aren't malicious — they happen by accident when engineers pull production dumps into local notebooks. Holonomy ensures that authorized analysts and AI agents never accidentally pull raw PII into local memory or logs, helping with GDPR data minimization without slowing your team down.
+                    Most data leaks aren't malicious — they happen by accident when engineers pull production dumps into local notebooks. Holonomy helps prevent authorized analysts and AI agents from accidentally pulling raw PII into local DataFrames or logs, supporting GDPR data minimization without proxy servers. Once KMS unwraps a key, local masking and audit logs are soft controls—not zero-knowledge or enclave isolation.
+                </p>
+                <p style="margin-top: 1rem;">
+                    <a href="{{ base_url }}/trust_boundaries/" style="color: var(--bg-flax); font-weight: 700; text-decoration: underline;">Read the Security &amp; Trust Boundaries &rarr;</a>
                 </p>
             </div>
         </div>
@@ -439,16 +442,16 @@
             <div class="content">
                 <h3>Pseudonymization That Doesn't Break JOINs</h3>
                 <p>
-                    Replacing emails or user IDs with NULL ruins cohort analysis. Holonomy’s in-memory deterministic SHA-256 hashing hides raw PII from data scientists while preserving primary-to-foreign key relationships across tables.
+                    Replacing emails or user IDs with NULL ruins cohort analysis. Holonomy’s in-memory deterministic salted SHA-256 hashing hides raw PII from data scientists while preserving primary-to-foreign key relationships across tables.
                 </p>
             </div>
         </div>
 
         <div class="block benefit-3">
             <div class="content">
-                <h3>Zero Infrastructure to Maintain</h3>
+                <h3>No Extra Servers to Deploy</h3>
                 <p>
-                    No proxy servers, no Java clusters, no vendor lock-in. Holonomy runs 100% in-process inside your existing Jupyter notebooks, Airflow workers, or Kubernetes jobs with &lt;5% memory-copy overhead. You keep full ownership of your S3 buckets and cloud KMS keys.
+                    No proxy servers, no Java clusters, no vendor lock-in. Holonomy runs in-process inside your existing Jupyter notebooks, Airflow workers, or Kubernetes jobs, passing native Arrow data to Python while you keep full ownership of your S3 buckets, KMS keys, and IdP.
                 </p>
             </div>
         </div>
@@ -456,20 +459,20 @@
         <!-- LICENSING & CONTACT FOOTER -->
         <div class="block licensing-block" style="margin-top: 1rem;">
             <div class="content" style="align-items: center; text-align: center;">
-                <h2>Early Adopter Licensing</h2>
+                <h2>Licensing</h2>
                 <p style="max-width: 900px; margin: 0 auto 1.5rem auto; font-size: 1.25rem;">
-                    Holonomy is currently in its final stages of development. The source code is made available under the <a href="https://github.com/kpruntov/holonomy-source/blob/main/LICENSE" style="color: var(--lapis); font-weight: 600;">Business Source License (BSL 1.1)</a>.
+                    Holonomy is licensed under the <a href="https://github.com/kpruntov/holonomy-source/blob/main/LICENSE" style="color: var(--lapis); font-weight: 600;">Business Source License (BSL 1.1)</a> and converts to MIT on <strong>January 1, 2029</strong>.
                 </p>
                 <p style="max-width: 900px; margin: 0 auto 1.5rem auto; font-size: 1.15rem;">
-                    Although Holonomy requires a commercial license for production use, we are currently offering Early Adopter licenses completely free of charge, valid for full production use until <strong>June 1, 2027</strong>.
+                    Our Additional Use Grant permits free use for development, testing, and internal production on unlimited nodes. Commercial licensing is available for third-party hosted services, embedding, or commercial support.
                 </p>
                 <p style="font-size: 1.4rem; font-family: 'Oswald', sans-serif; font-style: italic; margin-top: 1rem;">
-                    Reach out for early access keys and inquiries: <br>
+                    Commercial inquiries &amp; support: <br>
                     <a href="mailto:license@holonomy.eu" style="color: var(--coral); text-decoration: none; font-size: 2rem; display: inline-block; margin-top: 0.5rem;">license@holonomy.eu</a>
                 </p>
 
                 <div style="margin-top: 3rem; font-size: 0.9rem; font-family: monospace; color: #64748B;">
-                    &copy; 2026 Kirill Pruntov. All rights reserved.
+                    &copy; 2026 Kirill Pruntov &middot; <a href="https://github.com/kpruntov/holonomy-source" style="color: var(--lapis); font-weight: 600;">GitHub</a> &middot; <a href="{{ base_url }}/trust_boundaries/" style="color: var(--lapis); font-weight: 600;">Trust Boundaries</a>
                 </div>
             </div>
         </div>

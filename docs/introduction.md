@@ -1,14 +1,16 @@
-# 1. Introduction & Core Concepts
+# Introduction & Core Concepts
 
-## 1.1. What is Holonomy?
-Holonomy is a high-performance, in-process Privacy Shield specifically designed for analytical engines like DuckDB, Polars, and Pandas. It solves a critical tension in modern data engineering: how to process highly sensitive data without losing the performance of zero-copy vectorized engines.
+## What is Holonomy?
+Holonomy is a library for reading and writing encrypted Parquet files with per-role, per-purpose visibility rules. Instead of duplicating tables for every team or routing queries through a proxy, each Python process fetches only the columns KMS allows and masks or filters the rest in memory.
 
-**The Client-Side Encryption, Zero-Copy Philosophy:**
+KMS is the hard security boundary; in-process masking and telemetry are pragmatic guardrails for trusted teams, not adversarial isolation against a compromised local machine.
 
-- **Client-Side Encryption**: All cryptographic operations occur strictly within your local CPU context. Your plaintext data and your decrypted Data Encryption Keys (DEKs) never leave your environment. Holonomy leverages Key Management Systems (KMS) strictly for "Envelope Encryption" (unwrapping encrypted keys), meaning the KMS provider never sees your actual data.
-- **Zero-Copy**: Instead of decrypting data to disk or into standard Python memory (which requires expensive serialization), Holonomy decrypts data directly into native **Apache Arrow** memory buffers. This allows tools like Polars and DuckDB to execute relational queries against the decrypted data natively via Arrow FFI (Foreign Function Interface), minimizing memory overhead.
+**Client-Side Encryption with Arrow Zero-Copy:**
 
-## 1.2. The Core Architecture
+- **Client-Side Encryption**: All cryptographic operations occur inside your Python process. Plaintext data is never sent to your KMS provider—KMS is used only for "Envelope Encryption" (wrapping and unwrapping Data Encryption Keys).
+- **Zero-Copy**: Instead of decrypting files to disk or copying through Python objects, Holonomy decrypts directly into native **Apache Arrow** memory buffers so Polars, DuckDB, Pandas, and PyArrow can consume batches with minimal copy overhead.
+
+## The Core Architecture
 Holonomy is fundamentally built to decouple raw storage from analytical computation. 
 
 ### Hybrid Layer Design
@@ -22,15 +24,15 @@ Holonomy uses a three-tier hybrid architecture:
 The cornerstone of Holonomy's security is Envelope Encryption.
 
 - **Data Encryption Key (DEK)**: Your actual Parquet columns are encrypted using a unique DEK via Parquet Modular Encryption (AES-GCM-SIV).
-- **Key Encryption Key (KEK)**: The DEK itself is encrypted using a master KEK securely stored in AWS KMS, Azure Key Vault, or HashiCorp Vault. 
-- During a read operation, Holonomy pulls the encrypted DEK, asks the KMS to unwrap it, and caches the plaintext DEK securely in memory (protected by `ZeroizeOnDrop`) to perform hyper-fast streaming decryption.
+- **Key Encryption Key (KEK)**: The DEK itself is encrypted using a master KEK securely stored in AWS KMS, GCP KMS, or HashiCorp Vault. 
+- During a read operation, Holonomy pulls the encrypted DEK, asks the KMS to unwrap it, and caches the plaintext DEK in memory (protected by `ZeroizeOnDrop` on eviction/drop) to perform fast streaming decryption.
 
 ```mermaid
 sequenceDiagram
     participant User as Data Scientist
     participant H as Holonomy (Rust Core)
     participant S3 as Storage (S3/R2)
-    participant KMS as Key Management (AWS/Vault)
+    participant KMS as Key Management (AWS/GCP/Vault)
     
     User->>H: holonomy.read("s3://data", columns_to_read=["ssn"])
     H->>S3: Fetch Encrypted Parquet Footer
@@ -42,22 +44,22 @@ sequenceDiagram
     H->>H: Local AES Decryption into Arrow
     H-->>User: Zero-Copy Arrow Pointer
 ```
-## 1.3. Security Philosophy & Limitations
+## Security Philosophy & Limitations
 
-Holonomy is designed as a **"Soft Governance"** engine, not a strict, hardened security instrument. When faced with a trade-off between absolute cryptographic isolation and analytical performance (or Developer Experience), Holonomy actively chooses performance and DX. 
+Holonomy is designed for **"Soft Governance"** over post-decryption rows and masks, paired with a hard KMS boundary for column encryption. When faced with a trade-off between absolute hardware isolation and analytical performance (or Developer Experience), Holonomy chooses performance and DX.
 
 It is critical for engineering teams to understand the following architectural limitations:
 
-### 1. Thick-Client Architecture (The Internal Attacker)
+### Thick-Client Architecture (The Internal Attacker)
 Holonomy runs locally as a thick client within the data analyst's execution environment (e.g., a Jupyter Notebook or a local container). Because it executes locally, it is not designed to defeat a determined, malicious internal attacker who has administrative or root-level access to their own machine. If a user can attach a memory debugger (like `gdb`), dump the kernel RAM, or intercept the Python process, they can extract the plaintext data after Holonomy has legitimately decrypted it. 
 
 Holonomy's primary goal is to enforce access controls, apply column masking, and prevent accidental data leakage for well-intentioned actors—not to act as a hardware security module.
 
-### 2. Memory Accessibility & `ZeroizeOnDrop`
-To achieve its signature "Zero-Copy" performance, Holonomy must hold both the Data Encryption Keys (DEKs) and the resulting plaintext data in standard RAM. 
+### Memory Accessibility & `ZeroizeOnDrop`
+To achieve its zero-copy Arrow handoff, Holonomy must hold both the Data Encryption Keys (DEKs) and the resulting plaintext data in standard RAM. 
 
-- While Holonomy rigorously uses `ZeroizeOnDrop` to securely wipe keys from Rust memory the exact millisecond they go out of scope, those keys are still transiently accessible in memory during active decryption.
+- While Holonomy uses `ZeroizeOnDrop` to wipe cached DEKs in Holonomy-owned Rust memory on eviction or drop, keys are transiently in memory during active decryption and when copied into upstream `parquet-rs` buffers.
 - Furthermore, the resulting decrypted data is intentionally handed off as a native Apache Arrow pointer to Python. This memory is not cryptographically isolated (e.g., it is not stored in a secure enclave like Intel SGX) because isolating it would destroy the zero-copy performance benefits.
 
-### 3. Asynchronous Telemetry
+### Asynchronous Telemetry
 Holonomy broadcasts access logs (Audit events) to a centralized telemetry endpoint. Because Holonomy runs on the edge (the analyst's machine), a malicious user with control over their local network stack could theoretically block outbound HTTP requests to the telemetry sink, bypassing the audit trail. Audit logging should be considered "best-effort" governance rather than mathematically guaranteed compliance.

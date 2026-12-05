@@ -1,19 +1,20 @@
 # Audit Telemetry Sink API
 
-This asynchronous API receives non-blocking telemetry events from the Holonomy runtime.
+When `telemetry.endpoint` (`HOLONOMY_TELEMETRY_ENDPOINT`) is configured, Holonomy's `AuditBroadcaster` drains its lock-free `AuditRingBuffer` in the background and posts event batches over HTTP/HTTPS outside the data path.
 
-## Endpoints
+## Batch Delivery
 
-### `POST /audit/events`
-Records a data access or write event.
+### `POST <telemetry.endpoint>`
+Delivers a batch of enriched audit events as a JSON array. If `telemetry.auth_token` (`HOLONOMY_TELEMETRY_TOKEN`) is configured, Holonomy sends `Authorization: Bearer <token>`.
 
-**Request Payload (JSON):**
-*   `timestamp` (ISO8601 string): Time of execution.
+**Request Payload (JSON Array of Objects):**
+Each element in the array contains:
+*   `timestamp` (ISO 8601 string): UTC time of execution.
 *   `user_hash` (string): Anonymized identifier of the executing user.
-*   `file_signature` (string): SHA256 or S3 ETag of the accessed dataset.
-*   `accessed_columns` (list of strings): The specific columns requested/processed.
-*   `business_purpose` (string): The mandatory purpose provided by the user.
-*   `action` (string): "READ", "WRITE", or "SHRED".
-*   `geofence_status` (string): "PASS" or "VIOLATION".
+*   `file_signature` (string): File identifier or signature of the accessed dataset.
+*   `accessed_columns` (list of strings or null): Specific columns requested/processed.
+*   `business_purpose` (string): Purpose provided by the caller.
+*   `action` (string): `"READ"`, `"WRITE"`, or `"SHRED"`.
+*   `license_status` (string): `"VALID"` or `"UNLICENSED"`.
 
-**Response:** HTTP 202 Accepted.
+**Response:** Any `2xx` HTTP status acknowledges the batch; non-`2xx` responses or network errors trigger bounded retries with exponential backoff.

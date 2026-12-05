@@ -83,4 +83,5 @@ Errors include:
 *   `NullViolation`: A required column contained a null value.
 *   `RegexViolation`: A string did not match the required regex pattern.
 *   `RangeViolation`: A numeric value fell outside the allowed `min` or `max`.
+*   `EnumViolation`: A string value was not in the column's `allowed_values` list.
 *   `TypeMismatch`: The underlying Arrow physical type could not be validated against the rule.
