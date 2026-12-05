@@ -454,3 +454,38 @@ async fn test_usecase_3_scan_with_filters() {
     let fetches = s3_client.fetch_count.load(Ordering::SeqCst);
     println!("Fetches during scan with predicate: {}", fetches);
 }
+
+#[tokio::test]
+async fn test_aad_mismatch_blocks_decryption_across_datasets() {
+    let dek_cache = Arc::new(DekCache::default());
+    let crypto_manager = CryptoManager::new(
+        dek_cache,
+        Arc::new(MockKmsProvider {
+            fail_for_sens_3: false,
+        }),
+    );
+
+    let mut ctx_a = std::collections::BTreeMap::new();
+    ctx_a.insert("dataset".to_string(), "dataset_a".to_string());
+
+    let mut ctx_b = std::collections::BTreeMap::new();
+    ctx_b.insert("dataset".to_string(), "dataset_b".to_string());
+
+    let raw_dek = b"0123456789abcdef";
+    let wrapped = crypto_manager
+        .wrap_key(raw_dek, Some(&ctx_a))
+        .await
+        .expect("wrap_key should succeed");
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD as base64_standard};
+    let wrapped_b64 = base64_standard.encode(&wrapped);
+
+    let res = crypto_manager
+        .unwrap_key(&wrapped_b64, Some(&ctx_b), Some("user_a"))
+        .await;
+    assert!(
+        matches!(res, Err(CryptoError::KmsFailed(ref msg)) if msg.contains("AAD Context mismatch")),
+        "Expected AAD Context mismatch error, got {:?}",
+        res.err()
+    );
+}

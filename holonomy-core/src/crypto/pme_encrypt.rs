@@ -239,7 +239,7 @@ impl S3MultipartUploader {
         let chunk_size = chunk_size.unwrap_or(5 * 1024 * 1024); // Default 5MB
         Self {
             client,
-            bucket,
+            bucket: crate::config::resolver::normalize_bucket_name(&bucket),
             chunk_size,
         }
     }

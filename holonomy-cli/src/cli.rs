@@ -99,6 +99,29 @@ pub enum Commands {
         #[arg(short = 'o', long = "output")]
         output: Option<String>,
     },
+
+    /// Manage data contracts
+    Contract {
+        #[command(subcommand)]
+        command: ContractCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ContractCommands {
+    /// Publish a local data contract JSON file to the S3 schema registry
+    Publish {
+        /// Target dataset URI (e.g. s3://bucket/path/data.parquet)
+        target_uri: String,
+
+        /// Path to the local data contract JSON file
+        #[arg(short = 'f', long = "file")]
+        file: String,
+
+        /// Schema registry bucket (defaults to policy.central_bucket)
+        #[arg(short = 'b', long = "bucket")]
+        bucket: Option<String>,
+    },
 }
 
 fn read_manifest_and_key(manifest_path: &str, key_hex: &str) -> Result<(String, [u8; 32]), String> {
@@ -138,7 +161,7 @@ where
                 }
             }
             AuthCommands::Logout => {
-                if let Err(e) = crate::cmd_auth::perform_logout() {
+                if let Err(e) = crate::cmd_auth::perform_logout().await {
                     eprintln!("Logout Error: {}", e);
                     process::exit(1);
                 }
@@ -273,6 +296,7 @@ where
 
                 let manifest = PolicyManifest {
                     version: "1.0".to_string(),
+                    expires_at: None,
                     principals,
                     encryption: Some(EncryptionBlock {
                         required_tags: vec![
@@ -290,6 +314,7 @@ where
                             "email".to_string(),
                             "phone".to_string(),
                         ],
+                        excluded_columns: vec![],
                     }),
                     purpose_bindings: Some({
                         let mut pb = std::collections::HashMap::new();
@@ -432,5 +457,66 @@ where
                 }
             }
         }
+        Commands::Contract { command } => match command {
+            ContractCommands::Publish {
+                target_uri,
+                file,
+                bucket,
+            } => {
+                let contract_json = match std::fs::read_to_string(&file) {
+                    Ok(content) => content,
+                    Err(e) => {
+                        eprintln!("Error reading contract file '{}': {}", file, e);
+                        process::exit(1);
+                    }
+                };
+
+                let config = holonomy_core::config::resolver::get_config();
+                let raw_bucket = bucket
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| config.policy.central_bucket.clone());
+                let resolved_bucket =
+                    holonomy_core::config::resolver::normalize_bucket_name(&raw_bucket);
+
+                if resolved_bucket.is_empty() {
+                    eprintln!(
+                        "Error: Schema registry bucket not configured. Pass --bucket or set policy.central_bucket (HOLONOMY_POLICY_BUCKET)."
+                    );
+                    process::exit(1);
+                }
+
+                let endpoint = if !config.storage.endpoint.is_empty() {
+                    Some(config.storage.endpoint.clone())
+                } else {
+                    None
+                };
+                let region = if !config.storage.region.is_empty() {
+                    Some(config.storage.region.clone())
+                } else if target_uri.starts_with("r2://") {
+                    Some("auto".to_string())
+                } else {
+                    None
+                };
+
+                let provider = holonomy_core::schema::s3_registry::S3SchemaRegistryProvider::new(
+                    resolved_bucket.clone(),
+                    endpoint,
+                    region,
+                );
+
+                match provider.publish_contract(&target_uri, &contract_json).await {
+                    Ok(key) => {
+                        println!(
+                            "Successfully published contract for '{}' to s3://{}/{}",
+                            target_uri, resolved_bucket, key
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("Error publishing contract: {}", e);
+                        process::exit(1);
+                    }
+                }
+            }
+        },
     }
 }

@@ -111,3 +111,51 @@ async fn test_broadcaster_retry_backoff() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_broadcaster_offline_endpoint_non_blocking() {
+    // Bind and immediately drop a TCP listener to obtain an unreachable local endpoint
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let buffer = Arc::new(AuditRingBuffer::new(100));
+    let endpoint = format!("http://{}/audit", addr);
+
+    let broadcaster = AuditBroadcaster::new(
+        buffer.clone(),
+        SinkConfig::SaaS(endpoint, None),
+        5,                         // batch_size
+        Duration::from_millis(10), // flush_interval
+        1,                         // max_retries
+    );
+
+    let handle = broadcaster.start();
+
+    let start = std::time::Instant::now();
+    for i in 0..25 {
+        buffer.push(AuditEvent {
+            timestamp: Utc::now(),
+            user_hash: format!("offline_user_{}", i),
+            file_signature: "file_offline".to_string(),
+            accessed_columns: None,
+            business_purpose: "offline_test".to_string(),
+            action: Action::Read,
+        });
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "Enqueuing audit events blocked for {:?}",
+        elapsed
+    );
+
+    // Wait long enough for retries to exhaust and batches to drop cleanly
+    sleep(Duration::from_millis(600)).await;
+    assert!(
+        !handle.is_finished(),
+        "Broadcaster task panicked or exited on unreachable endpoint"
+    );
+
+    handle.abort();
+}

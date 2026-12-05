@@ -92,3 +92,27 @@ fn test_verify_and_set_pure_logic_invalid_utf8() {
     assert!(matches!(result, Err(LicenseError::ParseError(_))));
     assert!(!is_license_valid());
 }
+
+#[tokio::test]
+#[serial]
+async fn test_license_manager_s3_unreachable_fails_gracefully() {
+    set_license_valid(false);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let mut config = ResolvedConfiguration::default();
+    config.license = ResolvedLicenseConfig { key: None };
+    config.policy.central_bucket = "test-license-bucket".to_string();
+    config.storage.endpoint = format!("http://{}", addr);
+    config.storage.region = "us-east-1".to_string();
+
+    let result = resolve_and_verify_license(&config).await;
+    assert!(
+        matches!(result, Err(LicenseError::S3FetchFailed(_))),
+        "Expected S3FetchFailed, got {:?}",
+        result
+    );
+    assert!(!is_license_valid());
+}

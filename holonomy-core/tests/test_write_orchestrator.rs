@@ -156,3 +156,75 @@ async fn test_multipart_drop_guard_cleans_up() {
         "Drop guard failed to abort the upload"
     );
 }
+
+#[tokio::test]
+async fn test_multipart_drop_guard_aborts_via_mock_s3() {
+    let mut server = mockito::Server::new_async().await;
+    let bucket_name = "mock-bucket";
+
+    let create_mock = server
+        .mock("POST", "/mock-bucket/dropped_stream.parquet")
+        .match_query(mockito::Matcher::Regex("uploads".into()))
+        .with_status(200)
+        .with_header("content-type", "application/xml")
+        .with_body(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <Bucket>mock-bucket</Bucket>
+                <Key>dropped_stream.parquet</Key>
+                <UploadId>upload-123</UploadId>
+            </InitiateMultipartUploadResult>"#,
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let part_mock = server
+        .mock("PUT", "/mock-bucket/dropped_stream.parquet")
+        .match_query(mockito::Matcher::Regex("uploadId=upload-123".into()))
+        .with_status(200)
+        .with_header("ETag", "\"part-1-etag\"")
+        .expect(1)
+        .create_async()
+        .await;
+
+    let abort_mock = server
+        .mock("DELETE", "/mock-bucket/dropped_stream.parquet")
+        .match_query(mockito::Matcher::Regex("uploadId=upload-123".into()))
+        .with_status(204)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let uploader = S3MultipartUploader::new(
+        bucket_name.to_string(),
+        Some(server.url()),
+        Some("us-east-1".to_string()),
+        Some(1024),
+        Some(("test".to_string(), "test".to_string())),
+    )
+    .await;
+
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(StreamItem::Data(vec![b'a'; 1024])).await.unwrap();
+
+    // Keep tx alive so upload_stream blocks waiting for StreamItem::Success until timeout drops it
+    let res = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        uploader.upload_stream("dropped_stream.parquet", rx),
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "Future should timeout and be dropped, got: {:?}",
+        res
+    );
+    drop(tx);
+
+    // Yield briefly so the background abort task spawned by MultipartUploadGuard::drop finishes
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    create_mock.assert_async().await;
+    part_mock.assert_async().await;
+    abort_mock.assert_async().await;
+}

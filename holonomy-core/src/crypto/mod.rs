@@ -4,5 +4,3 @@ pub mod dek_cache;
 
 // @trace TASK-016
 pub mod pme_encrypt;
-// @trace TASK-020
-pub mod kms_admin;

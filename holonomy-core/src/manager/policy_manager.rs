@@ -15,6 +15,8 @@ pub enum PolicyError {
     MergeFailed,
     #[error("Failed to parse policy JSON: {0}")]
     ParseError(String),
+    #[error("Policy manifest expired at: {0}")]
+    ExpiredPolicy(String),
 }
 
 pub trait PolicyProvider: Send + Sync {
@@ -84,6 +86,15 @@ impl PolicyManager {
             let manifest: PolicyManifest = serde_json::from_str(&envelope.payload)
                 .map_err(|e| PolicyError::ParseError(e.to_string()))?;
 
+            if let Some(ref exp_str) = manifest.expires_at {
+                let parsed = chrono::DateTime::parse_from_rfc3339(exp_str).map_err(|_| {
+                    PolicyError::ParseError(format!("Invalid expires_at timestamp: {}", exp_str))
+                })?;
+                if parsed.with_timezone(&chrono::Utc) <= chrono::Utc::now() {
+                    return Err(PolicyError::ExpiredPolicy(exp_str.clone()));
+                }
+            }
+
             parsed_policies.push((level.clone(), manifest));
         }
         Ok(parsed_policies)
@@ -108,6 +119,7 @@ impl PolicyManager {
                 // Return an empty policy if no manifests discovered
                 PolicyManifest {
                     version: "1.0".to_string(),
+                    expires_at: None,
                     principals: std::collections::HashMap::new(),
                     encryption: None,
                     purpose_bindings: None,
@@ -128,13 +140,24 @@ impl PolicyManager {
     ) -> Vec<String> {
         let mut columns_to_encrypt = Vec::new();
 
-        let (req_tags, req_cols) = if let Some(enc) = &policy.encryption {
-            (enc.required_tags.clone(), enc.required_columns.clone())
+        let (req_tags, req_cols, excluded_cols) = if let Some(enc) = &policy.encryption {
+            (
+                enc.required_tags.clone(),
+                enc.required_columns.clone(),
+                enc.excluded_columns.clone(),
+            )
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         };
 
         for col in &contract.columns {
+            if excluded_cols
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&col.name))
+            {
+                continue;
+            }
+
             let mut is_sensitive = false;
 
             // 1. Explicit Semantic Tags matching policy.encryption.required_tags
