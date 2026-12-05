@@ -12,6 +12,13 @@ updates:
     directory: "/holonomy-py"
     schedule:
       interval: "weekly"
+    groups:
+      holonomy-py-ci:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]

@@ -54,8 +54,14 @@ async fn test_broadcaster_batch_send() {
         action: Action::Write,
     });
 
-    // Wait for the broadcaster to pick it up (increased for slow CI runners)
-    sleep(Duration::from_millis(2000)).await;
+    // Poll until the broadcaster flushes the batch (avoids fixed-sleep CI races)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !mock.matched_async().await {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
 
     mock.assert_async().await;
 
@@ -103,8 +109,14 @@ async fn test_broadcaster_retry_backoff() {
         action: Action::Read,
     });
 
-    // Wait for retries (increased for slow CI runners)
-    sleep(Duration::from_millis(4000)).await;
+    // Poll until initial failures and final retry succeed (avoids fixed-sleep CI races)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(mock_fail.matched_async().await && mock_success.matched_async().await) {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
 
     mock_fail.assert_async().await;
     mock_success.assert_async().await;
