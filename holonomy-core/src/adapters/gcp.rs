@@ -90,7 +90,9 @@ fn load_provider_from_file(
         let sa = gcp_auth::CustomServiceAccount::from_file(&expanded)?;
         Ok(Arc::new(sa))
     } else {
-        Ok(Arc::new(StaticBearerTokenProvider::from_raw_token(&content)?))
+        Ok(Arc::new(StaticBearerTokenProvider::from_raw_token(
+            &content,
+        )?))
     }
 }
 
@@ -109,20 +111,21 @@ impl GcpAdapter {
         credential: Option<&str>,
         token_file_path: Option<&str>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let auth_provider: Arc<dyn TokenProvider> =
-            if let Some(raw_cred) = credential.map(str::trim).filter(|s| !s.is_empty()) {
-                if raw_cred.starts_with('{') {
-                    Arc::new(gcp_auth::CustomServiceAccount::from_json(raw_cred)?)
-                } else if expand_tilde_path(raw_cred).is_file() {
-                    load_provider_from_file(raw_cred)?
-                } else {
-                    Arc::new(StaticBearerTokenProvider::from_raw_token(raw_cred)?)
-                }
-            } else if let Some(raw_path) = token_file_path.map(str::trim).filter(|s| !s.is_empty()) {
-                load_provider_from_file(raw_path)?
+        let auth_provider: Arc<dyn TokenProvider> = if let Some(raw_cred) =
+            credential.map(str::trim).filter(|s| !s.is_empty())
+        {
+            if raw_cred.starts_with('{') {
+                Arc::new(gcp_auth::CustomServiceAccount::from_json(raw_cred)?)
+            } else if expand_tilde_path(raw_cred).is_file() {
+                load_provider_from_file(raw_cred)?
             } else {
-                provider().await?
-            };
+                Arc::new(StaticBearerTokenProvider::from_raw_token(raw_cred)?)
+            }
+        } else if let Some(raw_path) = token_file_path.map(str::trim).filter(|s| !s.is_empty()) {
+            load_provider_from_file(raw_path)?
+        } else {
+            provider().await?
+        };
 
         let endpoint =
             endpoint_url.unwrap_or_else(|| "https://cloudkms.googleapis.com".to_string());

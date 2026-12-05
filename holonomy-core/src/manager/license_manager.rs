@@ -45,7 +45,8 @@ pub async fn resolve_and_verify_license(
     }
 
     // 3: S3 Fallback
-    let policy_bucket = crate::config::resolver::normalize_bucket_name(&config.policy.central_bucket);
+    let policy_bucket =
+        crate::config::resolver::normalize_bucket_name(&config.policy.central_bucket);
     if !policy_bucket.is_empty() {
         let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
         if !config.storage.endpoint.is_empty() {

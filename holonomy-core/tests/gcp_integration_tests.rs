@@ -40,8 +40,7 @@ async fn test_gcp_kms_mock_server() {
 
     let mut ctx = std::collections::BTreeMap::new();
     ctx.insert("purpose".to_string(), "test".to_string());
-    let expected_aad_b64 =
-        base64_standard.encode(serde_json::to_string(&ctx).unwrap().as_bytes());
+    let expected_aad_b64 = base64_standard.encode(serde_json::to_string(&ctx).unwrap().as_bytes());
 
     let mut wrong_ctx = std::collections::BTreeMap::new();
     wrong_ctx.insert("purpose".to_string(), "wrong".to_string());

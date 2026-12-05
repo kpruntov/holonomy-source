@@ -52,7 +52,10 @@ impl S3PolicyProvider {
 
     /// Derives S3 policy keys in ascending specificity (Global, Domain, Local).
     pub fn policy_keys_for_target(target: &str) -> Vec<(PolicyLevel, String)> {
-        let mut keys = vec![(PolicyLevel::Global, "holonomy_master_policy.json".to_string())];
+        let mut keys = vec![(
+            PolicyLevel::Global,
+            "holonomy_master_policy.json".to_string(),
+        )];
 
         let trimmed = target.trim();
         let rel_path = if let Some(rest) = trimmed
@@ -76,7 +79,10 @@ impl S3PolicyProvider {
 
         if segments.len() >= 2 {
             let domain = segments[0];
-            keys.push((PolicyLevel::Domain, format!("{}/holonomy_policy.json", domain)));
+            keys.push((
+                PolicyLevel::Domain,
+                format!("{}/holonomy_policy.json", domain),
+            ));
         }
 
         if segments.len() >= 3 {
@@ -123,9 +129,7 @@ impl PolicyProvider for S3PolicyProvider {
                             aws_sdk_s3::error::SdkError::ServiceError(ctx) => {
                                 ctx.err().is_no_such_key() || ctx.raw().status().as_u16() == 404
                             }
-                            _ => e
-                                .raw_response()
-                                .is_some_and(|r| r.status().as_u16() == 404),
+                            _ => e.raw_response().is_some_and(|r| r.status().as_u16() == 404),
                         };
 
                         if level != PolicyLevel::Global && is_not_found {

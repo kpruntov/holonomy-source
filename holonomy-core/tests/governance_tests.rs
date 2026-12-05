@@ -392,7 +392,9 @@ fn test_salted_hash_respects_configured_salt() {
         GovernanceEngine::mask_string_column(&emails, MaskingPolicy::Hash).expect("Masking failed");
     let hashed = hashed_arc.as_any().downcast_ref::<StringArray>().unwrap();
 
-    let configured_salt = &holonomy_core::config::resolver::get_config().policy.hash_salt;
+    let configured_salt = &holonomy_core::config::resolver::get_config()
+        .policy
+        .hash_salt;
     let mut expected_hasher = Sha256::new();
     expected_hasher.update(configured_salt.as_bytes());
     expected_hasher.update(input.as_bytes());

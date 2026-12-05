@@ -225,7 +225,8 @@ fn build_engine_state(
     let dek_cache = Arc::new(DekCache::default());
 
     // @trace TASK-076
-    let bucket = holonomy_core::config::resolver::normalize_bucket_name(&config.policy.central_bucket);
+    let bucket =
+        holonomy_core::config::resolver::normalize_bucket_name(&config.policy.central_bucket);
     if bucket.is_empty() {
         return Err("HOLONOMY_POLICY_BUCKET environment variable is required".to_string());
     }

@@ -589,7 +589,12 @@ mod tests {
                 .join("config.toml")
         );
         assert_eq!(
-            user_config_path_for_os("windows", None, Some(r"C:\Users\Alice\AppData\Roaming"), None),
+            user_config_path_for_os(
+                "windows",
+                None,
+                Some(r"C:\Users\Alice\AppData\Roaming"),
+                None
+            ),
             Some(
                 PathBuf::from(r"C:\Users\Alice\AppData\Roaming")
                     .join("Holonomy")

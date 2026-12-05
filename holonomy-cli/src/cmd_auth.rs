@@ -64,15 +64,13 @@ pub async fn perform_logout_with_config(
             if let Ok(client) = Client::builder().timeout(Duration::from_secs(5)).build() {
                 let discovery_url = format!("{}/.well-known/openid-configuration", issuer);
                 let discovered_revocation = match client.get(&discovery_url).send().await {
-                    Ok(resp) if resp.status().is_success() => resp
-                        .json::<Value>()
-                        .await
-                        .ok()
-                        .and_then(|v| {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.json::<Value>().await.ok().and_then(|v| {
                             v.get("revocation_endpoint")
                                 .and_then(|ep| ep.as_str())
                                 .map(str::to_string)
-                        }),
+                        })
+                    }
                     _ => None,
                 };
 

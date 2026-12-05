@@ -128,8 +128,7 @@ fn test_signed_expired_policy_rejected_against_rollback() {
     let signing_key = SigningKey::generate(&mut csprng);
     let pub_key = signing_key.verifying_key().to_bytes();
 
-    let manager =
-        PolicyManager::with_public_key(std::sync::Arc::new(MockPolicyProvider), pub_key);
+    let manager = PolicyManager::with_public_key(std::sync::Arc::new(MockPolicyProvider), pub_key);
 
     // 1. Valid future expires_at passes
     let future_payload = serde_json::json!({
@@ -140,7 +139,11 @@ fn test_signed_expired_policy_rejected_against_rollback() {
     .to_string();
     let future_env = sign_test_envelope(&future_payload, &signing_key);
     let ok_res = manager.merge_layers(&[(PolicyLevel::Global, future_env)]);
-    assert!(ok_res.is_ok(), "Expected future policy to succeed: {:?}", ok_res);
+    assert!(
+        ok_res.is_ok(),
+        "Expected future policy to succeed: {:?}",
+        ok_res
+    );
 
     // 2. Signed expired policy is rejected against rollback replay
     let expired_payload = serde_json::json!({
@@ -240,7 +243,10 @@ async fn test_s3_multi_layer_policy_discovery_and_composition() {
         .create_async()
         .await;
     let local_mock = server
-        .mock("GET", "/policy-bucket/finance/transactions/holonomy_policy.json")
+        .mock(
+            "GET",
+            "/policy-bucket/finance/transactions/holonomy_policy.json",
+        )
         .match_query(mockito::Matcher::Any)
         .with_status(200)
         .with_body(local_env)
@@ -259,11 +265,7 @@ async fn test_s3_multi_layer_policy_discovery_and_composition() {
         .endpoint_url(server.url())
         .region(aws_config::Region::new("us-east-1"))
         .credentials_provider(aws_credential_types::Credentials::new(
-            "test",
-            "test",
-            None,
-            None,
-            "mock",
+            "test", "test", None, None, "mock",
         ))
         .load()
         .await;

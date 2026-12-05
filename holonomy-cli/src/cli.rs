@@ -475,7 +475,8 @@ where
                 let raw_bucket = bucket
                     .filter(|b| !b.is_empty())
                     .unwrap_or_else(|| config.policy.central_bucket.clone());
-                let resolved_bucket = holonomy_core::config::resolver::normalize_bucket_name(&raw_bucket);
+                let resolved_bucket =
+                    holonomy_core::config::resolver::normalize_bucket_name(&raw_bucket);
 
                 if resolved_bucket.is_empty() {
                     eprintln!(

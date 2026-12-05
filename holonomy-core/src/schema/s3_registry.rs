@@ -55,7 +55,11 @@ impl S3SchemaRegistryProvider {
         format!("{}.json", target_b64)
     }
 
-    pub async fn publish_contract(&self, target: &str, contract_json: &str) -> Result<String, String> {
+    pub async fn publish_contract(
+        &self,
+        target: &str,
+        contract_json: &str,
+    ) -> Result<String, String> {
         crate::linter::validator::Validator::from_json(contract_json)
             .map_err(|e| format!("Invalid contract JSON: {}", e))?;
 

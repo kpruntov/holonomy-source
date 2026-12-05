@@ -125,7 +125,9 @@ async fn test_sidecar_warming_hits_dek_cache_without_extra_kms_calls() {
     use holonomy_core::ingestion::s3_client::IngestionError;
     use holonomy_core::manager::crypto_manager::{CryptoError, KmsProvider};
     use holonomy_core::manager::policy_manager::{PolicyError, PolicyProvider};
-    use holonomy_core::policy::manifest::{PolicyEnvelope, PolicyLevel, PolicyManifest, PrincipalPolicy};
+    use holonomy_core::policy::manifest::{
+        PolicyEnvelope, PolicyLevel, PolicyManifest, PrincipalPolicy,
+    };
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::ParquetMetaDataReader;
     use std::collections::{BTreeMap, HashMap};
@@ -158,7 +160,10 @@ async fn test_sidecar_warming_hits_dek_cache_without_extra_kms_calls() {
 
     struct PlaintextRolePolicyProvider;
     impl PolicyProvider for PlaintextRolePolicyProvider {
-        fn discover_policies(&self, _target: &str) -> Result<Vec<(PolicyLevel, String)>, PolicyError> {
+        fn discover_policies(
+            &self,
+            _target: &str,
+        ) -> Result<Vec<(PolicyLevel, String)>, PolicyError> {
             let mut column_masks = HashMap::new();
             column_masks.insert("id".to_string(), "PLAINTEXT".to_string());
             let mut principals = HashMap::new();
@@ -183,7 +188,10 @@ async fn test_sidecar_warming_hits_dek_cache_without_extra_kms_calls() {
                 signature: "unsigned".to_string(),
                 payload: serde_json::to_string(&manifest).unwrap(),
             };
-            Ok(vec![(PolicyLevel::Global, serde_json::to_string(&env).unwrap())])
+            Ok(vec![(
+                PolicyLevel::Global,
+                serde_json::to_string(&env).unwrap(),
+            )])
         }
     }
 
@@ -359,12 +367,17 @@ async fn test_sidecar_warming_hits_dek_cache_without_extra_kms_calls() {
 #[tokio::test]
 async fn test_multi_target_scan_rejects_heterogeneous_policy_boundary() {
     use holonomy_core::manager::policy_manager::{PolicyError, PolicyProvider};
-    use holonomy_core::policy::manifest::{PolicyEnvelope, PolicyLevel, PolicyManifest, PrincipalPolicy};
+    use holonomy_core::policy::manifest::{
+        PolicyEnvelope, PolicyLevel, PolicyManifest, PrincipalPolicy,
+    };
     use std::collections::HashMap;
 
     struct HeterogeneousPolicyProvider;
     impl PolicyProvider for HeterogeneousPolicyProvider {
-        fn discover_policies(&self, target: &str) -> Result<Vec<(PolicyLevel, String)>, PolicyError> {
+        fn discover_policies(
+            &self,
+            target: &str,
+        ) -> Result<Vec<(PolicyLevel, String)>, PolicyError> {
             let mut column_masks = HashMap::new();
             if target.contains("/hr/") {
                 column_masks.insert("salary".to_string(), "REDACT".to_string());
@@ -393,7 +406,10 @@ async fn test_multi_target_scan_rejects_heterogeneous_policy_boundary() {
                 signature: "unsigned".to_string(),
                 payload: serde_json::to_string(&manifest).unwrap(),
             };
-            Ok(vec![(PolicyLevel::Global, serde_json::to_string(&env).unwrap())])
+            Ok(vec![(
+                PolicyLevel::Global,
+                serde_json::to_string(&env).unwrap(),
+            )])
         }
     }
 
@@ -460,7 +476,9 @@ async fn test_scan_masks_non_nullable_numeric_column_without_arrow_error() {
     use holonomy_core::ingestion::s3_client::IngestionError;
     use holonomy_core::manager::crypto_manager::{CryptoError, KmsProvider};
     use holonomy_core::manager::policy_manager::{PolicyError, PolicyProvider};
-    use holonomy_core::policy::manifest::{PolicyEnvelope, PolicyLevel, PolicyManifest, PrincipalPolicy};
+    use holonomy_core::policy::manifest::{
+        PolicyEnvelope, PolicyLevel, PolicyManifest, PrincipalPolicy,
+    };
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::ParquetMetaDataReader;
     use std::collections::{BTreeMap, HashMap};
@@ -488,7 +506,10 @@ async fn test_scan_masks_non_nullable_numeric_column_without_arrow_error() {
 
     struct RedactSalaryPolicyProvider;
     impl PolicyProvider for RedactSalaryPolicyProvider {
-        fn discover_policies(&self, _target: &str) -> Result<Vec<(PolicyLevel, String)>, PolicyError> {
+        fn discover_policies(
+            &self,
+            _target: &str,
+        ) -> Result<Vec<(PolicyLevel, String)>, PolicyError> {
             let mut column_masks = HashMap::new();
             column_masks.insert("salary".to_string(), "REDACT".to_string());
             let mut principals = HashMap::new();
@@ -513,7 +534,10 @@ async fn test_scan_masks_non_nullable_numeric_column_without_arrow_error() {
                 signature: "unsigned".to_string(),
                 payload: serde_json::to_string(&manifest).unwrap(),
             };
-            Ok(vec![(PolicyLevel::Global, serde_json::to_string(&env).unwrap())])
+            Ok(vec![(
+                PolicyLevel::Global,
+                serde_json::to_string(&env).unwrap(),
+            )])
         }
     }
 
@@ -532,7 +556,11 @@ async fn test_scan_masks_non_nullable_numeric_column_without_arrow_error() {
     );
     let props = encryptor.get_writer_properties_builder().build();
 
-    let schema = Arc::new(Schema::new(vec![Field::new("salary", DataType::Int32, false)]));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "salary",
+        DataType::Int32,
+        false,
+    )]));
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![Arc::new(Int32Array::from(vec![90000, 110000]))],
@@ -573,7 +601,10 @@ async fn test_scan_masks_non_nullable_numeric_column_without_arrow_error() {
             _target: &str,
             ranges: Vec<std::ops::Range<usize>>,
         ) -> Result<Vec<bytes::Bytes>, IngestionError> {
-            Ok(ranges.into_iter().map(|r| self.parquet_bytes.slice(r)).collect())
+            Ok(ranges
+                .into_iter()
+                .map(|r| self.parquet_bytes.slice(r))
+                .collect())
         }
 
         async fn fetch_parquet_metadata(
@@ -651,7 +682,10 @@ async fn test_scan_masks_non_nullable_numeric_column_without_arrow_error() {
     assert_eq!(total_rows, 2);
     for b in batches {
         for i in 0..b.num_rows() {
-            assert!(b.column(0).is_null(i), "Redacted numeric column must be null");
+            assert!(
+                b.column(0).is_null(i),
+                "Redacted numeric column must be null"
+            );
         }
     }
 }

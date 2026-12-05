@@ -554,10 +554,11 @@ async fn test_end_to_end_signed_policy_and_pme_encrypted_read() {
     let parquet_bytes = captured_bytes.lock().await.clone();
 
     // Verify encrypted column cannot be read without decryption keys
-    let mut raw_reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet_bytes.clone()))
-        .expect("Plaintext footer should parse")
-        .build()
-        .expect("Raw reader build should succeed");
+    let mut raw_reader =
+        ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet_bytes.clone()))
+            .expect("Plaintext footer should parse")
+            .build()
+            .expect("Raw reader build should succeed");
     let raw_batch_res = raw_reader.next().expect("Expected first batch result");
     assert!(
         raw_batch_res.is_err(),
@@ -645,6 +646,9 @@ async fn test_end_to_end_signed_policy_and_pme_encrypted_read() {
     assert_eq!(masked.value(1), "***");
 
     let event = read_audit_buffer.pop().expect("Expected audit event");
-    assert_eq!(event.action, holonomy_core::audit::ring_buffer::Action::Read);
+    assert_eq!(
+        event.action,
+        holonomy_core::audit::ring_buffer::Action::Read
+    );
     assert_eq!(event.business_purpose, "analytics");
 }

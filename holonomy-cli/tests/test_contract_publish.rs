@@ -11,7 +11,8 @@ async fn test_cli_contract_publish_uploads_base64_key_to_s3() {
     let mock_server = MockServer::start().await;
 
     let target_uri = "s3://raw-bucket/events/users.parquet";
-    let expected_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(target_uri.as_bytes());
+    let expected_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(target_uri.as_bytes());
     let expected_key = format!("{}.json", expected_b64);
     let expected_path = format!("/test-registry-bucket/{}", expected_key);
 

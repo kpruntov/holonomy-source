@@ -134,11 +134,9 @@ async fn test_fetch_metadata_real_parquet_footer_via_range_requests() {
     assert_eq!(cols[0].name(), "id");
     assert_eq!(cols[1].name(), "email");
 
-    let arrow_schema = parquet_to_arrow_schema(
-        file_meta.schema_descr(),
-        file_meta.key_value_metadata(),
-    )
-    .expect("Failed to convert Parquet schema to Arrow schema");
+    let arrow_schema =
+        parquet_to_arrow_schema(file_meta.schema_descr(), file_meta.key_value_metadata())
+            .expect("Failed to convert Parquet schema to Arrow schema");
     assert_eq!(arrow_schema.field(0).data_type(), &DataType::Int32);
     assert_eq!(arrow_schema.field(1).data_type(), &DataType::Utf8);
 }
