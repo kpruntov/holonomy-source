@@ -38,12 +38,92 @@ struct DecryptResponse {
     plaintext: Option<String>,
 }
 
+struct StaticBearerTokenProvider {
+    token: Arc<Token>,
+}
+
+impl StaticBearerTokenProvider {
+    fn from_raw_token(raw_token: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let payload = serde_json::json!({
+            "access_token": raw_token.trim(),
+            "expires_in": 3600
+        })
+        .to_string();
+        let token: Token = serde_json::from_str(&payload)?;
+        Ok(Self {
+            token: Arc::new(token),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl TokenProvider for StaticBearerTokenProvider {
+    async fn token(&self, _scopes: &[&str]) -> Result<Arc<Token>, gcp_auth::Error> {
+        Ok(self.token.clone())
+    }
+
+    async fn project_id(&self) -> Result<Arc<str>, gcp_auth::Error> {
+        Ok(Arc::from(""))
+    }
+}
+
+fn expand_tilde_path(raw_path: &str) -> std::path::PathBuf {
+    if let Some(rest) = raw_path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    if raw_path == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
+    }
+    std::path::PathBuf::from(raw_path)
+}
+
+fn load_provider_from_file(
+    raw_path: &str,
+) -> Result<Arc<dyn TokenProvider>, Box<dyn Error + Send + Sync>> {
+    let expanded = expand_tilde_path(raw_path);
+    let content = std::fs::read_to_string(&expanded)?;
+    if content.trim_start().starts_with('{') {
+        let sa = gcp_auth::CustomServiceAccount::from_file(&expanded)?;
+        Ok(Arc::new(sa))
+    } else {
+        Ok(Arc::new(StaticBearerTokenProvider::from_raw_token(&content)?))
+    }
+}
+
 impl GcpAdapter {
     pub async fn new(
         key_id: String,
         endpoint_url: Option<String>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let auth_provider = provider().await?;
+        Self::new_with_credentials(key_id, endpoint_url, None, None).await
+    }
+
+    /// Initializes GCP KMS with explicit fallback: inline credential -> token/SA key file -> standard ADC.
+    pub async fn new_with_credentials(
+        key_id: String,
+        endpoint_url: Option<String>,
+        credential: Option<&str>,
+        token_file_path: Option<&str>,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let auth_provider: Arc<dyn TokenProvider> =
+            if let Some(raw_cred) = credential.map(str::trim).filter(|s| !s.is_empty()) {
+                if raw_cred.starts_with('{') {
+                    Arc::new(gcp_auth::CustomServiceAccount::from_json(raw_cred)?)
+                } else if expand_tilde_path(raw_cred).is_file() {
+                    load_provider_from_file(raw_cred)?
+                } else {
+                    Arc::new(StaticBearerTokenProvider::from_raw_token(raw_cred)?)
+                }
+            } else if let Some(raw_path) = token_file_path.map(str::trim).filter(|s| !s.is_empty()) {
+                load_provider_from_file(raw_path)?
+            } else {
+                provider().await?
+            };
+
         let endpoint =
             endpoint_url.unwrap_or_else(|| "https://cloudkms.googleapis.com".to_string());
         Ok(Self {

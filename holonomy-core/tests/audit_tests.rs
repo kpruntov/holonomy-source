@@ -60,4 +60,13 @@ fn test_overflow_drop_policy() {
 
     // The buffer should be at its maximum capacity
     assert_eq!(ring_buffer.len(), 10);
+
+    // Oldest events (user_0..user_4) must be evicted, retaining user_5..user_14 in order
+    let mut drained = Vec::new();
+    while let Some(event) = ring_buffer.pop() {
+        drained.push(event.user_hash);
+    }
+    let expected: Vec<String> = (5..15).map(|i| format!("user_{}", i)).collect();
+    assert_eq!(drained, expected);
+    assert!(ring_buffer.is_empty());
 }

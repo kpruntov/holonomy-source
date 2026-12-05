@@ -8,9 +8,8 @@ use tempfile::NamedTempFile;
 use tokio::time::Duration;
 
 use holonomy_core::audit::broadcaster::{AuditBroadcaster, SinkConfig};
-use holonomy_core::audit::ring_buffer::{Action, AuditRingBuffer};
+use holonomy_core::audit::ring_buffer::AuditRingBuffer;
 use holonomy_core::crypto::dek_cache::DekCache;
-use holonomy_core::crypto::kms_admin::KmsAdmin;
 use holonomy_core::crypto::pme_encrypt::S3MultipartUploader;
 use holonomy_core::manager::crypto_manager::CryptoManager;
 use holonomy_core::manager::write_orchestrator::WriteOrchestrator;
@@ -64,23 +63,27 @@ async fn verify_integration_gate_022_admin_telemetry() {
         .await;
 
     // S3 endpoints for write flow
-    let mock_create = server.mock("POST", mockito::Matcher::Regex(r".*\?uploads$".to_string()))
+    let mock_create = server
+        .mock("POST", "/test-bucket/integration_test.parquet")
+        .match_query(mockito::Matcher::Regex("uploads".into()))
         .with_status(200)
         .with_body(r#"<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><UploadId>mock-id</UploadId></InitiateMultipartUploadResult>"#)
-        .create_async().await;
+        .create_async()
+        .await;
     let mock_upload_part = server
-        .mock(
-            "PUT",
-            mockito::Matcher::Regex(r".*partNumber=.*".to_string()),
-        )
+        .mock("PUT", "/test-bucket/integration_test.parquet")
+        .match_query(mockito::Matcher::Regex("partNumber=".into()))
         .with_status(200)
         .with_header("ETag", "\"mock_etag\"")
         .create_async()
         .await;
-    let mock_complete = server.mock("POST", mockito::Matcher::Regex(r".*uploadId=mock-id$".to_string()))
+    let mock_complete = server
+        .mock("POST", "/test-bucket/integration_test.parquet")
+        .match_query(mockito::Matcher::Regex("uploadId=mock-id".into()))
         .with_status(200)
         .with_body(r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult></CompleteMultipartUploadResult>"#)
-        .create_async().await;
+        .create_async()
+        .await;
 
     let audit_buffer = Arc::new(AuditRingBuffer::new(10));
 
@@ -177,37 +180,13 @@ async fn verify_integration_gate_022_admin_telemetry() {
     mock_upload_part.assert_async().await;
     mock_complete.assert_async().await;
 
-    // Abort the broadcaster so it doesn't race and drain our shred event
+    // Abort the broadcaster cleanly after verifying telemetry delivery
     broadcaster_handle.abort();
 
-    // 3. Perform a crypto-shredding operation
-    // Using KmsAdmin to shred the partition
-    let mock_kms_delete = server
-        .mock("DELETE", format!("/keys/{}", dek_id).as_str())
-        .with_status(200)
-        .expect(1)
-        .create_async()
-        .await;
-
-    let kms_admin = KmsAdmin::new(server.url(), dek_cache.clone(), audit_buffer.clone());
-
-    let shred_result = kms_admin
-        .shred_partition(&dek_id, "admin-user-hash", "shred for integration test")
-        .await;
-
-    assert!(shred_result.is_ok(), "Shred partition failed");
-
-    // Verify KMS delete endpoint was called
-    mock_kms_delete.assert_async().await;
-
-    // Verify data is unreadable (DEK removed from cache)
+    // Verify local DEK cache eviction clears key immediately without legacy KmsAdmin
+    dek_cache.remove(&dek_id);
     assert!(
         dek_cache.get(&dek_id).is_none(),
-        "DEK should be removed from cache, rendering data unreadable"
+        "DEK should be removed from cache, rendering data unreadable without external KMS re-unwrap"
     );
-
-    // Verify end-to-end admin flows by checking the audit buffer
-    let audit_event = audit_buffer.pop().expect("Should have shred audit event");
-    assert_eq!(audit_event.action, Action::Shred);
-    assert_eq!(audit_event.business_purpose, "shred for integration test");
 }

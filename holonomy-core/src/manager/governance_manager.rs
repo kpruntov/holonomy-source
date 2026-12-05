@@ -132,7 +132,14 @@ impl GovernanceManager {
             .as_ref()
             .is_some_and(|enc| enc.required_tags.iter().any(|t| tags.contains(t)));
 
-        let is_policy_encrypted = is_policy_encrypted_by_col || is_policy_encrypted_by_tag;
+        let is_excluded = policy.encryption.as_ref().is_some_and(|enc| {
+            enc.excluded_columns
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(column_name))
+        });
+
+        let is_policy_encrypted =
+            !is_excluded && (is_policy_encrypted_by_col || is_policy_encrypted_by_tag);
 
         if !is_physically_encrypted && is_policy_encrypted {
             return Err(GovernanceError::DataLeakPrevented(format!(
@@ -302,10 +309,12 @@ pub mod tests {
 
         let mut policy = crate::policy::manifest::PolicyManifest {
             version: "1.0".to_string(),
+            expires_at: None,
             principals: std::collections::HashMap::new(),
             encryption: Some(crate::policy::manifest::EncryptionBlock {
                 required_tags: vec!["phi".to_string()],
                 required_columns: vec!["email".to_string(), "ssn".to_string()],
+                excluded_columns: vec![],
             }),
             purpose_bindings: None,
         };

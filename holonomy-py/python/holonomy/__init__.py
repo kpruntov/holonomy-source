@@ -160,8 +160,8 @@ def scan(target, user_context=None, columns_to_read=None, purpose=None, filters=
     
     Parameters
     ----------
-    target : str
-        The target URI (e.g., s3://bucket/dataset).
+    target : str or list of str
+        The target URI (e.g., s3://bucket/dataset) or list of target URIs.
     user_context : str
         The identity/context of the caller.
     columns_to_read : list of str, optional

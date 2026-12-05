@@ -45,7 +45,7 @@ pub async fn resolve_and_verify_license(
     }
 
     // 3: S3 Fallback
-    let policy_bucket = &config.policy.central_bucket;
+    let policy_bucket = crate::config::resolver::normalize_bucket_name(&config.policy.central_bucket);
     if !policy_bucket.is_empty() {
         let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
         if !config.storage.endpoint.is_empty() {
@@ -55,9 +55,12 @@ pub async fn resolve_and_verify_license(
             loader = loader.region(aws_config::Region::new(config.storage.region.clone()));
         }
         let sdk_config = loader.load().await;
-        let client = aws_sdk_s3::Client::new(&sdk_config);
+        let s3_config = aws_sdk_s3::config::Builder::from(&sdk_config)
+            .force_path_style(true)
+            .build();
+        let client = aws_sdk_s3::Client::from_conf(s3_config);
 
-        return try_resolve_s3(&client, policy_bucket).await;
+        return try_resolve_s3(&client, &policy_bucket).await;
     }
 
     Err(LicenseError::Unlicensed)

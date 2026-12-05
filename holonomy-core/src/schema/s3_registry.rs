@@ -36,18 +36,52 @@ impl S3SchemaRegistryProvider {
             rt.block_on(do_async)
         };
 
-        Self { bucket, client }
+        Self {
+            bucket: crate::config::resolver::normalize_bucket_name(&bucket),
+            client,
+        }
+    }
+
+    pub fn from_client(bucket: String, client: Client) -> Self {
+        Self {
+            bucket: crate::config::resolver::normalize_bucket_name(&bucket),
+            client,
+        }
+    }
+
+    pub fn encode_contract_key(target: &str) -> String {
+        use base64::Engine;
+        let target_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(target.as_bytes());
+        format!("{}.json", target_b64)
+    }
+
+    pub async fn publish_contract(&self, target: &str, contract_json: &str) -> Result<String, String> {
+        crate::linter::validator::Validator::from_json(contract_json)
+            .map_err(|e| format!("Invalid contract JSON: {}", e))?;
+
+        let key = Self::encode_contract_key(target);
+        let body = aws_sdk_s3::primitives::ByteStream::from(contract_json.as_bytes().to_vec());
+
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .body(body)
+            .content_type("application/json")
+            .send()
+            .await
+            .map_err(|e| format!("Failed to upload contract to S3: {}", e))?;
+
+        Ok(key)
     }
 }
 
 impl SchemaRegistryProvider for S3SchemaRegistryProvider {
     fn resolve_contract(&self, target: &str) -> Option<String> {
-        use base64::Engine;
         let bucket = self.bucket.clone();
         let client = self.client.clone();
 
-        let target_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(target.as_bytes());
-        let key = format!("{}.json", target_b64);
+        let key = Self::encode_contract_key(target);
 
         let do_async = async move {
             let resp = client

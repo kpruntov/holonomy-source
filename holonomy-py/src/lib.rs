@@ -225,7 +225,7 @@ fn build_engine_state(
     let dek_cache = Arc::new(DekCache::default());
 
     // @trace TASK-076
-    let bucket = config.policy.central_bucket.clone();
+    let bucket = holonomy_core::config::resolver::normalize_bucket_name(&config.policy.central_bucket);
     if bucket.is_empty() {
         return Err("HOLONOMY_POLICY_BUCKET environment variable is required".to_string());
     }
@@ -256,7 +256,13 @@ fn build_engine_state(
                 };
 
                 let adapter = get_runtime().block_on(async {
-                    holonomy_core::adapters::gcp::GcpAdapter::new(key_id, endpoint).await
+                    holonomy_core::adapters::gcp::GcpAdapter::new_with_credentials(
+                        key_id,
+                        endpoint,
+                        Some(config.kms.credential.as_str()),
+                        Some(config.kms.token_file_path.as_str()),
+                    )
+                    .await
                 })
                 .map_err(|e| format!("Failed to initialize GCP KMS Adapter. Are you logged in to GCP? Try running `gcloud auth application-default login`. Underlying error: {}", e))?;
 
@@ -530,11 +536,17 @@ fn read(
 use arrow::array::RecordBatchReader;
 use holonomy_core::manager::scan_orchestrator::ScanOrchestrator;
 
+#[derive(FromPyObject)]
+enum TargetInput {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
 /// Scans data lazily using the globally resolved configuration.
 #[pyfunction]
 #[pyo3(signature = (target, user_context=None, columns_to_read=None, purpose=None, filters_json=None, contract_json=None, assumed_role=None))]
 fn scan(
-    target: String,
+    target: TargetInput,
     user_context: Option<String>,
     columns_to_read: Option<Vec<String>>,
     purpose: Option<String>,
@@ -542,6 +554,23 @@ fn scan(
     contract_json: Option<String>,
     assumed_role: Option<String>,
 ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
+    let targets: Vec<String> = match target {
+        TargetInput::Single(s) => vec![s],
+        TargetInput::Multiple(v) => v,
+    };
+    if targets.is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "targets list cannot be empty",
+        ));
+    }
+    let all_local = targets.iter().all(|t| t.starts_with("file://"));
+    let any_local = targets.iter().any(|t| t.starts_with("file://"));
+    if any_local && !all_local {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Cannot mix local file:// and remote targets in a single scan",
+        ));
+    }
+
     let user_ctx_str = user_context.ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err("MissingIdentityError: user_context is required")
     })?;
@@ -571,7 +600,7 @@ fn scan(
         let aws_config = loader.load().await;
 
         let s3_client: Arc<dyn holonomy_core::ingestion::s3_client::IngestionProvider> =
-            if target.starts_with("file://") {
+            if all_local {
                 Arc::new(holonomy_core::ingestion::local_file_provider::LocalFileProvider)
             } else {
                 Arc::new(S3Client::new(Some(aws_config)))
@@ -587,7 +616,7 @@ fn scan(
 
         let reader = orchestrator
             .scan(
-                vec![target.to_string()],
+                targets,
                 purpose.as_deref(),
                 &user_ctx,
                 columns_to_read,
@@ -625,7 +654,7 @@ fn parse_target(target: &str, config_endpoint: Option<String>) -> (String, Strin
             let key = parts[4..].join("/");
             return (bucket, key, Some(endpoint));
         }
-    } else if target.starts_with("s3://") {
+    } else if target.starts_with("s3://") || target.starts_with("r2://") {
         let parts: Vec<&str> = target.split('/').collect();
         if parts.len() >= 4 {
             let bucket = parts[2].to_string();

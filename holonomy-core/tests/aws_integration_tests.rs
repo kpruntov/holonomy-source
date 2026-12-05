@@ -111,3 +111,95 @@ async fn test_aws_kms_and_s3_localstack() {
         .expect("Failed to download");
     assert_eq!(b"hello s3".as_slice(), downloaded.as_slice());
 }
+
+#[tokio::test]
+async fn test_aws_kms_mock_server_and_aad_context() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as base64_standard};
+    use holonomy_core::manager::crypto_manager::{CryptoError, KmsProvider};
+    use mockito::Server;
+
+    let mut server = Server::new_async().await;
+    let sdk_config = aws_config::defaults(BehaviorVersion::latest())
+        .endpoint_url(server.url())
+        .region(aws_config::Region::new("us-east-1"))
+        .credentials_provider(aws_credential_types::Credentials::new(
+            "test", "test", None, None, "test",
+        ))
+        .load()
+        .await;
+
+    let adapter = AwsAdapter::new(
+        &sdk_config,
+        "arn:aws:kms:us-east-1:123456789012:key/test-key".to_string(),
+    );
+
+    let plaintext = b"aws_secret_dek_1";
+    let wrapped_blob = b"aws_wrapped_dek";
+
+    let mut ctx = std::collections::BTreeMap::new();
+    ctx.insert("dataset".to_string(), "s3://bucket/table".to_string());
+
+    let mut wrong_ctx = std::collections::BTreeMap::new();
+    wrong_ctx.insert("dataset".to_string(), "s3://bucket/other".to_string());
+
+    let encrypt_mock = server
+        .mock("POST", "/")
+        .match_header("x-amz-target", "TrentService.Encrypt")
+        .match_body(mockito::Matcher::Regex(
+            r#""dataset"\s*:\s*"s3://bucket/table""#.to_string(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/x-amz-json-1.1")
+        .with_body(format!(
+            r#"{{"CiphertextBlob":"{}"}}"#,
+            base64_standard.encode(wrapped_blob)
+        ))
+        .create_async()
+        .await;
+
+    let decrypt_mock = server
+        .mock("POST", "/")
+        .match_header("x-amz-target", "TrentService.Decrypt")
+        .match_body(mockito::Matcher::Regex(
+            r#""dataset"\s*:\s*"s3://bucket/table""#.to_string(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/x-amz-json-1.1")
+        .with_body(format!(
+            r#"{{"Plaintext":"{}"}}"#,
+            base64_standard.encode(plaintext)
+        ))
+        .create_async()
+        .await;
+
+    let decrypt_fail_mock = server
+        .mock("POST", "/")
+        .match_header("x-amz-target", "TrentService.Decrypt")
+        .match_body(mockito::Matcher::Regex(
+            r#""dataset"\s*:\s*"s3://bucket/other""#.to_string(),
+        ))
+        .with_status(400)
+        .with_header("content-type", "application/x-amz-json-1.1")
+        .with_body(r#"{"__type":"InvalidCiphertextException","message":"AAD mismatch"}"#)
+        .create_async()
+        .await;
+
+    let wrapped = adapter
+        .wrap_key(plaintext, Some(&ctx))
+        .await
+        .expect("AWS wrap_key should succeed");
+    assert_eq!(wrapped, wrapped_blob);
+
+    let decrypted = adapter
+        .decrypt_dek(&wrapped, Some(&ctx))
+        .await
+        .expect("AWS decrypt_dek with matching context should succeed");
+    assert_eq!(decrypted, plaintext);
+
+    let wrong_res = adapter.decrypt_dek(&wrapped, Some(&wrong_ctx)).await;
+    assert!(matches!(wrong_res, Err(CryptoError::KmsFailed(_))));
+
+    encrypt_mock.assert_async().await;
+    decrypt_mock.assert_async().await;
+    decrypt_fail_mock.assert_async().await;
+}

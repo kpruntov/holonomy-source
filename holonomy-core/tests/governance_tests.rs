@@ -181,10 +181,12 @@ fn test_semantic_lookup_and_fail_closed() {
 
     let policy = PolicyManifest {
         version: "1.0".to_string(),
+        expires_at: None,
         principals,
         encryption: Some(holonomy_core::policy::manifest::EncryptionBlock {
             required_tags: vec![],
             required_columns: vec!["salary_sensitive".to_string(), "join_date".to_string()],
+            excluded_columns: vec![],
         }),
         purpose_bindings: None,
     };
@@ -242,10 +244,12 @@ fn test_semantic_lookup_and_fail_closed() {
 
     let admin_policy_manifest = PolicyManifest {
         version: "1.0".to_string(),
+        expires_at: None,
         principals: admin_principals,
         encryption: Some(holonomy_core::policy::manifest::EncryptionBlock {
             required_tags: vec![],
             required_columns: vec!["id_field".to_string()],
+            excluded_columns: vec![],
         }),
         purpose_bindings: None,
     };
@@ -317,6 +321,7 @@ fn test_role_resolution() {
 
     let policy = PolicyManifest {
         version: "1.0".to_string(),
+        expires_at: None,
         principals: principals_map,
         encryption: None,
         purpose_bindings: Some({
@@ -375,4 +380,25 @@ fn test_role_resolution() {
     };
     let res = GovernanceManager::resolve_active_role(&user_ctx_single, &policy, None, None);
     assert_eq!(res.unwrap(), "analyst");
+}
+
+#[test]
+fn test_salted_hash_respects_configured_salt() {
+    use sha2::{Digest, Sha256};
+
+    let input = "kirill@example.com";
+    let emails = StringArray::from(vec![Some(input)]);
+    let hashed_arc =
+        GovernanceEngine::mask_string_column(&emails, MaskingPolicy::Hash).expect("Masking failed");
+    let hashed = hashed_arc.as_any().downcast_ref::<StringArray>().unwrap();
+
+    let configured_salt = &holonomy_core::config::resolver::get_config().policy.hash_salt;
+    let mut expected_hasher = Sha256::new();
+    expected_hasher.update(configured_salt.as_bytes());
+    expected_hasher.update(input.as_bytes());
+    let expected_salted = hex::encode(expected_hasher.finalize());
+
+    let unsalted = hex::encode(Sha256::digest(input.as_bytes()));
+    assert_eq!(hashed.value(0), expected_salted);
+    assert_ne!(hashed.value(0), unsalted);
 }

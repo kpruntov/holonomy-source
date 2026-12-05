@@ -22,6 +22,8 @@ pub struct PolicyEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PolicyManifest {
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
     #[serde(default, alias = "roles")]
     pub principals: HashMap<String, PrincipalPolicy>,
     #[serde(default)]
@@ -36,6 +38,8 @@ pub struct EncryptionBlock {
     pub required_tags: Vec<String>,
     #[serde(default)]
     pub required_columns: Vec<String>,
+    #[serde(default)]
+    pub excluded_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -95,9 +99,21 @@ impl PolicyManifest {
                         self_enc.required_tags.push(tag);
                     }
                 }
-                for col in other_enc.required_columns {
-                    if !self_enc.required_columns.contains(&col) {
-                        self_enc.required_columns.push(col);
+                for col in &other_enc.required_columns {
+                    if !self_enc.required_columns.contains(col) {
+                        self_enc.required_columns.push(col.clone());
+                    }
+                    self_enc
+                        .excluded_columns
+                        .retain(|ex| !ex.eq_ignore_ascii_case(col));
+                }
+                for ex in other_enc.excluded_columns {
+                    if !self_enc
+                        .excluded_columns
+                        .iter()
+                        .any(|cur| cur.eq_ignore_ascii_case(&ex))
+                    {
+                        self_enc.excluded_columns.push(ex);
                     }
                 }
             } else {
@@ -115,6 +131,28 @@ impl PolicyManifest {
                 self.purpose_bindings = Some(other_pb);
             }
         }
+
+        // Merge expires_at: preserve the earliest (most restrictive) valid expiration
+        self.expires_at = match (self.expires_at.take(), other.expires_at) {
+            (Some(a), Some(b)) => {
+                match (
+                    chrono::DateTime::parse_from_rfc3339(&a),
+                    chrono::DateTime::parse_from_rfc3339(&b),
+                ) {
+                    (Ok(dt_a), Ok(dt_b)) => {
+                        if dt_a <= dt_b {
+                            Some(a)
+                        } else {
+                            Some(b)
+                        }
+                    }
+                    _ => Some(b),
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
 
         self
     }

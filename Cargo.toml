@@ -5,3 +5,10 @@ members = [
     "holonomy-py"
 ]
 resolver = "2"
+
+# Cap DWARF debug info in dev/test builds to prevent multi-dozen-GB target bloat.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

@@ -237,6 +237,30 @@ impl ScanOrchestrator {
 
             .map_err(|e| e.to_string())?;
 
+        // Enforce homogeneous policy boundary across all targets in a multi-target scan
+        for other_target in targets.iter().skip(1) {
+            let other_policies = self
+                ._policy_manager
+                .discover_policies(other_target)
+                .map_err(|e| e.to_string())?;
+
+            self._policy_manager
+                .verify_signatures(&other_policies)
+                .map_err(|e| e.to_string())?;
+
+            let other_merged = self
+                ._policy_manager
+                .merge_layers(&other_policies)
+                .map_err(|e| e.to_string())?;
+
+            if other_merged != merged_policy {
+                return Err(format!(
+                    "Heterogeneous policy boundary violation: target '{}' resolves to a different policy than '{}'",
+                    other_target, first_target
+                ));
+            }
+        }
+
 
 
         // 0. Fetch and apply DEK sidecar cache warming (LF-057)
@@ -531,7 +555,7 @@ impl ScanOrchestrator {
 
                 if let Ok(field) = us.field_with_name(col_name) {
 
-                    final_fields.push(field.clone());
+                    final_fields.push(field.clone().with_nullable(true));
 
                 } else {
 
@@ -545,7 +569,7 @@ impl ScanOrchestrator {
 
                     {
 
-                        final_fields.push(file_schema.field(idx).clone());
+                        final_fields.push(file_schema.field(idx).clone().with_nullable(true));
 
                     } else {
 
@@ -587,7 +611,7 @@ impl ScanOrchestrator {
 
                 {
 
-                    final_fields.push(file_schema.field(idx).clone());
+                    final_fields.push(file_schema.field(idx).clone().with_nullable(true));
 
                 } else {
 
@@ -669,30 +693,33 @@ impl ScanOrchestrator {
 
 
 
+        let file_signature = if targets.len() == 1 {
+            targets[0].clone()
+        } else {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(targets.join("\n").as_bytes());
+            let digest_hex = hex::encode(hasher.finalize());
+            format!(
+                "{} (+{} targets; sha256:{})",
+                first_target,
+                targets.len() - 1,
+                &digest_hex[..16]
+            )
+        };
+
         let event = AuditEvent {
-
             timestamp: Utc::now(),
-
-
 
             user_hash: user_hash.to_string(),
 
-
-
-            file_signature: targets.join(","),
-
-
+            file_signature,
 
             accessed_columns: Some(projected_cols.clone()),
 
-
-
             business_purpose: valid_purpose.to_string(),
 
-
-
             action: Action::Read,
-
         };
 
 

@@ -214,6 +214,82 @@ fn merge_config(base: &mut Configuration, over: Configuration) {
     }
 }
 
+/// Normalizes an S3/R2 bucket name by stripping optional `s3://` or `r2://` scheme prefixes and slashes.
+pub fn normalize_bucket_name(bucket: &str) -> String {
+    let trimmed = bucket.trim();
+    let without_scheme = trimmed
+        .strip_prefix("s3://")
+        .or_else(|| trimmed.strip_prefix("r2://"))
+        .unwrap_or(trimmed);
+    without_scheme.trim_matches('/').to_string()
+}
+
+/// Resolves the platform-standardized system configuration file path.
+pub fn system_config_path_for_os(os: &str, program_data: Option<&str>) -> PathBuf {
+    match os {
+        "windows" => PathBuf::from(
+            program_data
+                .filter(|s| !s.is_empty())
+                .unwrap_or(r"C:\ProgramData"),
+        )
+        .join("Holonomy")
+        .join("config.toml"),
+        "macos" => PathBuf::from("/Library/Application Support/Holonomy/config.toml"),
+        _ => PathBuf::from("/etc/holonomy/config.toml"),
+    }
+}
+
+/// Resolves the platform-standardized user configuration file path.
+pub fn user_config_path_for_os(
+    os: &str,
+    xdg_config_home: Option<&str>,
+    appdata: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    match os {
+        "windows" => appdata
+            .filter(|s| !s.is_empty())
+            .map(|a| PathBuf::from(a).join("Holonomy").join("config.toml")),
+        "macos" => {
+            if let Some(xdg) = xdg_config_home.filter(|s| !s.is_empty()) {
+                Some(PathBuf::from(xdg).join("holonomy/config.toml"))
+            } else {
+                home.filter(|s| !s.is_empty()).map(|h| {
+                    PathBuf::from(h).join("Library/Application Support/Holonomy/config.toml")
+                })
+            }
+        }
+        _ => {
+            if let Some(xdg) = xdg_config_home.filter(|s| !s.is_empty()) {
+                Some(PathBuf::from(xdg).join("holonomy/config.toml"))
+            } else {
+                home.filter(|s| !s.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config/holonomy/config.toml"))
+            }
+        }
+    }
+}
+
+pub fn default_system_config_path() -> PathBuf {
+    let program_data = env::var("PROGRAMDATA").ok();
+    system_config_path_for_os(std::env::consts::OS, program_data.as_deref())
+}
+
+pub fn default_user_config_path() -> Option<PathBuf> {
+    let xdg = env::var("XDG_CONFIG_HOME").ok();
+    let appdata = env::var("APPDATA").ok();
+    let home = env::var("HOME")
+        .ok()
+        .or_else(|| dirs::home_dir().map(|p| p.to_string_lossy().into_owned()));
+    user_config_path_for_os(
+        std::env::consts::OS,
+        xdg.as_deref(),
+        appdata.as_deref(),
+        home.as_deref(),
+    )
+    .or_else(|| dirs::config_dir().map(|d| d.join("holonomy/config.toml")))
+}
+
 /// Performs the hierarchical resolution loop (P1-P6).
 pub fn resolve_configuration(
     programmatic: Option<Configuration>,
@@ -222,19 +298,15 @@ pub fn resolve_configuration(
     let mut merged = Configuration::default();
 
     // Layer 5: System TOML
-    if let Ok(content) = fs::read_to_string("/etc/holonomy/config.toml")
+    if let Ok(content) = fs::read_to_string(default_system_config_path())
         && let Ok(cfg) = Configuration::from_toml(&content)
     {
         merge_config(&mut merged, cfg);
     }
 
     // Layer 4: User TOML
-    let xdg_config_home = env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| {
-        let home = env::var("HOME").unwrap_or_else(|_| "".to_string());
-        format!("{}/.config", home)
-    });
-    let user_toml_path = PathBuf::from(xdg_config_home).join("holonomy/config.toml");
-    if let Ok(content) = fs::read_to_string(user_toml_path)
+    if let Some(user_toml_path) = default_user_config_path()
+        && let Ok(content) = fs::read_to_string(user_toml_path)
         && let Ok(cfg) = Configuration::from_toml(&content)
     {
         merge_config(&mut merged, cfg);
@@ -464,5 +536,75 @@ pub fn resolve_configuration(
         license: ResolvedLicenseConfig {
             key: merged.license.as_ref().and_then(|l| l.key.clone()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cross_platform_system_and_user_config_paths() {
+        // Linux
+        assert_eq!(
+            system_config_path_for_os("linux", None),
+            PathBuf::from("/etc/holonomy/config.toml")
+        );
+        assert_eq!(
+            user_config_path_for_os("linux", None, None, Some("/home/alice")),
+            Some(PathBuf::from("/home/alice/.config/holonomy/config.toml"))
+        );
+        assert_eq!(
+            user_config_path_for_os("linux", Some("/custom/xdg"), None, Some("/home/alice")),
+            Some(PathBuf::from("/custom/xdg/holonomy/config.toml"))
+        );
+
+        // macOS
+        assert_eq!(
+            system_config_path_for_os("macos", None),
+            PathBuf::from("/Library/Application Support/Holonomy/config.toml")
+        );
+        assert_eq!(
+            user_config_path_for_os("macos", None, None, Some("/Users/alice")),
+            Some(PathBuf::from(
+                "/Users/alice/Library/Application Support/Holonomy/config.toml"
+            ))
+        );
+        assert_eq!(
+            user_config_path_for_os("macos", Some("/tmp/xdg"), None, Some("/Users/alice")),
+            Some(PathBuf::from("/tmp/xdg/holonomy/config.toml"))
+        );
+
+        // Windows
+        assert_eq!(
+            system_config_path_for_os("windows", Some(r"D:\ProgramData")),
+            PathBuf::from(r"D:\ProgramData")
+                .join("Holonomy")
+                .join("config.toml")
+        );
+        assert_eq!(
+            system_config_path_for_os("windows", None),
+            PathBuf::from(r"C:\ProgramData")
+                .join("Holonomy")
+                .join("config.toml")
+        );
+        assert_eq!(
+            user_config_path_for_os("windows", None, Some(r"C:\Users\Alice\AppData\Roaming"), None),
+            Some(
+                PathBuf::from(r"C:\Users\Alice\AppData\Roaming")
+                    .join("Holonomy")
+                    .join("config.toml")
+            )
+        );
+    }
+
+    #[test]
+    fn test_normalize_bucket_name() {
+        assert_eq!(
+            normalize_bucket_name("r2://holonomy-test-policy-bucket"),
+            "holonomy-test-policy-bucket"
+        );
+        assert_eq!(normalize_bucket_name("s3://my-bucket/"), "my-bucket");
+        assert_eq!(normalize_bucket_name("  plain-bucket  "), "plain-bucket");
     }
 }

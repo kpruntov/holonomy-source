@@ -104,7 +104,7 @@ async fn test_auth_logout_success() {
     config.auth.credential_file = Some(creds_path.to_str().unwrap().to_string());
 
     assert!(creds_path.exists());
-    let result = crate::cmd_auth::perform_logout_with_config(&config);
+    let result = crate::cmd_auth::perform_logout_with_config(&config).await;
     assert!(result.is_ok());
     assert!(!creds_path.exists());
 }
@@ -119,7 +119,74 @@ async fn test_auth_logout_no_file() {
     config.auth.credential_file = Some(creds_path.to_str().unwrap().to_string());
 
     assert!(!creds_path.exists());
-    let result = crate::cmd_auth::perform_logout_with_config(&config);
+    let result = crate::cmd_auth::perform_logout_with_config(&config).await;
     // Should succeed gracefully if file doesn't exist
     assert!(result.is_ok());
+}
+
+#[tokio::test]
+#[serial]
+async fn test_auth_logout_revokes_token_via_rfc7009() {
+    use wiremock::matchers::body_string_contains;
+
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issuer": mock_server.uri(),
+            "revocation_endpoint": format!("{}/oauth2/revoke", mock_server.uri())
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth2/revoke"))
+        .and(body_string_contains("token=secret-access-token"))
+        .and(body_string_contains("client_id=test-client"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let creds_path = temp_dir.path().join("credentials");
+    fs::write(&creds_path, "secret-access-token").unwrap();
+
+    let mut config = holonomy_core::config::resolver::ResolvedConfiguration::default();
+    config.auth.issuer = mock_server.uri();
+    config.auth.client_id = "test-client".to_string();
+    config.auth.credential_file = Some(creds_path.to_str().unwrap().to_string());
+
+    let result = crate::cmd_auth::perform_logout_with_config(&config).await;
+    assert!(result.is_ok());
+    assert!(!creds_path.exists());
+    mock_server.verify().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_auth_logout_clears_local_credentials_when_idp_unreachable() {
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/protocol/openid-connect/revoke"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let creds_path = temp_dir.path().join("credentials");
+    fs::write(&creds_path, "secret-access-token").unwrap();
+
+    let mut config = holonomy_core::config::resolver::ResolvedConfiguration::default();
+    config.auth.issuer = mock_server.uri();
+    config.auth.credential_file = Some(creds_path.to_str().unwrap().to_string());
+
+    let result = crate::cmd_auth::perform_logout_with_config(&config).await;
+    assert!(result.is_ok());
+    assert!(!creds_path.exists());
+    mock_server.verify().await;
 }

@@ -1,4 +1,5 @@
 import pyarrow as pa
+import pyarrow.parquet as pq
 import os
 FIXTURE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../test_fixtures"))
 import pytest
@@ -56,4 +57,9 @@ def test_writer_context_manager():
         writer.write_batch(batch2)
         
     assert os.path.exists("/tmp/test_writer_output.parquet")
-    assert os.path.exists("/tmp/test_writer_output.parquet")
+    pf = pq.ParquetFile("/tmp/test_writer_output.parquet")
+    assert pf.metadata.num_rows == 4
+    assert pf.schema_arrow.names == ["id", "name"]
+    with pytest.raises(OSError, match="encrypted"):
+        pq.read_table("/tmp/test_writer_output.parquet")
+    os.remove("/tmp/test_writer_output.parquet")

@@ -39,18 +39,75 @@ pub async fn perform_login() -> Result<(), AuthError> {
     perform_login_with_config(config).await
 }
 
-pub fn perform_logout() -> Result<(), AuthError> {
+pub async fn perform_logout() -> Result<(), AuthError> {
     // @trace TASK-134
     let config = holonomy_core::config::resolver::get_config();
-    perform_logout_with_config(config)
+    perform_logout_with_config(config).await
 }
 
-pub fn perform_logout_with_config(
+pub async fn perform_logout_with_config(
     config: &holonomy_core::config::resolver::ResolvedConfiguration,
 ) -> Result<(), AuthError> {
     let credentials_path = get_credentials_path(config)?;
 
     if credentials_path.exists() {
+        let token = fs::read_to_string(&credentials_path)?.trim().to_string();
+
+        if !config.auth.issuer.is_empty() && !token.is_empty() {
+            let issuer = config.auth.issuer.trim_end_matches('/');
+            let client_id = if config.auth.client_id.is_empty() {
+                "holonomy-cli"
+            } else {
+                config.auth.client_id.as_str()
+            };
+
+            if let Ok(client) = Client::builder().timeout(Duration::from_secs(5)).build() {
+                let discovery_url = format!("{}/.well-known/openid-configuration", issuer);
+                let discovered_revocation = match client.get(&discovery_url).send().await {
+                    Ok(resp) if resp.status().is_success() => resp
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v.get("revocation_endpoint")
+                                .and_then(|ep| ep.as_str())
+                                .map(str::to_string)
+                        }),
+                    _ => None,
+                };
+
+                let revocation_endpoint = discovered_revocation
+                    .unwrap_or_else(|| format!("{}/protocol/openid-connect/revoke", issuer));
+
+                match client
+                    .post(&revocation_endpoint)
+                    .form(&[
+                        ("token", token.as_str()),
+                        ("client_id", client_id),
+                        ("token_type_hint", "access_token"),
+                    ])
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        println!("Remote OIDC token revoked via RFC 7009.");
+                    }
+                    Ok(resp) => {
+                        eprintln!(
+                            "Warning: Remote OIDC token revocation returned status {}; clearing local credentials.",
+                            resp.status()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Warning: Remote OIDC token revocation request failed ({}); clearing local credentials.",
+                            e
+                        );
+                    }
+                }
+            }
+        }
+
         fs::remove_file(&credentials_path)?;
         println!("Successfully logged out. Credentials removed.");
     } else {
