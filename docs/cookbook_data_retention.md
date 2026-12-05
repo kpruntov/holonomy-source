@@ -14,7 +14,7 @@ This technique is known as **Crypto-Shredding**.
 
 ### The Architecture
 1. **Partition-Level Encryption:** When your ETL pipeline writes the Parquet files to S3, it partitions them by time (e.g., monthly). Crucially, Holonomy encrypts the sensitive columns (like `email`) for that specific partition using a KEK unique to that month. The non-sensitive columns (like `transaction_amount`) are left unencrypted.
-2. **The Expiration:** When the retention period for that month expires, you do not touch the Parquet files in S3. Instead, you log into your AWS KMS or Azure Key Vault and **permanently delete the KEK for that month**.
+2. **The Expiration:** When the retention period for that month expires, you do not touch the Parquet files in S3. Instead, you log into your AWS KMS or GCP KMS and **permanently delete the KEK for that month**.
 
 ### The Execution
 The moment the KMS key is destroyed, the PII columns for that specific partition instantly turn into an irreversible mash of encrypted bytes. 

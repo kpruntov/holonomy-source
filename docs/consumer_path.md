@@ -1,10 +1,10 @@
-# 5. The Consumer Path: High-Performance Analytics (Reading)
+# The Consumer Path: High-Performance Analytics (Reading)
 
-## 5.1. The `holonomy.read()` and `holonomy.scan()` APIs
+## The `holonomy.read()` and `holonomy.scan()` APIs
 The consumer path pulls data from remote storage, performs the necessary policy checks and unwrapping, decrypts the chunks, and bridges the result into Python. Holonomy provides two APIs for this depending on whether you want all data at once or as a lazy stream.
 
 ### `holonomy.read()` (In-Memory Array)
-Use this for eagerly reading data into memory as a single PyArrow `Array` or `Table`.
+Use this for eagerly reading a single column into memory as a PyArrow `Array`.
 
 **Method Signature:**
 ```python
@@ -13,7 +13,7 @@ def read(
     user_context: Optional[str] = None,
     columns_to_read: Optional[List[str]] = None,
     purpose: Optional[str] = None,
-    filters: Optional[pyarrow.compute.Expression] = None,
+    filters_json: Optional[str] = None,
     contract_json: Optional[str] = None,
     assumed_role: Optional[str] = None
 ) -> pyarrow.Array
@@ -63,8 +63,8 @@ stream = holonomy.scan(
     filters=(pc.field("age") > 21)
 )
 
-# Consume with Polars seamlessly
-lazy_df = pl.scan_pyarrow_dataset(stream)
+# Consume with Polars via zero-copy Arrow stream
+df = pl.from_arrow(stream)
 ```
 
 **Under the Hood (The Read Orchestration Flow):**
@@ -78,7 +78,7 @@ lazy_df = pl.scan_pyarrow_dataset(stream)
 7. The `simd_ops` engine decrypts the chunks and applies RLS per-column.
 8. The resulting RecordBatch is assembled and returned to Python.
 
-## 5.2. Working with Local Compute Runtimes
+## Working with Local Compute Runtimes
 Because Holonomy operates using the zero-copy Arrow memory model, it is fully agnostic to the downstream execution engine. 
 
 ### Integration with Polars
@@ -94,13 +94,13 @@ arrow_array = holonomy.read("s3://bucket/data", user_context="analyst-role", col
 df = pl.from_arrow(arrow_array)
 ```
 
-For large datasets, use the lazy `holonomy.scan()` interface, which leverages the Arrow C Stream Interface (`FFI_ArrowArrayStream`). This defers execution and allows query engines to push down predicates and projections:
+For large datasets, use `holonomy.scan()`, which returns a `pyarrow.RecordBatchReader` backed by the Arrow C Stream Interface (`FFI_ArrowArrayStream`). This streams batches incrementally and supports row-group pruning and column projection:
 ```python
 # Returns a pyarrow.RecordBatchReader
 stream = holonomy.scan("s3://bucket/data", user_context="analyst-role", columns_to_read=["user_id", "email"])
 
-# Polars can lazily consume this stream
-lazy_df = pl.scan_pyarrow_dataset(stream)
+# Polars can consume this Arrow stream directly
+df = pl.from_arrow(stream)
 ```
 
 ### Integration with DuckDB
@@ -124,7 +124,7 @@ stream = holonomy.scan("s3://bucket/data", user_context="analyst-role", columns_
 res = duckdb.from_arrow(stream).query("stream_tbl", "SELECT * FROM stream_tbl").df()
 ```
 
-## 5.3. Dynamic Column Masking & RLS
+## Dynamic Column Masking & RLS
 Holonomy doesn't just decrypt data; it actively enforces Row-Level Security (RLS) and masking rules during the read process via the `GovernanceManager` and `simd_ops` routines.
 
 ### How the Kernel Evaluates Masking (Without `contract_json`)

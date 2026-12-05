@@ -1,9 +1,9 @@
-# 4. The Producer Path: Secure Data Ingestion (Writing)
+# The Producer Path: Secure Data Ingestion (Writing)
 
-## 4.1. The `holonomy.write()` and `holonomy.Writer()` APIs
+## The `holonomy.write()` and `holonomy.Writer()` APIs
 The producer path is responsible for accepting plaintext data from a Python process, validating it against security contracts, encrypting sensitive columns, and streaming it upstream. Holonomy provides two APIs for this depending on the size of your data.
 
-*(Source of truth: [holonomy-py/python/holonomy/__init__.py](holonomy-py/python/holonomy/__init__.py))*
+*(Source of truth: [holonomy-py/python/holonomy/__init__.py](https://github.com/kpruntov/holonomy-source/blob/main/holonomy-py/python/holonomy/__init__.py))*
 
 ### `holonomy.write()` (Single Batch)
 Use this for writing a single PyArrow `RecordBatch` that fits entirely in memory.
@@ -64,7 +64,7 @@ with holonomy.Writer("s3://my-bucket/huge_dataset.parquet", purpose="etl_job") a
 6. **Concurrent Multipart Uploads**: Encrypted chunks are flushed directly to the target location via the `S3MultipartUploader`. Rather than sequentially awaiting each multi-megabyte chunk to reach S3/R2 over the network, `S3MultipartUploader` utilizes `tokio::spawn` to orchestrate massive parallel ingestion asynchronously, dramatically reducing network IO bottlenecks for large datasets.
 7. **Graceful Drop Guard**: In the event that the Python process crashes, the `write` orchestrator panics, or the upload stream is cancelled prematurely, an RAII `Drop` guard automatically catches the dropped future and issues an `abort_multipart_upload` request to S3/R2 in the background. This prevents orphaned chunk accumulation and storage leakage on the target bucket.
 
-### 4.1.1 Identity Resolution & Auditability
+### Identity Resolution & Auditability
 Because data ingestion (M2M pipelines) is strictly authorized by the KMS credentials (e.g. `GOOGLE_APPLICATION_CREDENTIALS`) rather than an end-user JWT, cryptographic validation is bypassed on writes. However, to ensure secure and accurate audit trails without leaking active Bearer tokens, the Python SDK intelligently resolves the `user_context` through 5 strict scenarios:
 
 1. **Explicit Identity overrides Active ID Token**: If a developer explicitly provides a `user_context` (e.g., `"nightly-etl-pipeline"`) but their environment contains an active human ID token (with a `sub` claim), the explicit string is overridden by the human's `sub` claim to prevent accountability obfuscation, and a warning is logged.
@@ -75,7 +75,7 @@ Because data ingestion (M2M pipelines) is strictly authorized by the KMS credent
 
 *Note: If an explicit `user_context` is provided that structurally resembles a JWT, the SDK will automatically extract its claims rather than logging the raw token string, preventing credential leakage in audit logs.*
 
-## 4.2. Edge Quality Linters & Validations
+## Edge Quality Linters & Validations
 Before encryption begins, the `WriteOrchestrator` invokes the `Validator`. This is the "upstream quarantine block."
 
 ### Hierarchical Data Contract Resolution
@@ -96,7 +96,7 @@ This inspects the metadata footprint of the target URI and scaffolds a structura
 - **Structural Constraints**: The validator strictly checks the PyArrow schema against the resolved JSON definitions.
 - **Failure Mode**: If an unexpected column is present, or if an integer field is passed as a string, the ingestion process is immediately aborted (`Err`), returning a `PyRuntimeError`. This ensures that downstream consumers are never exposed to malformed structures.
 
-## 4.3. Parquet Modular Encryption (PME)
+## Parquet Modular Encryption (PME)
 Holonomy does not encrypt the entire Parquet file as a single blob. Instead, it leverages Parquet Modular Encryption (PME) via its `pme_encrypt.rs` module.
 
 **Why PME is Critical:**
@@ -108,7 +108,7 @@ Holonomy does not encrypt the entire Parquet file as a single blob. Instead, it 
 **Encryption Algorithm:**
 Holonomy utilizes hardware-accelerated **AES-GCM** natively supported by the Apache Parquet specification. This provides authenticated encryption, ensuring that both the confidentiality and the integrity of the data chunks are mathematically guaranteed before they are parsed into Arrow arrays.
 
-## 4.4. Time-Based DEK Caching (Streaming Writes)
+## Time-Based DEK Caching (Streaming Writes)
 During streaming ingestion (where millions of rows are continually flushed to object storage), fetching Data Encryption Keys (DEKs) from the KMS for every single file partition can exhaust KMS API quotas and introduce significant latency.
 
 To mitigate this, Holonomy implements a `WriteDekCache` that operates inside `PmeEncryptor`.

@@ -1,30 +1,30 @@
 <div align="center">
   <h1>Holonomy</h1>
-  <p><strong>Local Data Governance for High-Performance Analytics</strong></p>
+  <p><strong>Client-side data minimization for Parquet in Python</strong></p>
 
   <a href="https://pypi.org/project/holonomy/"><img alt="PyPI" src="https://img.shields.io/pypi/v/holonomy" /></a>
-  <a href="https://github.com/kpruntov/holonomy/blob/master/LICENSE"><img alt="License: BSL" src="https://img.shields.io/badge/License-BSL-blue.svg" /></a>
-  <a href="https://github.com/kpruntov/holonomy/tree/master/docs"><img alt="Docs" src="https://img.shields.io/badge/docs-read-green.svg" /></a>
+  <a href="https://github.com/kpruntov/holonomy-source/blob/main/LICENSE"><img alt="License: BSL-1.1" src="https://img.shields.io/badge/License-BSL--1.1-blue.svg" /></a>
+  <a href="https://kpruntov.github.io/holonomy-source/"><img alt="Docs" src="https://img.shields.io/badge/docs-read-green.svg" /></a>
 </div>
 
-Holonomy is a Data Governance tool designed specifically for local data processing. It enables Data Scientists and Engineers to run high-performance local analytics on highly sensitive enterprise data while strictly enforcing corporate access and data visibility policies. 
+Holonomy is a library for reading and writing encrypted Parquet files with per-role, per-purpose visibility rules. Instead of duplicating tables for every team or routing queries through a proxy, each Python process fetches only the columns KMS allows and masks or filters the rest in memory.
 
-By integrating directly into your Python process, Holonomy decrypts, filters, and masks data locally in memory without requiring complex proxy servers or remote compute clusters.
+KMS is the hard security boundary; in-process masking and telemetry are pragmatic guardrails for trusted teams, not adversarial isolation against a compromised local machine. See [Security & Trust Boundaries](https://github.com/kpruntov/holonomy-source/blob/main/docs/trust_boundaries.md) for the exact threat model.
 
 ![Holonomy Demo](Holonomy_demo.gif)
 
 **Supported Stack:**
-- **KMS:** AWS KMS, GCP KMS.
+- **KMS:** AWS KMS, GCP KMS, HashiCorp Vault (experimental).
 - **Storage:** Local file systems and S3-compatible object storage (AWS S3, Cloudflare R2).
-- **Format:** Exclusively supports Apache Parquet (leveraging Parquet Modular Encryption).
-- **Compute:** Zero-copy integration with Polars, DuckDB, Pandas, and PyArrow.
+- **Format:** Apache Parquet (using Parquet Modular Encryption).
+- **Compute:** Zero-copy Arrow handoff to Polars, DuckDB, Pandas, and PyArrow.
 
 ## Features
 
-- **Local Processing, Enterprise Compliance**: Safely pull encrypted datasets to your local machine. Holonomy evaluates centralized JSON Policy Manifests to dynamically enforce Row-Level Security (RLS) and Data Masking at read-time before the data ever reaches your DataFrame.
-- **In-Process Execution (No Proxies)**: Forget deploying dedicated proxy servers, sidecars, or heavy compute clusters just for governance. Holonomy leverages your existing enterprise infrastructure (KMS, IdP, S3) and runs the actual decryption and policy filtering completely inside your application's Python process. Just run `pip install holonomy`.
-- **Zero-Copy Performance**: Built on a highly concurrent Rust core and the Apache Arrow C Data Interface, Holonomy operates with true zero-copy semantics. The computational overhead for cryptographic validation and policy linting is practically invisible.
-- **Strong Cryptography**: Data is protected at rest. In memory, your data is handled with extreme paranoia: cryptographic keys (DEKs) are forcefully wiped the moment they are no longer needed using the `ZeroizeOnDrop` pattern.
+- **Role- and Purpose-Aware Reads**: Evaluates signed JSON Policy Manifests to apply Row-Level Security (RLS), column masking (`PLAINTEXT`, `REDACT`, salted `HASH`), and sampling caps in memory before returning Arrow data to Python.
+- **In-Process Execution (No Proxies)**: Runs inside your Python process on top of your existing storage, KMS, and OIDC identity provider without deploying separate proxy servers or query clusters. Install via `pip install holonomy`.
+- **Zero-Copy Arrow Integration**: Built on a Rust core (`tokio`, `arrow-rs`) and the Apache Arrow C Data Interface so decrypted and masked batches pass directly to Polars, DuckDB, and PyArrow without extra serialization.
+- **Explicit Trust Boundaries**: Sensitive columns stay unreadable without KMS `Decrypt` permissions. Cached Data Encryption Keys (DEKs) in Holonomy's `DekCache` use `ZeroizeOnDrop` on expiry/drop; post-decryption masking and local heap/crash-dump isolation are documented honestly as soft controls.
 
 ## Installation
 
@@ -77,22 +77,25 @@ print(df)
 
 ## Documentation
 
-Comprehensive documentation is available in the [`docs/`](https://github.com/kpruntov/holonomy-source/blob/main/docs/) directory:
+Comprehensive documentation is available in the [`docs/`](https://github.com/kpruntov/holonomy-source/blob/main/docs/) directory (or on the [docs site](https://kpruntov.github.io/holonomy-source/)):
 
-- [1. Introduction & Core Concepts](https://github.com/kpruntov/holonomy-source/blob/main/docs/1_introduction_and_core_concepts.md)
-- [2. Getting Started & Installation](https://github.com/kpruntov/holonomy-source/blob/main/docs/2_getting_started_and_installation.md)
-- [3. Policy and Governance Engine](https://github.com/kpruntov/holonomy-source/blob/main/docs/3_policy_and_governance_engine.md)
-- [4. Producer Path: Secure Data Ingestion](https://github.com/kpruntov/holonomy-source/blob/main/docs/4_producer_path_secure_data_ingestion.md)
-- [5. Consumer Path: High Performance Analytics](https://github.com/kpruntov/holonomy-source/blob/main/docs/5_consumer_path_high_performance_analytics.md)
-- [6. Advanced Features & Edge Case Handling](https://github.com/kpruntov/holonomy-source/blob/main/docs/6_advanced_features_and_edge_case_handling.md)
-- [7. Infrastructure & Security Integrations](https://github.com/kpruntov/holonomy-source/blob/main/docs/7_infrastructure_and_security_integrations.md)
-- [8. Troubleshooting, Safety & Best Practices](https://github.com/kpruntov/holonomy-source/blob/main/docs/8_troubleshooting_safety_and_best_practices.md)
-- [9. Frequently Asked Questions](https://github.com/kpruntov/holonomy-source/blob/main/docs/9_frequently_asked_questions.md)
+- [Introduction & Core Concepts](https://github.com/kpruntov/holonomy-source/blob/main/docs/introduction.md)
+- [Getting Started & Installation](https://github.com/kpruntov/holonomy-source/blob/main/docs/getting_started.md)
+- [Security & Trust Boundaries](https://github.com/kpruntov/holonomy-source/blob/main/docs/trust_boundaries.md)
+- [Policy and Governance Engine](https://github.com/kpruntov/holonomy-source/blob/main/docs/policy_engine.md)
+- [Producer Path: Secure Data Ingestion](https://github.com/kpruntov/holonomy-source/blob/main/docs/producer_path.md)
+- [Consumer Path: High Performance Analytics](https://github.com/kpruntov/holonomy-source/blob/main/docs/consumer_path.md)
+- [Advanced Features & Edge Case Handling](https://github.com/kpruntov/holonomy-source/blob/main/docs/advanced_features.md)
+- [Infrastructure & Security Integrations](https://github.com/kpruntov/holonomy-source/blob/main/docs/infrastructure.md)
+- [Troubleshooting, Safety & Best Practices](https://github.com/kpruntov/holonomy-source/blob/main/docs/troubleshooting.md)
+- [Frequently Asked Questions](https://github.com/kpruntov/holonomy-source/blob/main/docs/faq.md)
 
-### Authoring Guides
+### Authoring & Reference Guides
 - [Contract Authoring](https://github.com/kpruntov/holonomy-source/blob/main/docs/contract_authoring.md)
 - [Policy Authoring](https://github.com/kpruntov/holonomy-source/blob/main/docs/policy_authoring.md)
 - [CLI Reference](https://github.com/kpruntov/holonomy-source/blob/main/docs/cli_reference.md)
+- [Python SDK API](https://github.com/kpruntov/holonomy-source/blob/main/docs/api/python_sdk.md)
+- [Audit Telemetry API](https://github.com/kpruntov/holonomy-source/blob/main/docs/api/audit_api.md)
 
 ## License
 

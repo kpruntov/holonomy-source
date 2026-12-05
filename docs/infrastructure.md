@@ -1,15 +1,15 @@
-# 7. Infrastructure & Security Integrations
+# Infrastructure & Security Integrations
 
-## 7.1. Key Management Systems (KMS)
-Holonomy relies heavily on external Key Management Systems to perform the cryptographic "Envelope Unwrapping" of the Data Encryption Keys (DEKs). The core encryption logic is entirely agnostic to the provider, relying on extensible adapters located in `holonomy-core/src/adapters/`.
+## Key Management Systems (KMS)
+Holonomy relies on external Key Management Systems to perform cryptographic "Envelope Unwrapping" of the Data Encryption Keys (DEKs). The core encryption logic is agnostic to the provider, using adapters located in `holonomy-core/src/adapters/`.
 
 **Supported Adapters:**
 
-- **AWS KMS**: Fully supported natively using standard AWS credential chains for unwrapping symmetric keys.
-- **GCP KMS**: Fully supported natively using standard Application Default Credentials for unwrapping symmetric keys.
-- **HashiCorp Vault**: Experimental. Ideal for on-premise or multi-cloud environments. Connects via Transit Secrets Engine endpoints. *Note: HashiCorp Vault integration currently requires passing the `VAULT_TOKEN` as a raw environment variable and does not follow the standard programmatic configuration cascade.*
+- **AWS KMS**: Supported natively using standard AWS credential chains for unwrapping symmetric keys.
+- **GCP KMS**: Supported natively using Application Default Credentials (ADC) or an explicit service-account credential/token file (`kms.credential`, `kms.token_file_path`, `HOLONOMY_KMS_CREDENTIAL`, `HOLONOMY_KMS_TOKEN_FILE_PATH`).
+- **HashiCorp Vault**: Experimental. Connects via Transit Secrets Engine endpoints, resolving the Vault token from `kms.credential`, `kms.token_file_path`, or the `VAULT_TOKEN` environment variable.
 
-### 7.1.1. Key Creation Guidelines & Nuances
+### Key Creation Guidelines & Nuances
 
 Holonomy uses **Envelope Encryption**. This means Holonomy generates a random AES-256 Data Encryption Key (DEK) locally, uses the DEK to encrypt the Parquet data, and then asks your KMS to encrypt (wrap) that DEK. Because the DEK is a small, symmetric AES key, your KMS keys **must** be configured specifically for symmetric encryption.
 
@@ -21,7 +21,7 @@ Holonomy uses **Envelope Encryption**. This means Holonomy generates a random AE
 * **HashiCorp Vault:** When creating a key in the Transit engine (e.g., `vault write -f transit/keys/my-key`), the default type (`aes256-gcm96`) works perfectly. Do not use types like `rsa-2048` or `ecdsa-p256`.
 * **Hardware Security Modules (HSM):** HSM-backed symmetric keys are fully supported across all providers (e.g., AWS CloudHSM backend) as long as the KMS exposes them as standard symmetric endpoints.
 
-## 7.2. Enterprise Cloud Authentication & OIDC
+## Enterprise Cloud Authentication & OIDC
 
 Holonomy implements strict cryptographic OpenID Connect (OIDC) identity validation directly at the FFI boundary, ensuring absolute confidence in caller identity before any policies are evaluated.
 
@@ -39,9 +39,9 @@ Your infrastructure or security team must first configure your Identity Provider
 5. **Require PKCE (Optional but Supported):** The Holonomy CLI natively implements PKCE (Proof Key for Code Exchange). You can safely leave "Require PKCE" enabled for this public client; the CLI will automatically generate and send the `code_challenge` and `code_verifier` during the device flow.
 
 #### Step 1b: Granting Access & Writing Policies (Principal Mapping)
-Once the IdP is configured, the Security/Access team must grant the user the appropriate permissions in the IdP, and the Data Owner must write a Holonomy Policy (`.holonomy_contract.json`) that matches those permissions.
+Once the IdP is configured, the Security/Access team grants the user the appropriate groups or roles in the IdP, and the Data Owner writes a Policy Manifest (`holonomy_master_policy.json`) matching those principals.
 
-Holonomy evaluates access by extracting strings from the JWT and flattening them into a single unified list of **"Principals"**. It automatically supports multiple major IdPs by extracting from all of the following JWT claims:
+Holonomy evaluates access by extracting strings from the JWT and flattening them into a single unified list of **"Principals"**. It supports multiple IdPs by extracting from all of the following JWT claims:
 
 *   `sub` (The unique User ID)
 *   `client_id` (The Machine/Service Account ID)
@@ -51,22 +51,31 @@ Holonomy evaluates access by extracting strings from the JWT and flattening them
 
 **How it works in practice:**
 
-1. **In the IdP:** The Security team assigns a user to a specific Group or Role (e.g., assigning a user the Keycloak Realm Role `"data-scientist"`, or an Entra Group `"data-scientist"`). 
-2. **In the JWT:** When the user authenticates, the JWT will contain that string in one of the claims above (e.g., `"realm_access": {"roles": ["data-scientist"]}`).
-3. **In the Policy:** The Data Owner must use that exact string as the key in the `principals` block of the policy:
+1. **In the IdP:** The Security team assigns a user to a Group or Role (e.g., assigning a user the Keycloak Realm Role `"data-scientist"`, or an Entra Group `"data-scientist"`). 
+2. **In the JWT:** When the user authenticates, the JWT contains that string in one of the claims above (e.g., `"realm_access": {"roles": ["data-scientist"]}`).
+3. **In the Policy (`holonomy_master_policy.json`):** Use that exact string as the key in the `principals` block (see the [Policy Authoring Guide](policy_authoring.md)):
 ```json
 {
+  "version": "1.0",
   "principals": {
     "data-scientist": {
-      "allowed_columns": ["id", "email"]
+      "global_row_filters": ["department = 'analytics'"],
+      "column_masks": {
+        "email": "HASH"
+      },
+      "tag_masks": {
+        "pii": "REDACT"
+      }
     },
-    "specific-user-uuid-1234": { 
-      "allowed_columns": ["*"] 
+    "specific-user-uuid-1234": {
+      "column_masks": {
+        "email": "PLAINTEXT"
+      }
     }
-}
+  }
 }
 ```
-If the user's JWT contains `"data-scientist"` in *any* of the supported claims, Holonomy will match it to the `"data-scientist"` block in the policy and grant them the defined access!
+If the user's JWT contains `"data-scientist"` in *any* of the supported claims, Holonomy matches it to the `"data-scientist"` block in the policy and applies those visibility rules.
 
 #### Step 1c: Providing IdP Coordinates to Holonomy
 Holonomy needs to know where your IdP is located so it can fetch the public keys to validate the JWT's signature (`jwks_url`) and initiate the CLI Device Login (`issuer`, `client_id`). 
@@ -130,33 +139,27 @@ For headless environments (Kubernetes, Airflow, GitHub Actions), Holonomy operat
 ### Audience Enforcement (`aud`)
 If your Infra team configured an Audience in Step 1, enforce it by setting `HOLONOMY_AUDIENCE=api://holonomy-prod`. Holonomy will strictly validate the `aud` claim. For internal tools where this is too restrictive, you can safely leave `HOLONOMY_AUDIENCE` unset; Holonomy will still cryptographically verify the RSA signature and Issuer.
 
-## 7.3. Audit Trails & Telemetry
+## Audit Trails & Telemetry
 Every cryptographic action (e.g., DEK unwrap request, Policy rejection, Successful decryption) generates a security event.
 
-To ensure analytics performance is never blocked by security logging, Holonomy uses the `AuditRingBuffer` and `Broadcaster` modules.
+To ensure analytics performance is never blocked by security logging, Holonomy uses the `AuditRingBuffer` and `AuditBroadcaster` modules:
 
-- Events are pushed onto an asynchronous, non-blocking lock-free ring buffer.
-- A dedicated background thread drains this buffer and flushes the events via UDP/HTTPS to your centralized governance dashboard (e.g., Datadog, Splunk) outside the critical data path.
+- Events are pushed onto an asynchronous, non-blocking lock-free ring buffer (`Overflow-Drop` under saturation so queries never stall).
+- A background task drains this buffer and posts batches over HTTP/HTTPS to your configured `telemetry.endpoint` (see [Audit Telemetry API](api/audit_api.md)).
 
-## 7.4. Applying Commercial Licenses
+## Applying Commercial Licenses
 
-Holonomy uses a cascade resolution system to discover and apply commercial license keys. The engine will check the following locations in order, stopping at the first valid license it finds:
+Holonomy uses a cascade resolution system to discover and apply license envelopes. The engine checks the following locations in order, stopping at the first valid license it finds:
 
-1. **Environment Variable:** The easiest way for CI/CD or Docker environments. Set `HOLONOMY_LICENSE_KEY` to the JSON payload of your license envelope.
+1. **Environment Variable:** Set `HOLONOMY_LICENSE_KEY` to the JSON payload of your license envelope.
    ```bash
    export HOLONOMY_LICENSE_KEY='{"signature": "...", "payload": "..."}'
    ```
 
-2. **Configuration File (TOML):** You can provide the license key via any of the standard 6-tier configuration TOML files (e.g., `.holonomy.toml`, `~/.config/holonomy/config.toml`, `/etc/holonomy/config.toml`).
+2. **Configuration File (TOML):** Provide the license key via any of the standard 6-tier configuration TOML files (e.g., `.holonomy.toml`, `~/.config/holonomy/config.toml`, `/etc/holonomy/config.toml`).
    ```toml
    [license]
    key = '''{"signature": "...", "payload": "..."}'''
    ```
 
-3. **Programmatic Override (Python SDK):** If you are wrapping Holonomy in your own application, you can pass the license key directly during initialization.
-   ```python
-   import holonomy
-   holonomy.init(license='{"signature": "...", "payload": "..."}')
-   ```
-
-4. **S3 Central Policy Bucket Fallback:** If no license is found locally, Holonomy will automatically attempt to download a file named `holonomy.lic` from the root of your configured central policy bucket (`policy.central_bucket`). This allows you to deploy a license to your entire organization centrally without updating individual developer workstations.
+3. **S3 Central Policy Bucket Fallback:** If no license is found locally, Holonomy automatically attempts to download a file named `holonomy.lic` from the root of your configured central policy bucket (`policy.central_bucket`). This lets you deploy a license across your organization centrally without updating individual developer workstations.

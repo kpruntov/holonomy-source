@@ -15,6 +15,7 @@ The root object describes the access rules for a specific domain or the global e
 | Field | Type | Description |
 |---|---|---|
 | `version` | String | Semantic version of the policy. |
+| `expires_at` | String (Optional) | Optional ISO 8601 / RFC 3339 expiration timestamp for the policy manifest. |
 | `principals` | Object (Map) | A map where the key is the Principal string (e.g., `"data-scientist"`) and the value is a `PrincipalPolicy`. (Can also be aliased as `roles` in JSON). |
 | `encryption` | Object (Optional) | Defines mandatory encryption constraints (see `EncryptionBlock`). |
 | `purpose_bindings` | Object (Map) | Maps specific business "purposes" to IdP Roles for runtime disambiguation. |
@@ -36,7 +37,7 @@ When defining a mask in `column_masks` or `tag_masks`, Holonomy supports exactly
 
 1. `"PLAINTEXT"`: Explicitly allows the principal to read the raw, unmasked data.
 2. `"REDACT"`: Replaces string values with `"***"`. For all other data types (integers, floats, dates), the entire column is nullified.
-3. `"HASH"`: Computes a deterministic SHA-256 hex digest of string values. Useful for join keys. (Note: Non-string columns are currently returned untouched if HASH is applied to them).
+3. `"HASH"`: Computes a deterministic salted SHA-256 hex digest of string values using `policy.hash_salt` (`HOLONOMY_HASH_SALT`). Useful for join keys. (Note: Non-string columns are currently returned untouched if HASH is applied to them).
 
 ## The `EncryptionBlock` Object
 
@@ -46,6 +47,7 @@ Defines what data MUST be encrypted at rest. The Write Orchestrator will reject 
 |---|---|---|
 | `required_tags` | Array of Strings | Any column in the Data Contract possessing one of these tags MUST be encrypted (e.g., `["pii"]`). |
 | `required_columns` | Array of Strings | Explicit physical columns that MUST be encrypted (e.g., `["ssn"]`). |
+| `excluded_columns` | Array of Strings (Optional) | Physical columns explicitly excluded from mandatory encryption unless listed in `required_columns`. |
 
 ## Example Policy Manifest (JSON)
 

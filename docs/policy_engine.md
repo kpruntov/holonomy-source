@@ -1,6 +1,6 @@
-# 3. The Policy & Governance Engine
+# The Policy & Governance Engine
 
-## 3.1. Policy Engine Configuration
+## Policy Engine Configuration
 
 The Policy & Governance Engine relies on several key configuration variables to locate and securely validate your enterprise data policies:
 
@@ -11,12 +11,12 @@ The Policy & Governance Engine relies on several key configuration variables to 
 **How these are resolved:**
 Holonomy evaluates these variables via a deterministic **6-Tier Configuration Cascade**. It checks for values in a strict order of priority, starting from explicit programmatic overrides in code (`holonomy.init()`), down through environment variables (`HOLONOMY_*`), local project configuration files (`.holonomy.toml`), user/system TOML files, and finally falling back to hardcoded system defaults.
 
-For an extended breakdown of the 4-tier cascade and where you should store specific variables across different deployment environments, please refer to:
+For a detailed breakdown of the 6-tier cascade and where to store specific variables across different deployment environments, please refer to:
 
-- [2. Getting Started & Installation (Section 2.4)](2_getting_started_and_installation.md)
-- [7. Infrastructure & Security Integrations](7_infrastructure_and_security_integrations.md)
+- [Getting Started & Installation](getting_started.md)
+- [Infrastructure & Security Integrations](infrastructure.md)
 
-## 3.2. Data Contracts vs. Policy Manifests
+## Data Contracts vs. Policy Manifests
 
 Holonomy decouples Data Engineering (Data Shape) from Data Governance (Data Access) by using two distinct declarative artifacts: **Data Contracts** and **Policy Manifests**.
 
@@ -25,7 +25,7 @@ Holonomy decouples Data Engineering (Data Shape) from Data Governance (Data Acce
 
 **The Relationship:** A Data Steward defines the Semantic Tags in the Data Contract. The Security team writes a Policy Manifest that applies a masking strategy to that tag (e.g., `{"pii": "REDACT"}`). This perfectly decouples security rules from physical database schemas!
 
-## 3.3. Hierarchical Data Contract Resolution
+## Hierarchical Data Contract Resolution
 
 Holonomy enforces strict edge-linting constraints for data writes by resolving Data Contracts hierarchically. (Note: the `target` being written to can be a remote URI like `s3://...` or a local file path like `file:///tmp/...`):
 
@@ -35,7 +35,7 @@ Holonomy enforces strict edge-linting constraints for data writes by resolving D
 
 *For detailed schema definitions on creating these files, see the [Contract Authoring Guide](contract_authoring.md).*
 
-## 3.4. Centralized Policy Manifests
+## Centralized Policy Manifests
 
 Holonomy prevents local configuration tampering through centralized, cryptographically signed policy manifests. 
 
@@ -87,7 +87,7 @@ Policies must be signed by an authorized administrator (via `ed25519_dalek` elli
 ### Role-Based Access Control (RBAC) via IdP Groups
 Policies map active roles (Principals) to data assets. The strings you define in your policy (like `"data_scientist"`) must exactly match the Groups or Roles returned in the user's JWT from your Enterprise IdP (e.g., Azure AD, Okta, Keycloak). When a user authenticates, Holonomy cross-references their IdP groups against this policy to dynamically enforce access.
 
-## 3.4. Enterprise IdP Integration (JWT Validation)
+## Enterprise IdP Integration (JWT Validation)
 Holonomy supports native integration with Enterprise Identity Providers (IdPs) like Okta, Azure AD, or Ping Identity.
 
 Instead of passing opaque user identifiers to the read/write APIs, clients pass standard OIDC/OAuth JSON Web Tokens (JWTs). 

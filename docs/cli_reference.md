@@ -2,7 +2,7 @@
 
 The `holonomy inspect` CLI is a powerful DevOps and Platform Engineering tool bundled automatically when you install the Holonomy Python wheel. It is designed to safely interact with massive remote datasets, perform structural schema extraction, detect drift, and scaffold JSON Data Contracts—without ever downloading full multi-gigabyte Parquet files.
 
-## 1. Remote Data Inspection
+## Remote Data Inspection
 You can point the CLI directly at cloud storage URIs.
 Holonomy natively supports both AWS S3 and Cloudflare R2 object storage routing.
 
@@ -33,7 +33,7 @@ If you point `holonomy inspect` at a *directory* instead of a single file, the t
 
 If `part-001.parquet` contains a different column layout or type structure than `part-002.parquet`, the CLI will aggressively warn you of structural mutations (Schema Drift) before you attempt to ingest or rely on the data in a downstream pipeline.
 
-## 2. Generating Baseline Data Contracts (`--generate-contract` / `-g`)
+## Generating Baseline Data Contracts (`--generate-contract` / `-g`)
 Instead of manually mapping columns by hand to build a `DataContract` for the `holonomy.write()` validator, you can instruct the CLI to automatically build a baseline JSON Data Contract directly from the physical reality of the Parquet footers.
 
 ```bash
@@ -48,7 +48,7 @@ holonomy inspect s3://my-bucket/dataset/ --generate-contract --output contract.j
 
 You can then pass this `contract.json` into the `holonomy.write()` API to guarantee your structural edge constraints perfectly match the shape of the existing data on S3.
 
-## 3. Policy Management (`holonomy policy`)
+## Policy Management (`holonomy policy`)
 The CLI provides tooling for generating and verifying cryptographic Policy Manifests. Policies manage Data Governance, Role-Based Access Control (RBAC), and Data Masking.
 
 ### Creating Policy Templates & Dummy Policies
@@ -72,15 +72,20 @@ holonomy verify <path/to/policy.json> <public_key_hex> [--signature <signature_h
 ```
 If the policy file is a JSON `PolicyEnvelope` containing a `.signature` field, the `--signature` argument is entirely optional, drastically improving DX.
 
-## 4. Authentication (`holonomy auth`)
-To interact with centralized services or run commands that require identity (e.g., pulling policies), you can authenticate via the OIDC Device Authorization Flow.
+## Authentication (`holonomy auth`)
+To interact with centralized services or run commands that require identity (e.g., pulling policies), you can authenticate via the OIDC Device Authorization Flow:
 
 ```bash
 holonomy auth login
 ```
-This will securely authenticate your CLI session and save the credentials locally.
+This authenticates your CLI session via your configured OIDC issuer and client ID and saves credentials locally (`~/.holonomy/credentials`).
 
-## 5. Cryptographic Signing (`holonomy sign`)
+To clear cached local credentials (and revoke the token if supported by your IdP):
+```bash
+holonomy auth logout
+```
+
+## Cryptographic Signing (`holonomy sign`)
 Before a Policy Manifest can be distributed or uploaded to the centralized Policy Bucket, it must be cryptographically signed using an Ed25519 Private Key.
 
 ```bash
@@ -92,12 +97,13 @@ holonomy sign <path/to/manifest.json> --out signed_envelope.json
 ```
 If you omit the `--key` argument, the CLI will automatically generate a secure Ed25519 key pair, use it to sign the manifest, and print the new private key to the console for you to save securely.
 
-## 6. Contract Management (`holonomy contract`)
-*Coming Soon (Task-080)*
+## Contract Management (`holonomy contract`)
 
 ### Publishing Contracts
-Instead of manually calculating Base64-encoded strings for target URIs, you will be able to seamlessly push local Data Contracts to the centralized Policy Bucket:
+Push a local Data Contract JSON file to your remote schema registry bucket (`policy.central_bucket`, or override with `--bucket`):
 ```bash
-holonomy contract publish --target s3://data-lake/sales/dataset.parquet --file local_contract.json
+holonomy contract publish s3://data-lake/sales/dataset.parquet --file local_contract.json
+# Or override the registry bucket explicitly:
+holonomy contract publish s3://data-lake/sales/dataset.parquet -f local_contract.json -b r2://my-policy-bucket
 ```
-The CLI will handle translating the target to the correct `base64_url_safe(target) + .json` format expected by the backend engine.
+The CLI translates the target URI into the URL-safe Base64 key (`base64_url_safe(target_uri).json`) expected by `S3SchemaRegistryProvider`.

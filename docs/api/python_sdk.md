@@ -6,46 +6,46 @@ This document describes the Python API wrapper for the Holonomy Governance SDK.
 
 ### `holonomy.read(target, user_context=None, columns_to_read=None, purpose=None, filters_json=None, contract_json=None, assumed_role=None)`
 
-Reads a single column from a dataset securely into an Apache Arrow Array.
+Reads a single column from a dataset into an Apache Arrow Array.
 
 **Parameters:**
-- `target` (*str*): S3 URI (e.g., `s3://bucket/key.parquet`) or local file path (e.g., `file:///path/to/file.parquet`) to the dataset.
-- `user_context` (*str, optional*): A JSON Web Token (JWT) or identity string used for authentication, Row-Level Security (RLS), and dynamic data masking. Although marked as optional in the signature, omitting it will raise a `ValueError`.
-- `columns_to_read` (*list of str, optional*): A list containing exactly one column name to read. If not exactly one column, a `ValueError` is raised.
+- `target` (*str*): S3/R2 URI (e.g., `s3://bucket/key.parquet`) or local file path (e.g., `file:///path/to/file.parquet`) to the dataset.
+- `user_context` (*str, optional*): A JSON Web Token (JWT) or identity string used for authentication, Row-Level Security (RLS), and dynamic data masking. When `None`, the SDK resolves credentials automatically from the environment/CLI cascade (`HOLONOMY_CREDENTIAL_FILE`, `HOLONOMY_JWT`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AZURE_FEDERATED_TOKEN_FILE`, Kubernetes SA token, or `~/.holonomy/credentials`).
+- `columns_to_read` (*list of str, optional*): A list containing the column name to read. If omitted or not a single column, an error is raised.
 - `purpose` (*str, optional*): Business purpose for audit logging and contextual policy evaluation.
-- `filters_json` (*str, optional*): Not used in `read()`. (Provided for API signature compatibility only).
+- `filters_json` (*str, optional*): Reserved parameter on `read()`; use `holonomy.scan(..., filters=...)` for predicate pruning.
 - `contract_json` (*str, optional*): Inline JSON string representing a data contract. Overrides any discovered contracts.
-- `assumed_role` (*str, optional*): A specific role to assume if the `user_context` grants multiple roles.
+- `assumed_role` (*str, optional*): A specific role to assume if `user_context` grants multiple roles.
 
 **Returns:**
 - `pyarrow.Array`: A zero-copy pointer from Rust to the decrypted and masked column data.
 
 **Raises:**
-- `ValueError`: If `user_context` is not provided or if `columns_to_read` does not contain exactly one column.
+- `ValueError`: If arguments are invalid or required identity context cannot be resolved.
 - `RuntimeError`: If decryption, policy validation, or storage access fails.
 
 **Recommendations & Limitations:**
-- `read()` is strictly limited to fetching a single column as a PyArrow Array. If you need multiple columns or a tabular structure, you must use `holonomy.scan()`.
-- The entire column data is loaded into memory at once. For large datasets, use `scan()` instead to stream the data.
+- `read()` fetches a single column as a PyArrow Array. If you need multiple columns or a tabular structure, use `holonomy.scan()`.
+- The entire column data is loaded into memory at once. For large datasets, use `scan()` instead to stream batches.
 
-### `holonomy.scan(target, user_context=None, columns_to_read=None, purpose=None, filters_json=None, contract_json=None, assumed_role=None)`
+### `holonomy.scan(target, user_context=None, columns_to_read=None, purpose=None, filters=None, contract_json=None, assumed_role=None)`
 
-Lazily scans a dataset securely, yielding an Apache Arrow `RecordBatchReader`.
+Lazily scans one or more Parquet files, yielding an Apache Arrow `RecordBatchReader`.
 
 **Parameters:**
-- `target` (*str*): S3 URI or local file path to the dataset.
-- `user_context` (*str, optional*): A JWT or identity string used for RLS and data masking. Must be provided or a `ValueError` is raised.
-- `columns_to_read` (*list of str, optional*): List of specific columns to project. If `None`, all columns defined in the schema/contract are projected.
-- `purpose` (*str, optional*): Business purpose for audit logging.
-- `filters_json` (*str, optional*): JSON string representing pushdown predicates (e.g., `[{"column": "age", "op": "Gt", "value": "18"}]`). Used to prune row groups before fetching data.
+- `target` (*str or list of str*): S3/R2 URI, local file path, or list of URIs.
+- `user_context` (*str, optional*): A JWT or identity string used for RLS and data masking. When `None`, resolves credentials automatically from the environment/CLI cascade.
+- `columns_to_read` (*list of str, optional*): List of specific columns to project. If `None`, all columns allowed/present in the schema are projected.
+- `purpose` (*str, optional*): Business purpose for audit logging and role disambiguation.
+- `filters` (*pyarrow.compute.Expression, optional*): PyArrow boolean filter expression (e.g., `pc.field("age") > 18`), serialized internally for row-group min/max pruning before fetching column ranges.
 - `contract_json` (*str, optional*): Inline JSON string representing a data contract.
 - `assumed_role` (*str, optional*): A specific role to assume.
 
 **Returns:**
-- `pyarrow.RecordBatchReader`: An iterable stream of PyArrow `RecordBatch` objects.
+- `pyarrow.RecordBatchReader`: An iterable one-pass stream of PyArrow `RecordBatch` objects.
 
 **Raises:**
-- `ValueError`: If `user_context` is missing.
+- `ValueError`: If arguments are invalid or required identity context cannot be resolved.
 - `RuntimeError`: If initialization, S3 communication, or decryption fails.
 
 **Recommendations & Limitations:**
@@ -95,15 +95,28 @@ with holonomy.Writer("s3://bucket/data.parquet", user_context="token", purpose="
 **Recommendations & Limitations:**
 - **Recommendation:** The `Writer` uses a dedicated Tokio background task to pipeline encryption and S3 multipart uploads. Always use the context manager (`with ...`) to ensure resources are cleaned up and the multipart upload is finalized safely on exit. If an exception occurs inside the `with` block, the upload is aborted to prevent corrupt data.
 
-### `holonomy.init(kms_endpoint=None, kms_region=None, policy_bucket=None, cache_ttl_hours=None)`
+### `holonomy.init(kms_provider=None, kms_endpoint=None, kms_key_id=None, kms_region=None, kms_token_file_path=None, kms_credential=None, policy_bucket=None, cache_ttl_hours=None, hash_salt=None, public_key=None, identity_provider=None, jwks_url=None, audience=None, issuer=None, client_id=None, telemetry_endpoint=None, telemetry_token=None)`
 
-Explicitly configures the Holonomy Core environment programmatically.
+Explicitly configures Holonomy programmatically before the first `read()`, `scan()`, `write()`, or `Writer()` call.
 
 **Parameters:**
-- `kms_endpoint` (*str, optional*): Custom AWS KMS endpoint URL (e.g., for LocalStack testing).
-- `kms_region` (*str, optional*): AWS region for KMS.
-- `policy_bucket` (*str, optional*): Central S3 bucket for downloading master policies.
-- `cache_ttl_hours` (*int, optional*): Time-to-live for cached DEKs and policies.
+- `kms_provider` (*str, optional*): KMS adapter (`"aws"`, `"gcp"`, `"vault"`, or `"mock"`).
+- `kms_endpoint` (*str, optional*): Custom KMS endpoint URL (e.g., Vault address or LocalStack endpoint).
+- `kms_key_id` (*str, optional*): KMS key identifier or resource path.
+- `kms_region` (*str, optional*): Cloud region for AWS KMS.
+- `kms_token_file_path` (*str, optional*): Path to a KMS credential/token file (e.g., GCP service account JSON or Vault token file).
+- `kms_credential` (*str, optional*): Inline KMS credential or Vault token string.
+- `policy_bucket` (*str, optional*): Central S3/R2 bucket for master policies and schema contracts, or `"local"` for local dev mode.
+- `cache_ttl_hours` (*int, optional*): Time-to-live in hours for cached policies (defaults to `24`).
+- `hash_salt` (*str, optional*): Salt string for deterministic `HASH` masking.
+- `public_key` (*str, optional*): 64-hex-character Ed25519 public key for policy signature verification.
+- `identity_provider` (*str, optional*): Identity verification mode (e.g., `"mock"` for local dev mode).
+- `jwks_url` (*str, optional*): OIDC JWKS endpoint URL.
+- `audience` (*str, optional*): Expected JWT `aud` claim.
+- `issuer` (*str, optional*): Expected OIDC `iss` issuer URL.
+- `client_id` (*str, optional*): OIDC client ID.
+- `telemetry_endpoint` (*str, optional*): HTTP/HTTPS endpoint URL for asynchronous audit batches.
+- `telemetry_token` (*str, optional*): Bearer token sent in the `Authorization` header to `telemetry_endpoint`.
 
 **Returns:**
 - `None`

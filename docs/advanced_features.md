@@ -1,13 +1,13 @@
-# 6. Advanced Features & Edge Case Handling
+# Advanced Features & Edge Case Handling
 
-## 6.1. Managing Schema Evolution & Schema Drift
+## Managing Schema Evolution & Schema Drift
 When pointing Holonomy at a remote S3 directory (e.g., `s3://my-bucket/dataset/`), the system must handle the reality that Parquet files created months apart may have different schemas.
 
 Holonomy's `schema::drift` module actively analyzes directories for structural mutations across partition bounds.
 If Holonomy detects that `part-001.parquet` contains a different column layout or type structure than `part-002.parquet`, it emits a `WARNING: Structural mutations (schema drift) detected` alert to `stderr`.
 
 
-## 6.2. Optimizing Network Overhead
+## Optimizing Network Overhead
 Holonomy is engineered to ensure that reading encrypted data over the network is as fast as reading plaintext data.
 
 ### Targeted HTTP Range Requests
@@ -21,7 +21,7 @@ Inside the `S3Client`, Holonomy avoids downloading the entire multi-gigabyte Par
 Every encrypted Parquet file requires a KMS round-trip to unwrap its DEK. Doing this for 1,000 partition files would cripple performance. 
 The `dek_cache.rs` module leverages a highly concurrent, lock-free hash map (`DashMap`) to cache decrypted DEKs in local memory. If a subsequent file shares the same KEK ID, the unwrapping phase is bypassed completely.
 
-## 6.3. The CLI Toolbelt: `holonomy inspect`
+## The CLI Toolbelt: `holonomy inspect`
 Holonomy bundles a powerful, standalone CLI binary designed for DevSecOps and Platform teams to inspect structural schemas without touching raw data.
 
 **Extracting ASCII Schemas:**
@@ -39,9 +39,9 @@ holonomy inspect s3://my-bucket/dataset/
 +-------------+---------------+----------------------+
 ```
 
-**Generating Baseline Policies (`-g`):**
-Instead of manually mapping columns to a JSON policy structure by hand, you can instruct the CLI to automatically build the master policy JSON template directly from the remote Parquet footer:
+**Generating Baseline Data Contracts (`-g`):**
+Instead of manually writing a Data Contract JSON file from scratch, you can instruct the CLI to scaffold a baseline contract directly from the remote Parquet footer:
 ```bash
-holonomy inspect s3://my-bucket/dataset/ --generate-contract --output policy.json
+holonomy inspect s3://my-bucket/dataset/ --generate-contract --output contract.json
 ```
-This safely binds the URI and maps all detected columns to `UNCLASSIFIED_TODO`, drastically reducing setup friction for new datasets.
+This reads the physical and logical Arrow types from the Parquet footer and outputs a valid baseline `DataContract` JSON schema that you can review, add semantic tags (such as `"pii"`) to, and pass to `holonomy.write()` or publish with `holonomy contract publish`.

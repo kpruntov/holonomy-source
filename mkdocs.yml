@@ -1,5 +1,5 @@
 site_name: Holonomy
-site_description: In-Process Data Governance
+site_description: Client-side data minimization for Parquet in Python
 site_url: https://kpruntov.github.io/holonomy-source/
 theme:
   name: material
@@ -10,10 +10,10 @@ theme:
 nav:
   - Home: index.md
   - Core Concepts & Setup:
-    - Introduction & Core Concepts: 1_introduction_and_core_concepts.md
-    - Getting Started: 2_getting_started_and_installation.md
-  - Infrastructure Integrations: 7_infrastructure_and_security_integrations.md
-  - Security & Trust Boundaries: 10_security_and_trust_boundaries.md
+    - Introduction & Core Concepts: introduction.md
+    - Getting Started: getting_started.md
+  - Infrastructure Integrations: infrastructure.md
+  - Security & Trust Boundaries: trust_boundaries.md
   - Cookbooks:
     - Pseudonymization for Analytics: cookbook_pseudonymization.md
     - Purpose-Based Access: cookbook_purpose_based_access.md
@@ -22,10 +22,16 @@ nav:
     - Secure Local Workspaces: cookbook_secure_workspaces.md
     - Production Data for Test Fixtures: cookbook_test_fixtures.md
   - Engine & Paths:
-    - Policy and Governance Engine: 3_policy_and_governance_engine.md
-    - Producer Path: 4_producer_path_secure_data_ingestion.md
-    - Consumer Path: 5_consumer_path_high_performance_analytics.md
+    - Policy and Governance Engine: policy_engine.md
+    - Producer Path: producer_path.md
+    - Consumer Path: consumer_path.md
+  - Reference & Guides:
+    - CLI Reference: cli_reference.md
+    - Contract Authoring: contract_authoring.md
+    - Policy Authoring: policy_authoring.md
+    - Python SDK API: api/python_sdk.md
+    - Audit Telemetry API: api/audit_api.md
   - Advanced:
-    - Advanced Features: 6_advanced_features_and_edge_case_handling.md
-    - Troubleshooting: 8_troubleshooting_safety_and_best_practices.md
-    - FAQ: 9_frequently_asked_questions.md
+    - Advanced Features: advanced_features.md
+    - Troubleshooting: troubleshooting.md
+    - FAQ: faq.md
