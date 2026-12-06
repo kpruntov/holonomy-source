@@ -166,6 +166,7 @@ fn test_pkmt1_parse_and_emit_variants() {
         true,
     );
     let footer_json: serde_json::Value = serde_json::from_slice(&pkmt1_footer).unwrap();
+    assert_eq!(footer_json["internalStorage"].as_bool(), Some(true));
     assert_eq!(footer_json["kmsInstanceID"].as_str(), Some("DEFAULT"));
     assert_eq!(footer_json["kmsInstanceURL"].as_str(), Some("DEFAULT"));
     let parsed_footer = parse_key_material(&pkmt1_footer).unwrap();
@@ -203,6 +204,20 @@ fn test_pkmt1_parse_and_emit_variants() {
     .to_string();
     assert_eq!(
         parse_key_material(external_storage.as_bytes()),
+        Err(KeyMaterialError::UnsupportedExternalStorage)
+    );
+
+    let std_external_storage = json!({
+        "keyMaterialType": "PKMT1",
+        "internalStorage": false,
+        "isFooterKey": false,
+        "doubleWrapping": false,
+        "masterKeyID": "kek-1",
+        "wrappedDEK": b64_wrapped
+    })
+    .to_string();
+    assert_eq!(
+        parse_key_material(std_external_storage.as_bytes()),
         Err(KeyMaterialError::UnsupportedExternalStorage)
     );
 

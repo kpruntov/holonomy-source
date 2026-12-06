@@ -15,13 +15,14 @@ KMS is the hard security boundary; in-process masking and telemetry are pragmati
 
 **Supported Stack:**
 - **KMS:** AWS KMS, GCP KMS, HashiCorp Vault (experimental).
-- **Storage:** Local file systems and S3-compatible object storage (AWS S3, Cloudflare R2).
-- **Format:** Apache Parquet (using Parquet Modular Encryption).
+- **Storage:** Local file systems and S3-compatible object storage (AWS S3, Cloudflare R2, catalog-vended S3 STS).
+- **Format:** Apache Parquet (using Parquet Modular Encryption & `PKMT1`) and Apache Iceberg tables (`holonomy[iceberg]`, CoW + MoR).
 - **Compute:** Zero-copy Arrow handoff to Polars, DuckDB, Pandas, and PyArrow.
 
 ## Features
 
 - **Role- and Purpose-Aware Reads**: Evaluates signed JSON Policy Manifests to apply Row-Level Security (RLS), column masking (`PLAINTEXT`, `REDACT`, salted `HASH`), and sampling caps in memory before returning Arrow data to Python.
+- **Apache Iceberg Gateway (`holonomy[iceberg]`)**: Optional `pyiceberg` integration (`holonomy.iceberg.scan`, `read`, `append`, `overwrite`, and top-level `scan_iceberg`, `read_iceberg`, `write_iceberg`) supporting Copy-on-Write, Merge-on-Read (positional deletes, Puffin deletion vectors, equality deletes), `PARQUET:field_id` schema evolution, catalog-vended S3 credentials, and Spark/Trino `PKMT1` key-material interoperability.
 - **In-Process Execution (No Proxies)**: Runs inside your Python process on top of your existing storage, KMS, and OIDC identity provider without deploying separate proxy servers or query clusters. Install via `pip install holonomy`.
 - **Zero-Copy Arrow Integration**: Built on a Rust core (`tokio`, `arrow-rs`) and the Apache Arrow C Data Interface so decrypted and masked batches pass directly to Polars, DuckDB, and PyArrow without extra serialization.
 - **Explicit Trust Boundaries**: Sensitive columns stay unreadable without KMS `Decrypt` permissions. Cached Data Encryption Keys (DEKs) in Holonomy's `DekCache` use `ZeroizeOnDrop` on expiry/drop; post-decryption masking and local heap/crash-dump isolation are documented honestly as soft controls.
@@ -32,8 +33,11 @@ Install via pip or uv:
 
 ```bash
 pip install holonomy
-# or
+# Optional Apache Iceberg support (installs pyiceberg)
+pip install "holonomy[iceberg]"
+# or with uv
 uv add holonomy
+uv add "holonomy[iceberg]"
 ```
 
 ## Quick Start

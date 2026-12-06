@@ -126,3 +126,33 @@ Explicitly configures Holonomy programmatically before the first `read()`, `scan
 
 **Recommendations & Limitations:**
 - **Recommendation:** Call `init()` at the very beginning of your script if you need to override environment variables. If not called, Holonomy will implicitly initialize with default settings on the first read/write operation.
+
+## Apache Iceberg Gateway (`holonomy[iceberg]`)
+
+Requires `pip install "holonomy[iceberg]"` (`pyiceberg>=0.8.0`, Python `>=3.10`). Plain-Parquet calls (`read`, `scan`, `write`, `Writer`) remain functional without `pyiceberg` installed.
+
+### `holonomy.iceberg.scan(table, columns=None, row_filter=None, purpose=None, user_context=None, filters=None, contract_json=None, assumed_role=None, snapshot_id=None)`
+*(Top-level alias: `holonomy.scan_iceberg`)*
+
+Plans scan tasks from a `pyiceberg` `Table` and returns a lazy `pyarrow.RecordBatchReader` with `PARQUET:field_id` schema alignment, Merge-on-Read delete filtering (positional deletes, Puffin deletion vectors, equality deletes), RBAC masking, and catalog-vended S3 STS support.
+
+### `holonomy.iceberg.read(table, columns=None, row_filter=None, purpose=None, user_context=None, filters=None, contract_json=None, assumed_role=None, snapshot_id=None)`
+*(Top-level alias: `holonomy.read_iceberg`)*
+
+Eagerly materializes `holonomy.iceberg.scan(...)` into a `pyarrow.Table`.
+
+### `holonomy.iceberg.append(table, data=None, purpose=None, user_context=None, contract_json=None, key_material_format="pkmt1", master_key_id=None, snapshot_properties=None, batch=None)`
+
+Validates `data` / `batch` (`pyarrow.RecordBatch`, `pyarrow.Table`, `pyarrow.RecordBatchReader`, or `.to_arrow()`), embeds `PARQUET:field_id` metadata, encrypts protected columns using `key_material_format` (`"pkmt1"` or `"holonomy"`), publishes non-encrypted column manifest statistics, and atomically appends a snapshot.
+
+### `holonomy.iceberg.overwrite(table, data=None, purpose=None, user_context=None, contract_json=None, key_material_format="pkmt1", master_key_id=None, snapshot_properties=None, batch=None)`
+
+Atomically replaces active table data entries in a single Iceberg `OVERWRITE` snapshot transaction.
+
+### `holonomy.write_iceberg(table, data=None, mode="append", purpose=None, user_context=None, contract_json=None, key_material_format="pkmt1", master_key_id=None, snapshot_properties=None, batch=None)`
+
+Top-level Iceberg write helper dispatching to `holonomy.iceberg.append` (`mode="append"`) or `holonomy.iceberg.overwrite` (`mode="overwrite"`).
+
+### `holonomy.iceberg.extract_vended_s3_config(table)` / `holonomy.iceberg.plan_iceberg_scan_tasks(table, columns=None, row_filter=None, snapshot_id=None)`
+
+Inspection utilities returning sanitized vended S3 credentials from `table.io.properties` and the serialized Rust `IcebergScanPlan` inputs `(table_identifier, table_location, table_schema, tasks)`.

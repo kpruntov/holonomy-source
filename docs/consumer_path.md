@@ -140,3 +140,47 @@ If a user requests a column they do not have full plaintext clearance for (based
 - Instead of crashing the application, it returns the column securely masked.
 - Using vectorized SIMD operations, string columns may be replaced with fixed constants (e.g., `***MASKED***`) or `NULL` substitutions.
 - This allows data science pipelines to continue running structurally, even when dealing with highly sensitive datasets where certain cell values are strictly forbidden.
+
+## Apache Iceberg Tables (`holonomy[iceberg]`)
+
+For catalog-managed Apache Iceberg tables (Copy-on-Write and Merge-on-Read), install `holonomy[iceberg]` and pass any `pyiceberg` `Table` object to `holonomy.iceberg.scan()` (`holonomy.scan_iceberg`) or `holonomy.iceberg.read()` (`holonomy.read_iceberg`).
+
+**Method Signatures:**
+```python
+def scan(
+    table,
+    columns: list[str] | None = None,
+    row_filter=None,
+    purpose: str | None = None,
+    user_context: str | None = None,
+    filters=None,
+    contract_json: str | None = None,
+    assumed_role: str | None = None,
+    snapshot_id: int | None = None,
+) -> pyarrow.RecordBatchReader
+
+def read(...) -> pyarrow.Table
+```
+
+**Example:**
+```python
+from pyiceberg.catalog import load_catalog
+from pyiceberg.expressions import EqualTo
+import holonomy
+
+catalog = load_catalog("prod")
+table = catalog.load_table("analytics.users")
+
+# Returns a zero-copy RecordBatchReader with MoR deletes, RBAC, and masking applied
+stream = holonomy.scan_iceberg(
+    table,
+    columns=["id", "email"],
+    row_filter=EqualTo("id", 42),
+    purpose="reporting",
+)
+```
+
+**Key Iceberg Scan Guarantees:**
+- **Catalog Planning + Rust MoR Execution:** `pyiceberg`'s `scan().plan_files()` handles snapshot/manifest resolution and vended S3 credentials (`table.io.properties`), while Rust `ScanOrchestrator` decrypts and applies v2 positional deletes, v3 Puffin deletion vectors (`deletion-vector-v1` + CRC32), and equality deletes before masking.
+- **Schema Evolution via `PARQUET:field_id`:** Renames and added optional columns resolve by Iceberg field ID across historical Parquet files (null-filling evolved missing columns safely). Passing `snapshot_id` resolves the historical snapshot's schema automatically.
+- **Plaintext Oracle Protection:** Caller-supplied `row_filter` / `filters` targeting an encrypted column fail closed with `Access Denied` unless the caller's resolved role holds `PLAINTEXT` permission for that column.

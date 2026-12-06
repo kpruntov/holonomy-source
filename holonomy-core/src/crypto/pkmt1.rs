@@ -32,7 +32,7 @@ pub enum KeyMaterialError {
     )]
     UnsupportedDoubleWrapping,
     #[error(
-        "Unsupported PKMT1 keyMaterialInternalStorage=false: only internal key material storage is supported"
+        "Unsupported PKMT1 internalStorage=false: only internal key material storage is supported"
     )]
     UnsupportedExternalStorage,
     #[error("Missing required key material field '{0}'")]
@@ -72,11 +72,12 @@ pub fn parse_key_material(key_metadata: &[u8]) -> Result<ParsedKeyMaterial, KeyM
                 )));
             }
 
-            if let Some(internal_val) = obj.get("keyMaterialInternalStorage") {
+            if let Some(internal_val) = obj
+                .get("internalStorage")
+                .or_else(|| obj.get("keyMaterialInternalStorage"))
+            {
                 let is_internal = internal_val.as_bool().ok_or_else(|| {
-                    KeyMaterialError::InvalidJson(
-                        "keyMaterialInternalStorage must be a boolean".to_string(),
-                    )
+                    KeyMaterialError::InvalidJson("internalStorage must be a boolean".to_string())
                 })?;
                 if !is_internal {
                     return Err(KeyMaterialError::UnsupportedExternalStorage);
@@ -177,7 +178,7 @@ pub fn emit_pkmt1_key_material(
     if is_footer_key {
         serde_json::json!({
             "keyMaterialType": "PKMT1",
-            "keyMaterialInternalStorage": true,
+            "internalStorage": true,
             "isFooterKey": true,
             "doubleWrapping": false,
             "kmsInstanceID": "DEFAULT",
@@ -190,7 +191,7 @@ pub fn emit_pkmt1_key_material(
     } else {
         serde_json::json!({
             "keyMaterialType": "PKMT1",
-            "keyMaterialInternalStorage": true,
+            "internalStorage": true,
             "isFooterKey": false,
             "doubleWrapping": false,
             "masterKeyID": master_key_id,

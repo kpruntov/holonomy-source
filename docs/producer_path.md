@@ -119,3 +119,30 @@ To mitigate this, Holonomy implements a `WriteDekCache` that operates inside `Pm
 - Future continuous writes to the same target/purpose combination reuse this cached DEK seamlessly.
 
 **Recommendation for Users:** DEKs are automatically rotated (flushed from the cache) based on a default 15-minute Time-To-Live (TTL). This ensures optimal performance without sacrificing security. For most streaming architectures, the default 15-minute TTL provides the best balance of throughput and cryptographic rotation.
+
+## Writing to Apache Iceberg Tables (`holonomy[iceberg]`)
+
+For catalog-managed Apache Iceberg tables, `holonomy.iceberg.append()`, `holonomy.iceberg.overwrite()`, and `holonomy.write_iceberg()` validate Arrow batches/streams against the table contract, embed `PARQUET:field_id` metadata, encrypt policy-protected columns (defaulting to Spark/Trino-compatible `PKMT1` key material), and register the resulting Parquet files atomically in an Iceberg catalog transaction.
+
+**Example:**
+```python
+import pyarrow as pa
+import holonomy
+
+batch = pa.record_batch({"id": [1, 2], "email": ["alice@example.com", "bob@example.com"]})
+commit = holonomy.write_iceberg(
+    table,
+    batch=batch,  # supports RecordBatch, Table, or streaming RecordBatchReader
+    mode="append",
+    purpose="etl",
+    contract_json=contract_json,
+    key_material_format="pkmt1",
+    master_key_id="arn:aws:kms:us-east-1:123456789012:key/orders-key",
+)
+```
+
+**Key Iceberg Write Guarantees:**
+- **Fail-Closed Upstream Quarantine:** Every batch is validated against the table contract and `field_id` map before finalizing the Parquet stream or committing a catalog snapshot. Invalid streams abort before catalog commitment and clean up staged files on definite non-commit errors.
+- **Privacy-Preserving Manifest Statistics:** Committed Iceberg `DataFile` entries preserve `value_counts`, `null_value_counts`, `lower_bounds`, and `upper_bounds` for non-encrypted columns (enabling native Iceberg file-level pruning) while strictly omitting bounds on encrypted columns.
+- **Atomic `append` & Single-Snapshot `overwrite`:** `append()` stages a single append snapshot; `overwrite()` replaces active `DATA` entries in a single atomic `OVERWRITE` snapshot.
+- **Current Scope:** Partitioned Iceberg table writes fail closed with `NotImplementedError` (unpartitioned tables supported).

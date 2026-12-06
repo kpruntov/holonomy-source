@@ -11,8 +11,8 @@ Holonomy runs anywhere you can run Python, with precompiled wheels for primary p
 
 **Supported Environments:**
 
-- Python 3.8+ (`requires-python >= 3.8`). Prebuilt wheels currently target CPython 3.14; installing on other Python versions or architectures (such as Linux `aarch64`) builds from the source distribution and requires a Rust toolchain.
-- Dependencies: Requires `pyarrow` for in-memory FFI handoffs.
+- Python 3.10+ (`requires-python >= 3.10`). Prebuilt wheels currently target CPython 3.10+ ABI; installing on other platforms or architectures (such as Linux `aarch64`) builds from the source distribution and requires a Rust toolchain.
+- Dependencies: Requires `pyarrow` for in-memory FFI handoffs. Optional Apache Iceberg support (`holonomy[iceberg]`) adds `pyiceberg>=0.8.0` without changing plain-Parquet installs.
 
 ## Installation Guide
 Because Holonomy bundles its Rust-compiled `core` and its standalone `cli` directly into the Python wheel, installation is completely unified. 
@@ -20,11 +20,14 @@ Because Holonomy bundles its Rust-compiled `core` and its standalone `cli` direc
 **Using `pip`:**
 ```bash
 pip install holonomy
+# Optional Apache Iceberg gateway (CoW & MoR tables)
+pip install "holonomy[iceberg]"
 ```
 
 **Using `uv` (Recommended for Speed):**
 ```bash
 uv add holonomy
+uv add "holonomy[iceberg]"
 ```
 
 **Verifying the Installation:**

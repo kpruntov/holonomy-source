@@ -45,3 +45,11 @@ Instead of manually writing a Data Contract JSON file from scratch, you can inst
 holonomy inspect s3://my-bucket/dataset/ --generate-contract --output contract.json
 ```
 This reads the physical and logical Arrow types from the Parquet footer and outputs a valid baseline `DataContract` JSON schema that you can review, add semantic tags (such as `"pii"`) to, and pass to `holonomy.write()` or publish with `holonomy contract publish`.
+
+## Apache Iceberg & Cross-Engine Interoperability (`PKMT1`)
+
+When using `holonomy[iceberg]`, Holonomy emits and consumes Parquet files with **plaintext footers** (`PAR1`) and single-wrapped **`PKMT1`** internal key material (`keyMaterialType = "PKMT1"`, `doubleWrapping = false`, `internalStorage = true`) alongside standard Holonomy JSON key envelopes:
+
+- **Bidirectional Spark / Trino Compatibility:** Files written via `holonomy.iceberg.append(..., key_material_format="pkmt1", master_key_id=...)` can be decrypted directly by PyArrow `CryptoFactory`, Spark, or Trino using standard KMS single-wrapping; conversely, external `PKMT1`-encrypted Parquet files registered in Iceberg are decrypted and masked seamlessly by `holonomy.iceberg.scan()`.
+- **Merge-on-Read Execution Order:** During Iceberg scans, columns align by `PARQUET:field_id`, then positional deletes (`file_path`, `pos`), Puffin deletion vectors (`deletion-vector-v1`), and equality deletes (`equality_ids`) are evaluated prior to caller filters and per-column masking. Unreadable encrypted equality delete files fail closed with `EqualityDeleteKeyDenied`.
+- **Catalog-Vended S3 Isolation:** Short-lived STS credentials supplied by REST/Polaris/Glue catalogs via `table.io.properties` are pinned exclusively to an isolated S3 client/uploader without consulting ambient host AWS credentials or IMDS.
