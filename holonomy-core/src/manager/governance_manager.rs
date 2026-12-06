@@ -30,6 +30,37 @@ pub trait SchemaRegistryProvider: Send + Sync {
     fn resolve_contract(&self, target: &str) -> Option<String>;
 }
 
+/// Builds deduplicated lookup keys in deterministic priority order for Iceberg table contracts.
+pub fn table_contract_candidates(
+    table_identifier: &str,
+    table_location: Option<&str>,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.is_empty() && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+
+    if let Some(loc) = table_location {
+        let normalized = loc.trim().trim_end_matches('/');
+        if !normalized.is_empty() {
+            push_unique(normalized.to_string());
+            push_unique(format!("{}/", normalized));
+        }
+    }
+
+    let tid = table_identifier.trim();
+    if !tid.is_empty() {
+        push_unique(tid.to_string());
+        if !tid.contains("://") {
+            push_unique(format!("iceberg://{}", tid));
+        }
+    }
+
+    candidates
+}
+
 #[derive(Clone)]
 pub struct GovernanceManager {
     schema_provider: Arc<dyn SchemaRegistryProvider>,
@@ -43,6 +74,20 @@ impl GovernanceManager {
     // @trace TASK-057
     pub fn resolve_contract(&self, target: &str) -> Option<String> {
         self.schema_provider.resolve_contract(target)
+    }
+
+    /// Resolves a table-level data contract across canonical location and identifier keys.
+    pub fn resolve_table_contract(
+        &self,
+        table_identifier: &str,
+        table_location: Option<&str>,
+    ) -> Option<String> {
+        for candidate in table_contract_candidates(table_identifier, table_location) {
+            if let Some(contract) = self.schema_provider.resolve_contract(&candidate) {
+                return Some(contract);
+            }
+        }
+        None
     }
 
     pub fn resolve_active_role<'a>(

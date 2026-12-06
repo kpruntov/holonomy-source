@@ -6,6 +6,8 @@ use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use aws_sdk_s3::{Client as S3Client, primitives::ByteStream};
 use parquet::encryption::encrypt::FileEncryptionProperties;
 
+use crate::crypto::pkmt1::{self, KeyMaterialFormat};
+use crate::ingestion::s3_client::VendedStorageCredentials;
 use crate::manager::crypto_manager::CryptoManager;
 use moka::future::Cache;
 use rand::Rng;
@@ -46,6 +48,8 @@ pub struct PmeEncryptor {
     pub wrapped_footer_dek: Vec<u8>,
     pub column_deks: std::collections::HashMap<String, Zeroizing<Vec<u8>>>,
     pub wrapped_column_deks: std::collections::HashMap<String, Vec<u8>>,
+    pub key_material_format: KeyMaterialFormat,
+    pub master_key_id: Option<String>,
 }
 
 impl PmeEncryptor {
@@ -62,6 +66,32 @@ impl PmeEncryptor {
             wrapped_footer_dek,
             column_deks,
             wrapped_column_deks,
+            key_material_format: KeyMaterialFormat::Holonomy,
+            master_key_id: None,
+        }
+    }
+
+    /// Configures Apache Parquet standard `PKMT1` key metadata emission for Spark/Trino interop.
+    pub fn with_pkmt1_master_key_id(mut self, master_key_id: impl Into<String>) -> Self {
+        self.key_material_format = KeyMaterialFormat::Pkmt1;
+        self.master_key_id = Some(master_key_id.into());
+        self
+    }
+
+    fn encode_key_metadata(
+        &self,
+        wrapped_dek: &[u8],
+        column_name: &str,
+        is_footer: bool,
+    ) -> Vec<u8> {
+        match self.key_material_format {
+            KeyMaterialFormat::Holonomy => {
+                pkmt1::emit_holonomy_key_material(wrapped_dek, &self.dataset_name, column_name)
+            }
+            KeyMaterialFormat::Pkmt1 => {
+                let master_key_id = self.master_key_id.as_deref().unwrap_or("default");
+                pkmt1::emit_pkmt1_key_material(wrapped_dek, master_key_id, is_footer)
+            }
         }
     }
 
@@ -69,19 +99,8 @@ impl PmeEncryptor {
     pub fn get_writer_properties_builder(
         &self,
     ) -> parquet::file::properties::WriterPropertiesBuilder {
-        use base64::Engine;
-        let b64_wrapped_footer =
-            base64::engine::general_purpose::STANDARD.encode(&self.wrapped_footer_dek);
-
-        let footer_metadata = serde_json::json!({
-            "wrapped_dek": b64_wrapped_footer,
-            "aad": {
-                "tool": "holonomy",
-                "dataset": self.dataset_name,
-                "column": "__footer__"
-            }
-        })
-        .to_string();
+        let footer_metadata =
+            self.encode_key_metadata(&self.wrapped_footer_dek, "__footer__", true);
 
         // RISK ACCEPTANCE (BR-001 Zero Persistence):
         // The upstream Apache Parquet Rust crate requires a standard `Vec<u8>` for keys.
@@ -90,27 +109,14 @@ impl PmeEncryptor {
         // The DEK is briefly exposed in Parquet's memory but remains protected in our DekCache.
         let mut builder = FileEncryptionProperties::builder(self.footer_dek.as_slice().to_vec())
             .with_plaintext_footer(true)
-            .with_footer_key_metadata(footer_metadata.into_bytes());
+            .with_footer_key_metadata(footer_metadata);
 
         for (col, dek) in &self.column_deks {
             let wrapped = &self.wrapped_column_deks[col];
-            let b64_col_wrapped = base64::engine::general_purpose::STANDARD.encode(wrapped);
+            let col_metadata = self.encode_key_metadata(wrapped, col, false);
 
-            let col_metadata = serde_json::json!({
-                "wrapped_dek": b64_col_wrapped,
-                "aad": {
-                    "tool": "holonomy",
-                    "dataset": self.dataset_name,
-                    "column": col
-                }
-            })
-            .to_string();
-
-            builder = builder.with_column_key_and_metadata(
-                col,
-                dek.as_slice().to_vec(),
-                col_metadata.into_bytes(),
-            );
+            builder =
+                builder.with_column_key_and_metadata(col, dek.as_slice().to_vec(), col_metadata);
         }
         let file_encryption = builder.build().unwrap();
 
@@ -227,16 +233,55 @@ impl S3MultipartUploader {
 
         if let Some(url) = endpoint_url {
             builder = builder.endpoint_url(url).force_path_style(true);
+        }
 
-            if let Some((access_key, secret_key)) = credentials {
-                builder = builder.credentials_provider(Credentials::new(
-                    access_key, secret_key, None, None, "injected",
-                ));
-            }
+        if let Some((access_key, secret_key)) = credentials {
+            builder = builder.credentials_provider(Credentials::new(
+                access_key, secret_key, None, None, "injected",
+            ));
         }
 
         let client = S3Client::from_conf(builder.build());
         let chunk_size = chunk_size.unwrap_or(5 * 1024 * 1024); // Default 5MB
+        Self {
+            client,
+            bucket: crate::config::resolver::normalize_bucket_name(&bucket),
+            chunk_size,
+        }
+    }
+
+    /// Constructs an uploader pinned strictly to catalog-vended credentials without reading ambient env creds.
+    pub fn new_with_vended_credentials(
+        bucket: String,
+        vended: &VendedStorageCredentials,
+        chunk_size: Option<usize>,
+    ) -> Self {
+        let region_name = vended
+            .region
+            .clone()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| "us-east-1".to_string());
+        let creds = Credentials::new(
+            vended.access_key_id.clone(),
+            vended.secret_access_key.clone(),
+            vended.session_token.clone(),
+            None,
+            "vended",
+        );
+
+        let mut builder = aws_sdk_s3::config::Builder::new()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new(region_name))
+            .credentials_provider(creds);
+
+        if let Some(url) = &vended.endpoint
+            && !url.trim().is_empty()
+        {
+            builder = builder.endpoint_url(url.clone()).force_path_style(true);
+        }
+
+        let client = S3Client::from_conf(builder.build());
+        let chunk_size = chunk_size.unwrap_or(5 * 1024 * 1024);
         Self {
             client,
             bucket: crate::config::resolver::normalize_bucket_name(&bucket),

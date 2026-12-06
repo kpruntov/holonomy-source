@@ -193,34 +193,12 @@ impl ParquetKmsBridge {
 
 impl KeyRetriever for ParquetKmsBridge {
     fn retrieve_key(&self, key_metadata: &[u8]) -> parquet::errors::Result<Vec<u8>> {
-        let metadata_str = std::str::from_utf8(key_metadata).map_err(|e| {
-            parquet::errors::ParquetError::General(format!("Invalid metadata utf8: {:?}", e))
-        })?;
-
         // @trace TASK-144
-        let (ciphertext_b64, parsed_context) =
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(metadata_str) {
-                let wrapped_dek = json
-                    .get("wrapped_dek")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        parquet::errors::ParquetError::General(
-                            "Missing wrapped_dek in metadata JSON".into(),
-                        )
-                    })?;
-
-                let mut aad = std::collections::BTreeMap::new();
-                if let Some(aad_obj) = json.get("aad").and_then(|v| v.as_object()) {
-                    for (k, v) in aad_obj {
-                        if let Some(s) = v.as_str() {
-                            aad.insert(k.clone(), s.to_string());
-                        }
-                    }
-                }
-                (wrapped_dek.to_string(), Some(aad))
-            } else {
-                (metadata_str.to_string(), None)
-            };
+        let parsed = crate::crypto::pkmt1::parse_key_material(key_metadata).map_err(|e| {
+            parquet::errors::ParquetError::General(format!("Invalid key metadata: {}", e))
+        })?;
+        let ciphertext_b64 = parsed.wrapped_dek_b64;
+        let parsed_context = parsed.aad;
 
         // Synchronously block the current thread to wait for the async KMS provider.
         // We use block_in_place to guarantee thread safety regardless of whether the parquet crate

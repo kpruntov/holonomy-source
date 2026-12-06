@@ -41,6 +41,16 @@ pub trait IngestionProvider: Send + Sync {
     ) -> Result<parquet::file::metadata::ParquetMetaData, IngestionError>;
 }
 
+/// Short-lived catalog-vended S3 STS credentials for table-scoped storage access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendedStorageCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+}
+
 /// S3/HTTP client for targeted byte-range requests.
 pub struct S3Client {
     client: Client,
@@ -91,6 +101,38 @@ impl S3Client {
             .unwrap_or_else(|_| Client::new());
 
         Self { client, sdk_config }
+    }
+
+    /// Constructs an `S3Client` configured with explicit catalog-vended credentials,
+    /// without inheriting ambient host AWS credentials.
+    pub fn from_vended_credentials(vended: &VendedStorageCredentials) -> Self {
+        let creds = aws_credential_types::Credentials::new(
+            vended.access_key_id.clone(),
+            vended.secret_access_key.clone(),
+            vended.session_token.clone(),
+            None,
+            "vended",
+        );
+        let region_name = vended
+            .region
+            .clone()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| "us-east-1".to_string());
+
+        let mut builder = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .credentials_provider(
+                aws_credential_types::provider::SharedCredentialsProvider::new(creds),
+            )
+            .region(aws_config::Region::new(region_name));
+
+        if let Some(ep) = &vended.endpoint
+            && !ep.trim().is_empty()
+        {
+            builder = builder.endpoint_url(ep.clone());
+        }
+
+        Self::new(Some(builder.build()))
     }
 
     pub fn parse_url(&self, url: &str) -> Result<ParsedS3Url, IngestionError> {

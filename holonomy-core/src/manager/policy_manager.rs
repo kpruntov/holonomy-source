@@ -5,6 +5,14 @@ use crate::policy::manifest::{PolicyEnvelope, PolicyLevel, PolicyManifest};
 use std::sync::Arc;
 use thiserror::Error;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableEncryptionMode {
+    /// Policy requires encryption on at least one tag or column (fail-closed).
+    Required,
+    /// Verified signed policy explicitly omits or leaves encryption requirements empty.
+    ExplicitSoftMigration,
+}
+
 #[derive(Error, Debug, PartialEq)]
 pub enum PolicyError {
     #[error("Policy discovery failed for target: {0}")]
@@ -130,6 +138,65 @@ impl PolicyManager {
         let merged = iter.fold(first, |acc, (_, m)| acc.merge(m));
 
         Ok(merged)
+    }
+
+    /// Normalizes a table location or identifier into a synthetic child target so
+    /// directory-based policy discovery resolves `<table_dir>/holonomy_policy.json`.
+    pub fn table_policy_target(table_target: &str) -> String {
+        let trimmed = table_target.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            "__table__".to_string()
+        } else {
+            format!("{}/__table__", trimmed)
+        }
+    }
+
+    /// Determines whether a verified `PolicyManifest` requires encryption or acts
+    /// as an explicit soft-migration opt-in.
+    pub fn classify_encryption_mode(policy: &PolicyManifest) -> TableEncryptionMode {
+        let has_encryption_rule = policy
+            .encryption
+            .as_ref()
+            .is_some_and(|enc| !enc.required_tags.is_empty() || !enc.required_columns.is_empty());
+        if has_encryption_rule {
+            TableEncryptionMode::Required
+        } else {
+            TableEncryptionMode::ExplicitSoftMigration
+        }
+    }
+
+    /// Discovers, cryptographically verifies, merges, and classifies a table-scoped policy.
+    /// Falls back to `table_identifier` only when `table_location` is empty or fails discovery;
+    /// signature/expiration/parse errors always fail closed immediately.
+    pub fn resolve_table_scoped_policy(
+        &self,
+        table_location: &str,
+        table_identifier: Option<&str>,
+    ) -> Result<(PolicyManifest, TableEncryptionMode), PolicyError> {
+        let loc_trimmed = table_location.trim();
+        let raw_policies = if loc_trimmed.is_empty() {
+            let tid = table_identifier
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| PolicyError::DiscoveryFailed("Empty table target".to_string()))?;
+            self.discover_policies(&Self::table_policy_target(tid))?
+        } else {
+            match self.discover_policies(&Self::table_policy_target(loc_trimmed)) {
+                Ok(policies) => policies,
+                Err(PolicyError::DiscoveryFailed(err)) => {
+                    if let Some(tid) = table_identifier.map(str::trim).filter(|s| !s.is_empty()) {
+                        self.discover_policies(&Self::table_policy_target(tid))?
+                    } else {
+                        return Err(PolicyError::DiscoveryFailed(err));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        let merged = self.merge_layers(&raw_policies)?;
+        let mode = Self::classify_encryption_mode(&merged);
+        Ok((merged, mode))
     }
 
     // @trace TASK-071
