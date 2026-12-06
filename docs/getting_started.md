@@ -5,13 +5,13 @@ Holonomy runs anywhere you can run Python, with precompiled wheels for primary p
 
 **Supported Platforms (Prebuilt Wheels):**
 
-- Linux (`x86_64`)
+- Linux (`x86_64`, `aarch64`)
 - macOS (`x86_64`, Apple Silicon / `aarch64`)
 - Windows (`x86_64` / `AMD64`)
 
 **Supported Environments:**
 
-- Python 3.8+ (`requires-python >= 3.8`). Prebuilt wheels currently target CPython 3.14; installing on other Python versions or architectures (such as Linux `aarch64`) builds from the source distribution and requires a Rust toolchain.
+- Python 3.10+ (`requires-python >= 3.10`) via prebuilt `cp310-abi3` wheels (no local Rust toolchain required on supported platforms; `sdist` fallback elsewhere).
 - Dependencies: Requires `pyarrow` for in-memory FFI handoffs.
 
 ## Installation Guide
