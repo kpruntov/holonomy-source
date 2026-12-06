@@ -118,7 +118,7 @@ use std::sync::OnceLock;
 use tokio::runtime::Runtime;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-fn get_runtime() -> &'static Runtime {
+pub(crate) fn get_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| Runtime::new().expect("Failed to create Tokio runtime"))
 }
 
@@ -187,11 +187,11 @@ fn get_policy_manager(
     )))
 }
 
-struct EngineState {
-    audit_buffer: Arc<holonomy_core::audit::ring_buffer::AuditRingBuffer>,
-    crypto_manager: Arc<CryptoManager>,
-    policy_manager: Arc<PolicyManager>,
-    governance_manager: Arc<GovernanceManager>,
+pub(crate) struct EngineState {
+    pub(crate) audit_buffer: Arc<holonomy_core::audit::ring_buffer::AuditRingBuffer>,
+    pub(crate) crypto_manager: Arc<CryptoManager>,
+    pub(crate) policy_manager: Arc<PolicyManager>,
+    pub(crate) governance_manager: Arc<GovernanceManager>,
 }
 
 static ENGINE_STATE: OnceLock<EngineState> = OnceLock::new();
@@ -412,7 +412,7 @@ fn build_engine_state(
     })
 }
 
-fn get_engine_state() -> Result<&'static EngineState, String> {
+pub(crate) fn get_engine_state() -> Result<&'static EngineState, String> {
     if let Some(state) = ENGINE_STATE.get() {
         return Ok(state);
     }
@@ -646,7 +646,10 @@ use holonomy_core::manager::write_orchestrator::WriteOrchestrator;
 
 /// Writes data implicitly using the globally resolved configuration.
 /// Parses the target to extract bucket, key, and potential endpoint
-fn parse_target(target: &str, config_endpoint: Option<String>) -> (String, String, Option<String>) {
+pub(crate) fn parse_target(
+    target: &str,
+    config_endpoint: Option<String>,
+) -> (String, String, Option<String>) {
     if target.starts_with("http://") || target.starts_with("https://") {
         let parts: Vec<&str> = target.split('/').collect();
         if parts.len() >= 5 {
@@ -655,7 +658,10 @@ fn parse_target(target: &str, config_endpoint: Option<String>) -> (String, Strin
             let key = parts[4..].join("/");
             return (bucket, key, Some(endpoint));
         }
-    } else if target.starts_with("s3://") || target.starts_with("r2://") {
+    } else if target.starts_with("s3://")
+        || target.starts_with("s3a://")
+        || target.starts_with("r2://")
+    {
         let parts: Vec<&str> = target.split('/').collect();
         if parts.len() >= 4 {
             let bucket = parts[2].to_string();
@@ -764,6 +770,7 @@ fn _cli_main(args: Vec<String>) -> PyResult<()> {
     Ok(())
 }
 
+pub mod iceberg;
 pub mod writer;
 
 /// A Python module implemented in Rust.
@@ -774,6 +781,8 @@ fn _holonomy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(scan, m)?)?;
     m.add_function(wrap_pyfunction!(write, m)?)?;
+    m.add_function(wrap_pyfunction!(iceberg::iceberg_scan_planned, m)?)?;
+    m.add_function(wrap_pyfunction!(iceberg::iceberg_write_data_file, m)?)?;
     m.add_function(wrap_pyfunction!(_get_active_config, m)?)?;
     m.add_function(wrap_pyfunction!(_cli_main, m)?)?;
     Ok(())

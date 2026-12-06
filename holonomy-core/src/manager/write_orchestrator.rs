@@ -166,9 +166,10 @@ impl WriteOrchestrator {
             .map_err(|e| WriteError::EncryptionFailed(format!("Policy merge failed: {}", e)))?;
 
         // @trace TASK-071
-        let columns_to_encrypt = self
+        let mut columns_to_encrypt = self
             .policy_manager
             .resolve_columns_to_encrypt(&validator.contract, &merged_policy);
+        columns_to_encrypt.retain(|col| batch.schema().field_with_name(col).is_ok());
 
         let _partition_root = if let Some(idx) = target.rfind('/') {
             &target[..idx]
@@ -402,9 +403,10 @@ impl WriteOrchestrator {
         let annotated_batch = embed_batch_field_ids(batch, &request.field_id_map)
             .map_err(|e| WriteError::SerializationError(e.to_string()))?;
 
-        let columns_to_encrypt = self
+        let mut columns_to_encrypt = self
             .policy_manager
             .resolve_columns_to_encrypt(&validator.contract, &merged_policy);
+        columns_to_encrypt.retain(|col| batch.schema().field_with_name(col).is_ok());
 
         let should_encrypt =
             !columns_to_encrypt.is_empty() || encryption_mode == TableEncryptionMode::Required;

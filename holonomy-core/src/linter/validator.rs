@@ -161,9 +161,11 @@ impl Validator {
             let field = schema.field(col_idx);
             let col = batch.column(col_idx);
 
-            // Strict Type Matching
+            // Strict Type Matching (treat LargeUtf8 identically to Utf8 for PyIceberg/Polars interop)
             if let Some(expected_dt) = expected_data_type(&col_policy.data_type) {
-                if field.data_type() != &expected_dt {
+                let compatible = field.data_type() == &expected_dt
+                    || (expected_dt == DataType::Utf8 && field.data_type() == &DataType::LargeUtf8);
+                if !compatible {
                     errors.push(LinterError::TypeMismatch(col_policy.name.clone()));
                 }
             } else {
@@ -181,10 +183,18 @@ impl Validator {
 
             // Enum / Allowed Values Enforcement
             if let Some(allowed) = self.allowed_sets.get(&col_policy.name) {
-                if let Some(string_array) = col.as_any().downcast_ref::<arrow::array::StringArray>()
+                if let Some(sa) = col.as_any().downcast_ref::<arrow::array::StringArray>() {
+                    for i in 0..sa.len() {
+                        if sa.is_valid(i) && !allowed.contains(sa.value(i)) {
+                            errors.push(LinterError::EnumViolation(col_policy.name.clone(), i));
+                        }
+                    }
+                } else if let Some(sa) = col
+                    .as_any()
+                    .downcast_ref::<arrow::array::LargeStringArray>()
                 {
-                    for i in 0..string_array.len() {
-                        if string_array.is_valid(i) && !allowed.contains(string_array.value(i)) {
+                    for i in 0..sa.len() {
+                        if sa.is_valid(i) && !allowed.contains(sa.value(i)) {
                             errors.push(LinterError::EnumViolation(col_policy.name.clone(), i));
                         }
                     }
@@ -195,10 +205,18 @@ impl Validator {
 
             // Regex Enforcement
             if let Some(re) = self.compiled_regexes.get(&col_policy.name) {
-                if let Some(string_array) = col.as_any().downcast_ref::<arrow::array::StringArray>()
+                if let Some(sa) = col.as_any().downcast_ref::<arrow::array::StringArray>() {
+                    for i in 0..sa.len() {
+                        if sa.is_valid(i) && !re.is_match(sa.value(i)) {
+                            errors.push(LinterError::RegexViolation(col_policy.name.clone(), i));
+                        }
+                    }
+                } else if let Some(sa) = col
+                    .as_any()
+                    .downcast_ref::<arrow::array::LargeStringArray>()
                 {
-                    for i in 0..string_array.len() {
-                        if string_array.is_valid(i) && !re.is_match(string_array.value(i)) {
+                    for i in 0..sa.len() {
+                        if sa.is_valid(i) && !re.is_match(sa.value(i)) {
                             errors.push(LinterError::RegexViolation(col_policy.name.clone(), i));
                         }
                     }

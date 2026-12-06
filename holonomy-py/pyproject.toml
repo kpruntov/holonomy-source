@@ -27,6 +27,9 @@ holonomy = "holonomy.cli:main"
 
 
 [project.optional-dependencies]
+iceberg = [
+    "pyiceberg>=0.8.0",
+]
 test = [
     "pytest>=7.0.0",
     "polars>=0.19.0",

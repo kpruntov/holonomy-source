@@ -1,6 +1,7 @@
 # @trace TASK-084
 from ._holonomy import read as _rust_read, write as _rust_write, init, _get_active_config, Writer as _rust_Writer
 from ._holonomy import scan as _rust_scan
+from . import iceberg
 import json
 import os
 from pathlib import Path
@@ -255,4 +256,53 @@ class Writer:
     def write_batch(self, batch):
         return self._writer.write_batch(batch)
 
-__all__ = ["read", "write", "init", "scan", "_get_active_config", "Writer"]
+scan_iceberg = iceberg.scan
+read_iceberg = iceberg.read
+
+def write_iceberg(
+    table,
+    data,
+    mode="append",
+    purpose=None,
+    user_context=None,
+    contract_json=None,
+    key_material_format="pkmt1",
+    master_key_id=None,
+    snapshot_properties=None,
+):
+    if mode == "append":
+        return iceberg.append(
+            table=table,
+            data=data,
+            purpose=purpose,
+            user_context=user_context,
+            contract_json=contract_json,
+            key_material_format=key_material_format,
+            master_key_id=master_key_id,
+            snapshot_properties=snapshot_properties,
+        )
+    if mode == "overwrite":
+        return iceberg.overwrite(
+            table=table,
+            data=data,
+            purpose=purpose,
+            user_context=user_context,
+            contract_json=contract_json,
+            key_material_format=key_material_format,
+            master_key_id=master_key_id,
+            snapshot_properties=snapshot_properties,
+        )
+    raise ValueError(f"Unsupported Iceberg write mode '{mode}': expected 'append' or 'overwrite'")
+
+__all__ = [
+    "read",
+    "write",
+    "init",
+    "scan",
+    "_get_active_config",
+    "Writer",
+    "iceberg",
+    "scan_iceberg",
+    "read_iceberg",
+    "write_iceberg",
+]
