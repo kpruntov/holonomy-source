@@ -166,25 +166,37 @@ impl PolicyManager {
     }
 
     /// Discovers, cryptographically verifies, merges, and classifies a table-scoped policy.
-    /// Falls back to `table_identifier` only when `table_location` is empty or fails discovery;
-    /// signature/expiration/parse errors always fail closed immediately.
+    /// Falls back to `table_identifier` only when `table_location` is empty, missing, or yields zero manifests;
+    /// signature/expiration/parse errors always fail closed immediately, and zero discovered manifests never synthesize
+    /// an unsigned `ExplicitSoftMigration` policy.
     pub fn resolve_table_scoped_policy(
         &self,
         table_location: &str,
         table_identifier: Option<&str>,
     ) -> Result<(PolicyManifest, TableEncryptionMode), PolicyError> {
         let loc_trimmed = table_location.trim();
+        let tid_trimmed = table_identifier.map(str::trim).filter(|s| !s.is_empty());
+
         let raw_policies = if loc_trimmed.is_empty() {
-            let tid = table_identifier
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let tid = tid_trimmed
                 .ok_or_else(|| PolicyError::DiscoveryFailed("Empty table target".to_string()))?;
             self.discover_policies(&Self::table_policy_target(tid))?
         } else {
-            match self.discover_policies(&Self::table_policy_target(loc_trimmed)) {
-                Ok(policies) => policies,
+            let target = Self::table_policy_target(loc_trimmed);
+            match self.discover_policies(&target) {
+                Ok(policies) if !policies.is_empty() => policies,
+                Ok(_) => {
+                    if let Some(tid) = tid_trimmed {
+                        self.discover_policies(&Self::table_policy_target(tid))?
+                    } else {
+                        return Err(PolicyError::DiscoveryFailed(format!(
+                            "No policy manifests discovered for '{}'",
+                            target
+                        )));
+                    }
+                }
                 Err(PolicyError::DiscoveryFailed(err)) => {
-                    if let Some(tid) = table_identifier.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(tid) = tid_trimmed {
                         self.discover_policies(&Self::table_policy_target(tid))?
                     } else {
                         return Err(PolicyError::DiscoveryFailed(err));
@@ -194,9 +206,48 @@ impl PolicyManager {
             }
         };
 
+        if raw_policies.is_empty() {
+            return Err(PolicyError::DiscoveryFailed(
+                "No signed policy manifests discovered for table".to_string(),
+            ));
+        }
+
         let merged = self.merge_layers(&raw_policies)?;
         let mode = Self::classify_encryption_mode(&merged);
         Ok((merged, mode))
+    }
+
+    /// Unified sensitivity check shared across write-time column encryption selection
+    /// and read-time `DataLeakPrevented` checks.
+    pub fn is_column_policy_encrypted(
+        policy: &PolicyManifest,
+        column_name: &str,
+        tags: &[String],
+    ) -> bool {
+        let Some(enc) = &policy.encryption else {
+            return false;
+        };
+
+        if enc
+            .excluded_columns
+            .iter()
+            .any(|ex| ex.eq_ignore_ascii_case(column_name))
+        {
+            return false;
+        }
+
+        let tag_matched = enc
+            .required_tags
+            .iter()
+            .any(|req_tag| tags.iter().any(|t| t.eq_ignore_ascii_case(req_tag)));
+        if tag_matched {
+            return true;
+        }
+
+        let col_lower = column_name.to_lowercase();
+        enc.required_columns
+            .iter()
+            .any(|req_col| col_lower.contains(&req_col.to_lowercase()))
     }
 
     // @trace TASK-071
@@ -206,51 +257,12 @@ impl PolicyManager {
         policy: &PolicyManifest,
     ) -> Vec<String> {
         let mut columns_to_encrypt = Vec::new();
-
-        let (req_tags, req_cols, excluded_cols) = if let Some(enc) = &policy.encryption {
-            (
-                enc.required_tags.clone(),
-                enc.required_columns.clone(),
-                enc.excluded_columns.clone(),
-            )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-
         for col in &contract.columns {
-            if excluded_cols
-                .iter()
-                .any(|ex| ex.eq_ignore_ascii_case(&col.name))
-            {
-                continue;
-            }
-
-            let mut is_sensitive = false;
-
-            // 1. Explicit Semantic Tags matching policy.encryption.required_tags
-            if let Some(tags) = &col.tags {
-                for tag in tags {
-                    if req_tags.contains(&tag.to_lowercase()) {
-                        is_sensitive = true;
-                        break;
-                    }
-                }
-            }
-
-            // 2. Column Name matching policy.encryption.required_columns
-            if !is_sensitive
-                && req_cols
-                    .iter()
-                    .any(|c| col.name.to_lowercase().contains(&c.to_lowercase()))
-            {
-                is_sensitive = true;
-            }
-
-            if is_sensitive {
+            let tags = col.tags.as_deref().unwrap_or(&[]);
+            if Self::is_column_policy_encrypted(policy, &col.name, tags) {
                 columns_to_encrypt.push(col.name.clone());
             }
         }
-
         columns_to_encrypt
     }
 }

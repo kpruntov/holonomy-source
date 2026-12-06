@@ -1,4 +1,4 @@
-use arrow::array::{Int64Array, StringArray};
+use arrow::array::{Float64Array, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
@@ -267,4 +267,175 @@ async fn test_mor_positional_puffin_and_encrypted_equality_deletes() {
         err,
         TableError::UnreadableEncryptedDeleteColumn(_)
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_mor_edge_cases_null_neg_zero_widening_and_invalid_tasks() {
+    let data_uri = "s3://bucket/table/data/00001.parquet";
+    let table_schema = Arc::new(Schema::new(vec![
+        field_with_id("id", DataType::Int64, false, 1),
+        field_with_id("tag", DataType::Utf8, true, 2),
+        field_with_id("score", DataType::Float64, true, 3),
+    ]));
+
+    // Equality deletes: Int32-widened id=20 (NULL tag, +0.0 score) AND id=30 ("del", NULL score)
+    let eq_schema = Arc::new(Schema::new(vec![
+        field_with_id("id", DataType::Int32, false, 1),
+        field_with_id("tag", DataType::Utf8, true, 2),
+        field_with_id("score", DataType::Float64, true, 3),
+    ]));
+    let eq_batch = RecordBatch::try_new(
+        eq_schema,
+        vec![
+            Arc::new(Int32Array::from(vec![20, 30])),
+            Arc::new(StringArray::from(vec![None, Some("del")])),
+            Arc::new(Float64Array::from(vec![Some(0.0_f64), None])),
+        ],
+    )
+    .unwrap();
+    let eq_bytes = Bytes::from(write_parquet_bytes(&eq_batch, None));
+
+    // Negative positional delete must fail closed
+    let neg_pos_schema = Arc::new(Schema::new(vec![
+        field_with_id("file_path", DataType::Utf8, false, 2147483546),
+        field_with_id("pos", DataType::Int64, false, 2147483545),
+    ]));
+    let neg_pos_batch = RecordBatch::try_new(
+        neg_pos_schema,
+        vec![
+            Arc::new(StringArray::from(vec![data_uri])),
+            Arc::new(Int64Array::from(vec![-5])),
+        ],
+    )
+    .unwrap();
+    let neg_pos_bytes = Bytes::from(write_parquet_bytes(&neg_pos_batch, None));
+
+    let mut files = HashMap::new();
+    files.insert(
+        "s3://bucket/table/del/eq_edge.parquet".to_string(),
+        eq_bytes,
+    );
+    files.insert(
+        "s3://bucket/table/del/neg_pos.parquet".to_string(),
+        neg_pos_bytes,
+    );
+    let storage: Arc<dyn IngestionProvider> = Arc::new(MemoryStorage { files });
+    let crypto_ok = Arc::new(CryptoManager::new(
+        Arc::new(DekCache::default()),
+        Arc::new(ToggleKmsProvider {
+            allow_decrypt: true,
+        }),
+    ));
+
+    // 1. Validate NULL == NULL and -0.0 == +0.0 and Int32->Int64 cast in filter_batch_mor_deletes
+    let eq_task = IcebergScanTask {
+        data_file_path: data_uri.to_string(),
+        file_size_in_bytes: None,
+        delete_files: vec![IcebergDeleteFile {
+            path: "s3://bucket/table/del/eq_edge.parquet".to_string(),
+            kind: DeleteFileKind::Equality,
+            equality_field_ids: vec![1, 2, 3],
+            content_offset: None,
+            content_size_in_bytes: None,
+            referenced_data_file: None,
+        }],
+        residual_filter: None,
+    };
+    let mor_state =
+        load_mor_delete_state(&eq_task, &table_schema, &storage, &crypto_ok, Some("u1"))
+            .await
+            .unwrap();
+
+    // Un-widened Int32 data batch tests dead-cast fix directly too
+    let data_schema_i32 = Arc::new(Schema::new(vec![
+        field_with_id("id", DataType::Int32, false, 1),
+        field_with_id("tag", DataType::Utf8, true, 2),
+        field_with_id("score", DataType::Float64, true, 3),
+    ]));
+    let data_batch = RecordBatch::try_new(
+        data_schema_i32,
+        vec![
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+            Arc::new(StringArray::from(vec![
+                Some("keep"),
+                None,
+                Some("del"),
+                Some("keep2"),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(1.0),
+                Some(-0.0_f64),
+                None,
+                Some(2.0),
+            ])),
+        ],
+    )
+    .unwrap();
+    let filtered = filter_batch_mor_deletes(&data_batch, 0, &mor_state).unwrap();
+    let kept: Vec<i32> = filtered
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(kept, vec![10, 40]);
+
+    // 2. referenced_data_file mismatch must fail closed
+    let mismatch_task = IcebergScanTask {
+        data_file_path: data_uri.to_string(),
+        file_size_in_bytes: None,
+        delete_files: vec![IcebergDeleteFile {
+            path: "s3://bucket/table/del/dv.puffin".to_string(),
+            kind: DeleteFileKind::DeletionVector,
+            equality_field_ids: vec![],
+            content_offset: Some(4),
+            content_size_in_bytes: Some(12),
+            referenced_data_file: Some("s3://bucket/table/data/other.parquet".to_string()),
+        }],
+        residual_filter: None,
+    };
+    let mismatch_err =
+        load_mor_delete_state(&mismatch_task, &table_schema, &storage, &crypto_ok, None)
+            .await
+            .unwrap_err();
+    assert!(matches!(mismatch_err, TableError::InvalidScanTask(_)));
+
+    // 3. Zero-length DV slice must fail cleanly without underflow
+    let zero_dv_task = IcebergScanTask {
+        data_file_path: data_uri.to_string(),
+        file_size_in_bytes: None,
+        delete_files: vec![IcebergDeleteFile {
+            path: "s3://bucket/table/del/dv.puffin".to_string(),
+            kind: DeleteFileKind::DeletionVector,
+            equality_field_ids: vec![],
+            content_offset: Some(0),
+            content_size_in_bytes: Some(0),
+            referenced_data_file: None,
+        }],
+        residual_filter: None,
+    };
+    let zero_err = load_mor_delete_state(&zero_dv_task, &table_schema, &storage, &crypto_ok, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(zero_err, TableError::CorruptDeletionVector(_)));
+
+    // 4. Negative pos offset must fail closed
+    let neg_pos_task = IcebergScanTask {
+        data_file_path: data_uri.to_string(),
+        file_size_in_bytes: None,
+        delete_files: vec![IcebergDeleteFile {
+            path: "s3://bucket/table/del/neg_pos.parquet".to_string(),
+            kind: DeleteFileKind::Positional,
+            equality_field_ids: vec![],
+            content_offset: None,
+            content_size_in_bytes: None,
+            referenced_data_file: None,
+        }],
+        residual_filter: None,
+    };
+    let neg_err = load_mor_delete_state(&neg_pos_task, &table_schema, &storage, &crypto_ok, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(neg_err, TableError::DeleteLoadFailed(_)));
 }

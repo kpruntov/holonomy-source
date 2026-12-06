@@ -5,7 +5,8 @@ use crate::table::field_mapping::extract_arrow_field_id;
 use crate::table::puffin_dv::{parse_deletion_vector_blob, parse_puffin_file_dvs};
 use crate::table::scan_task::{DeleteFileKind, IcebergScanTask};
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, LargeStringArray, StringArray, StringViewArray,
+    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int64Array, LargeStringArray,
+    StringArray, StringViewArray,
 };
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
@@ -25,6 +26,7 @@ const POSITIONAL_DELETE_POS_FIELD_ID: i32 = 2147483545;
 pub struct EqualityDeleteSet {
     pub equality_field_ids: Vec<i32>,
     pub target_column_names: Vec<String>,
+    pub target_types: Vec<DataType>,
     pub sort_fields: Vec<SortField>,
     pub deleted_rows: HashSet<Vec<u8>>,
 }
@@ -81,12 +83,26 @@ pub async fn load_mor_delete_state(
         .map_err(|e| TableError::UnreadableEncryptedDeleteColumn(e.to_string()))?;
 
     for delete_file in &task.delete_files {
+        if let Some(ref ref_file) = delete_file.referenced_data_file
+            && ref_file != &task.data_file_path
+        {
+            return Err(TableError::InvalidScanTask(format!(
+                "Delete file '{}' is bound to '{}', expected '{}'",
+                delete_file.path, ref_file, task.data_file_path
+            )));
+        }
+
         match delete_file.kind {
             DeleteFileKind::DeletionVector => {
                 if let (Some(offset), Some(size)) = (
                     delete_file.content_offset,
                     delete_file.content_size_in_bytes,
                 ) {
+                    if size == 0 {
+                        return Err(TableError::CorruptDeletionVector(
+                            "Zero-length deletion vector slice".to_string(),
+                        ));
+                    }
                     let end = offset.checked_add(size).ok_or_else(|| {
                         TableError::CorruptDeletionVector("DV byte range overflow".to_string())
                     })?;
@@ -112,11 +128,7 @@ pub async fn load_mor_delete_state(
                                     delete_file.path, e
                                 ))
                             })?;
-                    let target_ref = delete_file
-                        .referenced_data_file
-                        .as_deref()
-                        .unwrap_or(&task.data_file_path);
-                    let dv_map = parse_puffin_file_dvs(&bytes, Some(target_ref))?;
+                    let dv_map = parse_puffin_file_dvs(&bytes, Some(&task.data_file_path))?;
                     state.deleted_positions |= dv_map;
                 }
             }
@@ -130,12 +142,15 @@ pub async fn load_mor_delete_state(
                             delete_file.path, e
                         ))
                     })?;
-                let target_ref = delete_file
-                    .referenced_data_file
-                    .as_deref()
-                    .unwrap_or(&task.data_file_path);
-                let positions =
-                    parse_positional_delete_parquet(bytes, target_ref, decryption_props.clone())?;
+                let target_ref = task.data_file_path.clone();
+                let dec_props = decryption_props.clone();
+                let positions = tokio::task::spawn_blocking(move || {
+                    parse_positional_delete_parquet(bytes, &target_ref, dec_props)
+                })
+                .await
+                .map_err(|e| {
+                    TableError::DeleteLoadFailed(format!("Positional delete task failed: {}", e))
+                })??;
                 state.deleted_positions |= positions;
             }
             DeleteFileKind::Equality => {
@@ -154,12 +169,19 @@ pub async fn load_mor_delete_state(
                             delete_file.path, e
                         ))
                     })?;
-                let eq_set = parse_equality_delete_parquet(
-                    bytes,
-                    &delete_file.equality_field_ids,
-                    table_schema,
-                    decryption_props.clone(),
-                )?;
+                let eq_field_ids = delete_file.equality_field_ids.clone();
+                let schema_owned = table_schema.clone();
+                let dec_props = decryption_props.clone();
+                let eq_set = tokio::task::spawn_blocking(move || {
+                    parse_equality_delete_parquet(bytes, &eq_field_ids, &schema_owned, dec_props)
+                })
+                .await
+                .map_err(|e| {
+                    TableError::UnreadableEncryptedDeleteColumn(format!(
+                        "Equality delete task failed: {}",
+                        e
+                    ))
+                })??;
                 state.equality_sets.push(eq_set);
             }
         }
@@ -279,9 +301,13 @@ fn parse_positional_delete_parquet(
             let row_file_path = string_value_at(path_col.as_ref(), row_idx)?;
             if row_file_path == target_data_file_path {
                 let pos_val = pos_arr.value(row_idx);
-                if pos_val >= 0 {
-                    positions.insert(pos_val as u64);
+                if pos_val < 0 {
+                    return Err(TableError::DeleteLoadFailed(format!(
+                        "Negative positional delete row offset {} for '{}'",
+                        pos_val, target_data_file_path
+                    )));
                 }
+                positions.insert(pos_val as u64);
             }
         }
     }
@@ -382,9 +408,38 @@ fn parse_equality_delete_parquet(
     Ok(EqualityDeleteSet {
         equality_field_ids: equality_field_ids.to_vec(),
         target_column_names,
+        target_types,
         sort_fields,
         deleted_rows,
     })
+}
+
+fn normalize_float_negative_zero(arr: ArrayRef) -> ArrayRef {
+    match arr.data_type() {
+        DataType::Float32 => {
+            if let Some(f32_arr) = arr.as_any().downcast_ref::<Float32Array>() {
+                let normalized: Float32Array = f32_arr
+                    .iter()
+                    .map(|opt| opt.map(|v| if v == 0.0 { 0.0f32 } else { v }))
+                    .collect();
+                Arc::new(normalized)
+            } else {
+                arr
+            }
+        }
+        DataType::Float64 => {
+            if let Some(f64_arr) = arr.as_any().downcast_ref::<Float64Array>() {
+                let normalized: Float64Array = f64_arr
+                    .iter()
+                    .map(|opt| opt.map(|v| if v == 0.0 { 0.0f64 } else { v }))
+                    .collect();
+                Arc::new(normalized)
+            } else {
+                arr
+            }
+        }
+        _ => arr,
+    }
 }
 
 fn collect_and_cast_columns(
@@ -400,13 +455,13 @@ fn collect_and_cast_columns(
                 col_name
             ))
         })?;
-        if arr.data_type() == target_dt {
-            arrays.push(arr.clone());
+        let typed_arr = if arr.data_type() == target_dt {
+            arr.clone()
         } else {
-            let casted = arrow::compute::cast(arr.as_ref(), target_dt)
-                .map_err(|e| TableError::SchemaAlignmentFailed(e.to_string()))?;
-            arrays.push(casted);
-        }
+            arrow::compute::cast(arr.as_ref(), target_dt)
+                .map_err(|e| TableError::SchemaAlignmentFailed(e.to_string()))?
+        };
+        arrays.push(normalize_float_negative_zero(typed_arr));
     }
     Ok(arrays)
 }
@@ -438,21 +493,17 @@ pub fn filter_batch_mor_deletes(
         if eq_set.deleted_rows.is_empty() {
             continue;
         }
-        let target_types: Vec<DataType> = eq_set
-            .target_column_names
-            .iter()
-            .map(|col_name| {
-                let col_idx = batch.schema().index_of(col_name).map_err(|_| {
-                    TableError::UnreadableEncryptedDeleteColumn(format!(
-                        "Equality delete column '{}' missing from data batch",
-                        col_name
-                    ))
-                })?;
-                Ok(batch.schema().field(col_idx).data_type().clone())
-            })
-            .collect::<Result<Vec<_>, TableError>>()?;
+        for col_name in &eq_set.target_column_names {
+            if batch.schema().index_of(col_name).is_err() {
+                return Err(TableError::UnreadableEncryptedDeleteColumn(format!(
+                    "Equality delete column '{}' missing from data batch",
+                    col_name
+                )));
+            }
+        }
 
-        let arrays = collect_and_cast_columns(batch, &eq_set.target_column_names, &target_types)?;
+        let arrays =
+            collect_and_cast_columns(batch, &eq_set.target_column_names, &eq_set.target_types)?;
         let converter = RowConverter::new(eq_set.sort_fields.clone())
             .map_err(|e| TableError::SchemaAlignmentFailed(e.to_string()))?;
         let rows = converter

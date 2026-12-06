@@ -31,6 +31,26 @@ pub trait KmsProvider: Send + Sync {
         key: &[u8],
         context: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, CryptoError>;
+
+    /// Unwraps a DEK while optionally binding the call to an explicit `masterKeyID` from `PKMT1`.
+    async fn decrypt_dek_with_key_id(
+        &self,
+        wrapped_dek_ciphertext: &[u8],
+        context: Option<&std::collections::BTreeMap<String, String>>,
+        _master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.decrypt_dek(wrapped_dek_ciphertext, context).await
+    }
+
+    /// Wraps a DEK under an optional explicit `masterKeyID` override.
+    async fn wrap_key_with_key_id(
+        &self,
+        key: &[u8],
+        context: Option<&std::collections::BTreeMap<String, String>>,
+        _master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.wrap_key(key, context).await
+    }
 }
 
 pub struct CryptoManager {
@@ -102,10 +122,26 @@ impl CryptoManager {
         context: Option<&std::collections::BTreeMap<String, String>>,
         user_ctx: Option<&str>,
     ) -> Result<Arc<PlaintextKey>, CryptoError> {
+        self.unwrap_key_with_key_id(ciphertext_b64, context, user_ctx, None)
+            .await
+    }
+
+    pub async fn unwrap_key_with_key_id(
+        &self,
+        ciphertext_b64: &str,
+        context: Option<&std::collections::BTreeMap<String, String>>,
+        user_ctx: Option<&str>,
+        master_key_id: Option<&str>,
+    ) -> Result<Arc<PlaintextKey>, CryptoError> {
         let mut hasher = Sha256::new();
         hasher.update(ciphertext_b64.as_bytes());
+        hasher.update(b"\0user=");
         if let Some(ctx) = user_ctx {
             hasher.update(ctx.as_bytes());
+        }
+        hasher.update(b"\0kid=");
+        if let Some(kid) = master_key_id {
+            hasher.update(kid.as_bytes());
         }
         let hash = hex::encode(hasher.finalize());
 
@@ -122,7 +158,7 @@ impl CryptoManager {
 
         let new_key = self
             .kms_provider
-            .decrypt_dek(&ciphertext_bytes, context)
+            .decrypt_dek_with_key_id(&ciphertext_bytes, context, master_key_id)
             .await?;
         let arc_key = Arc::new(PlaintextKey::new(new_key.clone()));
         self.dek_cache.insert(hash, new_key);
@@ -169,6 +205,17 @@ impl CryptoManager {
     ) -> Result<Vec<u8>, CryptoError> {
         self.kms_provider.wrap_key(key, context).await
     }
+
+    pub async fn wrap_key_with_key_id(
+        &self,
+        key: &[u8],
+        context: Option<&std::collections::BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.kms_provider
+            .wrap_key_with_key_id(key, context, master_key_id)
+            .await
+    }
 }
 
 pub struct ParquetKmsBridge {
@@ -198,7 +245,16 @@ impl KeyRetriever for ParquetKmsBridge {
             parquet::errors::ParquetError::General(format!("Invalid key metadata: {}", e))
         })?;
         let ciphertext_b64 = parsed.wrapped_dek_b64;
-        let parsed_context = parsed.aad;
+
+        // PKMT1 key material carries no Holonomy AAD envelope; do not inject ambient dataset AAD.
+        let (effective_context, effective_key_id) = match parsed.format {
+            crate::crypto::pkmt1::KeyMaterialFormat::Pkmt1 => {
+                (None, parsed.master_key_id.as_deref())
+            }
+            crate::crypto::pkmt1::KeyMaterialFormat::Holonomy => {
+                (parsed.aad.as_ref().or(self.context.as_ref()), None)
+            }
+        };
 
         // Synchronously block the current thread to wait for the async KMS provider.
         // We use block_in_place to guarantee thread safety regardless of whether the parquet crate
@@ -206,10 +262,11 @@ impl KeyRetriever for ParquetKmsBridge {
         let plaintext = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 self.crypto_manager
-                    .unwrap_key(
+                    .unwrap_key_with_key_id(
                         &ciphertext_b64,
-                        parsed_context.as_ref().or(self.context.as_ref()),
+                        effective_context,
                         self.user_ctx.as_deref(),
+                        effective_key_id,
                     )
                     .await
             })

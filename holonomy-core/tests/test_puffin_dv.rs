@@ -47,9 +47,24 @@ fn test_puffin_file_dvs_filters_referenced_data_file_and_rejects_compressed_foot
     assert!(unmatched.is_empty());
 
     // Set compressed footer flag bit -> must fail closed as UnsupportedPuffinFeature
-    let mut compressed_flag_puffin = puffin;
+    let mut compressed_flag_puffin = puffin.clone();
     let len = compressed_flag_puffin.len();
     compressed_flag_puffin[len - 8] = 0x01;
     let err = parse_puffin_file_dvs(&compressed_flag_puffin, Some(data_file)).unwrap_err();
     assert!(matches!(err, TableError::UnsupportedPuffinFeature(_)));
+
+    // Unknown reserved flag bit -> must fail closed as UnsupportedPuffinFeature
+    let mut unknown_flag_puffin = puffin;
+    unknown_flag_puffin[len - 8] = 0x02;
+    let unknown_err = parse_puffin_file_dvs(&unknown_flag_puffin, Some(data_file)).unwrap_err();
+    assert!(matches!(
+        unknown_err,
+        TableError::UnsupportedPuffinFeature(_)
+    ));
+
+    // Trailing unconsumed bytes after CRC32 -> must fail closed as CorruptDeletionVector
+    let mut trailing_blob = encode_deletion_vector_blob(&positions).unwrap();
+    trailing_blob.push(0xAA);
+    let trailing_err = parse_deletion_vector_blob(&trailing_blob).unwrap_err();
+    assert!(matches!(trailing_err, TableError::CorruptDeletionVector(_)));
 }

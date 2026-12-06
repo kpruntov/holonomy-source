@@ -2,6 +2,7 @@ use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
+use base64::Engine;
 use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
 use holonomy_core::audit::ring_buffer::AuditRingBuffer;
@@ -52,29 +53,71 @@ impl StorageUploader for MemoryUploader {
     }
 }
 
-struct EchoKms;
+struct StrictAadKms;
 
 #[async_trait]
-impl KmsProvider for EchoKms {
+impl KmsProvider for StrictAadKms {
     async fn decrypt_dek(
         &self,
         wrapped_dek_ciphertext: &[u8],
-        _context: Option<&BTreeMap<String, String>>,
+        context: Option<&BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, CryptoError> {
-        Ok(wrapped_dek_ciphertext
-            .strip_prefix(b"wrapped:")
-            .unwrap_or(wrapped_dek_ciphertext)
-            .to_vec())
+        self.decrypt_dek_with_key_id(wrapped_dek_ciphertext, context, None)
+            .await
     }
 
     async fn wrap_key(
         &self,
         key: &[u8],
-        _context: Option<&BTreeMap<String, String>>,
+        context: Option<&BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, CryptoError> {
-        let mut out = b"wrapped:".to_vec();
-        out.extend_from_slice(key);
-        Ok(out)
+        self.wrap_key_with_key_id(key, context, None).await
+    }
+
+    async fn decrypt_dek_with_key_id(
+        &self,
+        wrapped_dek_ciphertext: &[u8],
+        context: Option<&BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let envelope: serde_json::Value = serde_json::from_slice(wrapped_dek_ciphertext)
+            .map_err(|e| CryptoError::KmsFailed(e.to_string()))?;
+        let expected_ctx: Option<BTreeMap<String, String>> =
+            serde_json::from_value(envelope["ctx"].clone())
+                .map_err(|e| CryptoError::KmsFailed(e.to_string()))?;
+        if expected_ctx.as_ref() != context {
+            return Err(CryptoError::KmsFailed(format!(
+                "AAD context mismatch: expected {:?}, got {:?}",
+                expected_ctx, context
+            )));
+        }
+        if envelope["kid"].as_str() != master_key_id {
+            return Err(CryptoError::KmsFailed(format!(
+                "masterKeyID mismatch: expected {:?}, got {:?}",
+                envelope["kid"].as_str(),
+                master_key_id
+            )));
+        }
+        let b64_key = envelope["key"]
+            .as_str()
+            .ok_or_else(|| CryptoError::KmsFailed("Missing key".into()))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64_key)
+            .map_err(|_| CryptoError::DecryptionFailed)
+    }
+
+    async fn wrap_key_with_key_id(
+        &self,
+        key: &[u8],
+        context: Option<&BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        Ok(serde_json::to_vec(&json!({
+            "ctx": context,
+            "kid": master_key_id,
+            "key": base64::engine::general_purpose::STANDARD.encode(key),
+        }))
+        .unwrap())
     }
 }
 
@@ -173,7 +216,7 @@ async fn test_table_write_embeds_field_ids_pkmt1_and_aborts_invalid_batches() {
 
     let crypto_manager = Arc::new(CryptoManager::new(
         Arc::new(DekCache::default()),
-        Arc::new(EchoKms),
+        Arc::new(StrictAadKms),
     ));
     let uploaded = Arc::new(Mutex::new(HashMap::new()));
     let uploader = Arc::new(MemoryUploader {
@@ -243,12 +286,13 @@ async fn test_table_write_embeds_field_ids_pkmt1_and_aborts_invalid_batches() {
         vec!["customer_email".to_string()]
     );
 
+    let expected_object_key = "warehouse/analytics/orders/data/part-00001.parquet";
     let raw_bytes = Bytes::from(
         uploaded
             .lock()
             .unwrap()
-            .get(target_file_uri)
-            .expect("Uploaded file must exist")
+            .get(expected_object_key)
+            .expect("Uploaded file must use normalized object key without s3://bucket/ prefix")
             .clone(),
     );
     assert_eq!(written.file_size_in_bytes, raw_bytes.len() as u64);
@@ -279,7 +323,7 @@ async fn test_table_write_embeds_field_ids_pkmt1_and_aborts_invalid_batches() {
         Some("arn:aws:kms:us-east-1:123:key/orders")
     );
 
-    // Verify decryption round-trip
+    // Verify decryption round-trip under StrictAadKms (no Holonomy AAD mismatch)
     let dec_props = crypto_manager
         .get_decryption_properties(None, None)
         .unwrap();
@@ -292,6 +336,21 @@ async fn test_table_write_embeds_field_ids_pkmt1_and_aborts_invalid_batches() {
     .unwrap();
     let read_batches: Vec<RecordBatch> = reader.collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(read_batches[0].num_rows(), 2);
+
+    // 2b. Missing master_key_id with KeyMaterialFormat::Pkmt1 must FAIL CLOSED when encrypting
+    let mut missing_kid_req = write_req.clone();
+    missing_kid_req.master_key_id = None;
+    let kid_err = orchestrator
+        .write_table_data_file(
+            &good_batch,
+            &missing_kid_req,
+            Some("etl"),
+            "producer_1",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(kid_err, WriteError::EncryptionFailed(_)));
 
     // 3. Explicit soft migration writes unencrypted Parquet with field IDs
     let soft_schema = Arc::new(Schema::new(vec![Field::new(

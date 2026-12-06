@@ -47,20 +47,26 @@ impl std::io::Write for ChannelWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        // Defer partial chunk flushing until `ChannelWriter::drop` after `ArrowWriter::close`,
+        // preventing undersized (< 5 MiB) non-final multipart S3 uploads during `flush()`.
+        Ok(())
+    }
+}
+
+impl ChannelWriter {
+    fn flush_final(&mut self) {
         if !self.buffer.is_empty() && !self.has_failed {
             let chunk = std::mem::take(&mut self.buffer);
             if self.tx.blocking_send(StreamItem::Data(chunk)).is_err() {
                 self.has_failed = true;
-                return Err(std::io::Error::other("Channel closed"));
             }
         }
-        Ok(())
     }
 }
 
 impl Drop for ChannelWriter {
     fn drop(&mut self) {
-        let _ = std::io::Write::flush(self);
+        self.flush_final();
     }
 }
 
@@ -326,10 +332,11 @@ impl WriteOrchestrator {
         let trimmed = uri.trim();
         let without_scheme = trimmed
             .strip_prefix("s3://")
+            .or_else(|| trimmed.strip_prefix("s3a://"))
             .or_else(|| trimmed.strip_prefix("r2://"))
             .ok_or_else(|| {
                 WriteError::UploadFailed(format!(
-                    "Expected s3:// or r2:// URI for vended upload, got '{}'",
+                    "Expected s3://, s3a://, or r2:// URI for object upload, got '{}'",
                     trimmed
                 ))
             })?;
@@ -363,15 +370,16 @@ impl WriteOrchestrator {
             _ => return Err(WriteError::MissingPurpose),
         };
 
+        // Resolve canonical registry -> explicit caller contract -> ambient CWD fallback.
         let contract_str = if let Some(canonical) = self
             .governance_manager
             .resolve_table_contract(&request.table_identifier, Some(&request.table_location))
         {
             canonical
-        } else if let Ok(local_file) = std::fs::read_to_string(".holonomy_contract.json") {
-            local_file
         } else if let Some(explicit) = explicit_contract_json {
             explicit.to_string()
+        } else if let Ok(local_file) = std::fs::read_to_string(".holonomy_contract.json") {
+            local_file
         } else {
             return Err(WriteError::MissingContract);
         };
@@ -401,13 +409,27 @@ impl WriteOrchestrator {
         let should_encrypt =
             !columns_to_encrypt.is_empty() || encryption_mode == TableEncryptionMode::Required;
 
+        // Parse & validate target storage URI before allocating DEKs, spawning tasks, or auditing.
+        let (parsed_bucket, object_key) = if request.vended_credentials.is_some()
+            || request.target_file_uri.trim().starts_with("s3://")
+            || request.target_file_uri.trim().starts_with("s3a://")
+            || request.target_file_uri.trim().starts_with("r2://")
+        {
+            let (bucket, key) = Self::parse_bucket_and_key(&request.target_file_uri)?;
+            (Some(bucket), key)
+        } else {
+            (None, request.target_file_uri.clone())
+        };
+
         let mut props_builder = if should_encrypt {
-            let footer_dek = PmeEncryptor::generate_or_get_dek(
+            let footer_dek = PmeEncryptor::generate_or_get_dek_for_format(
                 &self.crypto_manager,
                 validator.contract.name.as_str(),
                 valid_purpose,
                 "__footer__",
                 user_hash,
+                request.key_material_format,
+                request.master_key_id.as_deref(),
             )
             .await
             .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
@@ -415,12 +437,14 @@ impl WriteOrchestrator {
             let mut column_deks = std::collections::HashMap::new();
             let mut wrapped_column_deks = std::collections::HashMap::new();
             for col in &columns_to_encrypt {
-                let col_dek = PmeEncryptor::generate_or_get_dek(
+                let col_dek = PmeEncryptor::generate_or_get_dek_for_format(
                     &self.crypto_manager,
                     validator.contract.name.as_str(),
                     valid_purpose,
                     col,
                     user_hash,
+                    request.key_material_format,
+                    request.master_key_id.as_deref(),
                 )
                 .await
                 .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
@@ -434,16 +458,26 @@ impl WriteOrchestrator {
                 footer_dek.wrapped,
                 column_deks,
                 wrapped_column_deks,
-            );
+            )
+            .with_max_row_group_row_count(Some(1_048_576));
             if request.key_material_format == crate::crypto::pkmt1::KeyMaterialFormat::Pkmt1 {
-                encryptor = encryptor.with_pkmt1_master_key_id(
-                    request.master_key_id.as_deref().unwrap_or("default"),
-                );
+                let master_key_id = request
+                    .master_key_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        WriteError::EncryptionFailed(
+                            "PKMT1 key material requires a non-empty master_key_id".to_string(),
+                        )
+                    })?;
+                encryptor = encryptor.with_pkmt1_master_key_id(master_key_id);
             }
             encryptor.get_writer_properties_builder()
         } else {
             parquet::file::properties::WriterProperties::builder()
                 .set_writer_version(parquet::file::properties::WriterVersion::PARQUET_2_0)
+                .set_max_row_group_row_count(Some(1_048_576))
         };
 
         let kv_metadata = Self::build_tags_kv_metadata(&validator.contract);
@@ -496,21 +530,18 @@ impl WriteOrchestrator {
 
         drop(tx);
 
-        let upload_res = if let Some(vended) = &request.vended_credentials {
-            let (bucket, key) = Self::parse_bucket_and_key(&request.target_file_uri)?;
+        let (upload_res, write_res) = if let Some(vended) = &request.vended_credentials {
+            let bucket = parsed_bucket.ok_or_else(|| {
+                WriteError::UploadFailed("Missing bucket for vended upload".to_string())
+            })?;
             let vended_uploader =
                 S3MultipartUploader::new_with_vended_credentials(bucket, vended, Some(chunk_size));
-            vended_uploader.upload_stream(&key, rx).await
+            tokio::join!(vended_uploader.upload_stream(&object_key, rx), write_task)
         } else {
-            self.uploader
-                .upload_stream(&request.target_file_uri, rx)
-                .await
+            tokio::join!(self.uploader.upload_stream(&object_key, rx), write_task)
         };
 
-        let write_res = write_task
-            .await
-            .map_err(|_| WriteError::SerializationError("Task panicked".to_string()))?;
-        write_res?;
+        write_res.map_err(|_| WriteError::SerializationError("Task panicked".to_string()))??;
         upload_res.map_err(|e| WriteError::UploadFailed(format!("{:#?}", e)))?;
 
         Ok(WrittenTableDataFile {

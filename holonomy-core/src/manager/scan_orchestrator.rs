@@ -1751,11 +1751,13 @@ impl ScanOrchestrator {
             .resolve_table_scoped_policy(&plan.table_location, Some(&plan.table_identifier))
             .map_err(|e| e.to_string())?;
 
-        let resolved_contract_json = if let Some(explicit) = explicit_contract_json {
-            Some(explicit.to_string())
+        let resolved_contract_json = if let Some(canonical) = self
+            ._governance_manager
+            .resolve_table_contract(&plan.table_identifier, Some(&plan.table_location))
+        {
+            Some(canonical)
         } else {
-            self._governance_manager
-                .resolve_table_contract(&plan.table_identifier, Some(&plan.table_location))
+            explicit_contract_json.map(str::to_string)
         };
 
         let mut contract_tags_by_col: std::collections::HashMap<String, Vec<String>> =
@@ -1770,44 +1772,54 @@ impl ScanOrchestrator {
             }
         }
 
-        let mut policy_predicates: Vec<Predicate> = Vec::new();
-        let mut hidden_rls_cols: Vec<String> = Vec::new();
-        let mut sampling_cap: Option<u64> = None;
-
-        if let Ok(active_role) = GovernanceManager::resolve_active_role(
+        let active_role = GovernanceManager::resolve_active_role(
             user_ctx,
             &merged_policy,
             assumed_role,
             Some(&valid_purpose),
-        ) && let Some(role_policy) = merged_policy.principals.get(active_role)
-        {
-            sampling_cap = role_policy.sampling_cap;
+        )
+        .map_err(|e| e.to_string())?;
 
-            for filter_str in &role_policy.global_row_filters {
-                if let Some(pred) = Predicate::parse_filter(filter_str) {
-                    let col = pred.column().to_string();
-                    if plan.table_schema.field_with_name(&col).is_err() {
-                        return Err(format!(
-                            "Access Denied: Global row filter references missing column '{}'",
-                            col
-                        ));
-                    }
-                    policy_predicates.push(pred);
-                    if !hidden_rls_cols.contains(&col) {
-                        hidden_rls_cols.push(col);
-                    }
-                }
+        let role_policy = merged_policy.principals.get(active_role).ok_or_else(|| {
+            format!("Access Denied: Role '{}' not found in policy", active_role)
+        })?;
+
+        let mut policy_predicates: Vec<Predicate> = Vec::new();
+        let mut hidden_rls_cols: Vec<String> = Vec::new();
+        let sampling_cap: Option<u64> = role_policy.sampling_cap;
+
+        for filter_str in &role_policy.global_row_filters {
+            let pred = Predicate::parse_filter(filter_str).ok_or_else(|| {
+                format!(
+                    "Access Denied: Unparseable global row filter '{}'",
+                    filter_str
+                )
+            })?;
+            let col = pred.column().to_string();
+            if plan.table_schema.field_with_name(&col).is_err() {
+                return Err(format!(
+                    "Access Denied: Global row filter references missing column '{}'",
+                    col
+                ));
             }
+            policy_predicates.push(pred);
+            if !hidden_rls_cols.contains(&col) {
+                hidden_rls_cols.push(col);
+            }
+        }
 
-            for filter_str in &role_policy.selective_row_filters {
-                if let Some(pred) = Predicate::parse_filter(filter_str) {
-                    let col = pred.column().to_string();
-                    if plan.table_schema.field_with_name(&col).is_ok() {
-                        policy_predicates.push(pred);
-                        if !hidden_rls_cols.contains(&col) {
-                            hidden_rls_cols.push(col);
-                        }
-                    }
+        for filter_str in &role_policy.selective_row_filters {
+            let pred = Predicate::parse_filter(filter_str).ok_or_else(|| {
+                format!(
+                    "Access Denied: Unparseable selective row filter '{}'",
+                    filter_str
+                )
+            })?;
+            let col = pred.column().to_string();
+            if plan.table_schema.field_with_name(&col).is_ok() {
+                policy_predicates.push(pred);
+                if !hidden_rls_cols.contains(&col) {
+                    hidden_rls_cols.push(col);
                 }
             }
         }
@@ -1923,6 +1935,35 @@ impl ScanOrchestrator {
                     }
                 };
 
+                let residual_pred: Option<Predicate> = if let Some(ref rf) = task.residual_filter
+                    && !rf.trim().is_empty()
+                {
+                    let pred = match Predicate::parse_filter(rf) {
+                        Some(p) => p,
+                        None => {
+                            let _ = tx
+                                .send(Err(ArrowError::InvalidArgumentError(format!(
+                                    "Unparseable Iceberg task residual_filter '{}'",
+                                    rf
+                                ))))
+                                .await;
+                            break 'task_loop;
+                        }
+                    };
+                    if table_schema.field_with_name(pred.column()).is_err() {
+                        let _ = tx
+                            .send(Err(ArrowError::InvalidArgumentError(format!(
+                                "Task residual_filter references missing column '{}'",
+                                pred.column()
+                            ))))
+                            .await;
+                        break 'task_loop;
+                    }
+                    Some(pred)
+                } else {
+                    None
+                };
+
                 let mut working_cols = requested_cols.clone();
                 for col in &hidden_rls_cols {
                     if !working_cols.contains(col) {
@@ -1932,6 +1973,12 @@ impl ScanOrchestrator {
                 for col in mor_state.required_equality_column_names() {
                     if !working_cols.contains(&col) {
                         working_cols.push(col);
+                    }
+                }
+                if let Some(ref r_pred) = residual_pred {
+                    let r_col = r_pred.column().to_string();
+                    if !working_cols.contains(&r_col) {
+                        working_cols.push(r_col);
                     }
                 }
 
@@ -1965,7 +2012,12 @@ impl ScanOrchestrator {
                     }
                 }
 
-                let physical_predicates: Vec<Predicate> = combined_predicates
+                let mut task_predicates = combined_predicates.clone();
+                if let Some(ref r_pred) = residual_pred {
+                    task_predicates.push(r_pred.clone());
+                }
+
+                let physical_predicates: Vec<Predicate> = task_predicates
                     .iter()
                     .filter_map(|pred| {
                         mapping
@@ -2004,7 +2056,7 @@ impl ScanOrchestrator {
                 let physical_encryption_map = mapping.physical_encryption_map();
                 let mut column_tags_map: std::collections::HashMap<String, Vec<String>> =
                     std::collections::HashMap::new();
-                for col_name in &requested_cols {
+                for col_name in &working_cols {
                     let mut tags = contract_tags_by_col
                         .get(col_name)
                         .cloned()
@@ -2021,14 +2073,41 @@ impl ScanOrchestrator {
                                 || phys_tag_key.as_deref() == Some(kv.key.as_str());
                             if key_matches && let Some(val) = &kv.value {
                                 for tag in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                                    if !tags.iter().any(|t| t == tag) {
+                                    if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
                                         tags.push(tag.to_string());
                                     }
                                 }
                             }
                         }
                     }
+
+                    // Enforce fail-closed DataLeakPrevented across ALL physically present working
+                    // columns (including hidden RLS, residual-filter, and equality-delete columns).
+                    let physically_present = mapping
+                        .entry_by_target_name(col_name)
+                        .is_some_and(|e| e.physical_column_index.is_some());
+                    if physically_present {
+                        let is_phys_enc =
+                            physical_encryption_map.get(col_name).copied().unwrap_or(false);
+                        if let Err(e) = GovernanceManager::check_plaintext_leak(
+                            &merged_policy,
+                            col_name,
+                            is_phys_enc,
+                            &tags,
+                        ) {
+                            let _ = tx
+                                .send(Err(ArrowError::ExternalError(e.to_string().into())))
+                                .await;
+                            break 'task_loop;
+                        }
+                    }
+
                     column_tags_map.insert(col_name.clone(), tags);
+                }
+
+                let mut active_row_filters = policy_predicates.clone();
+                if let Some(r_pred) = residual_pred {
+                    active_row_filters.push(r_pred);
                 }
 
                 for rg_idx in valid_row_groups {
@@ -2110,7 +2189,7 @@ impl ScanOrchestrator {
                             continue;
                         }
 
-                        for pred in &policy_predicates {
+                        for pred in &active_row_filters {
                             if let Some(col_array) = current_batch.column_by_name(pred.column()) {
                                 match crate::governance::simd_ops::GovernanceEngine::evaluate_filter(
                                     col_array, pred,

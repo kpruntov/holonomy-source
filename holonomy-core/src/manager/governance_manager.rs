@@ -146,6 +146,28 @@ impl GovernanceManager {
         }
     }
 
+    /// Enforces `DataLeakPrevented` if a physically plaintext column requires encryption by policy.
+    pub fn check_plaintext_leak(
+        policy: &PolicyManifest,
+        column_name: &str,
+        is_physically_encrypted: bool,
+        tags: &[String],
+    ) -> Result<(), GovernanceError> {
+        let is_policy_encrypted =
+            crate::manager::policy_manager::PolicyManager::is_column_policy_encrypted(
+                policy,
+                column_name,
+                tags,
+            );
+        if !is_physically_encrypted && is_policy_encrypted {
+            return Err(GovernanceError::DataLeakPrevented(format!(
+                "Column {} requires encryption by policy but was found in plaintext in the file",
+                column_name
+            )));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn apply_rls(
         &self,
@@ -164,34 +186,9 @@ impl GovernanceManager {
         // @trace TASK-104
         // @trace TASK-097
         // @trace TASK-012
+        Self::check_plaintext_leak(policy, column_name, is_physically_encrypted, tags)?;
+
         let padded_col = format!("_{}_", column_name.to_lowercase());
-        let is_policy_encrypted_by_col = policy.encryption.as_ref().is_some_and(|enc| {
-            enc.required_columns.iter().any(|c| {
-                let padded_key = format!("_{}_", c.to_lowercase());
-                padded_col.contains(&padded_key)
-            })
-        });
-
-        let is_policy_encrypted_by_tag = policy
-            .encryption
-            .as_ref()
-            .is_some_and(|enc| enc.required_tags.iter().any(|t| tags.contains(t)));
-
-        let is_excluded = policy.encryption.as_ref().is_some_and(|enc| {
-            enc.excluded_columns
-                .iter()
-                .any(|ex| ex.eq_ignore_ascii_case(column_name))
-        });
-
-        let is_policy_encrypted =
-            !is_excluded && (is_policy_encrypted_by_col || is_policy_encrypted_by_tag);
-
-        if !is_physically_encrypted && is_policy_encrypted {
-            return Err(GovernanceError::DataLeakPrevented(format!(
-                "Column {} requires encryption by policy but was found in plaintext in the file",
-                column_name
-            )));
-        }
 
         if !is_physically_encrypted {
             return Ok(array); // Permissive read for public columns
@@ -218,7 +215,11 @@ impl GovernanceManager {
                 }
             }
             for tag in tags {
-                if let Some(mask) = role_policy.tag_masks.get(tag) {
+                if let Some((_, mask)) = role_policy
+                    .tag_masks
+                    .iter()
+                    .find(|(tag_key, _)| tag_key.eq_ignore_ascii_case(tag))
+                {
                     masks.insert(mask.clone());
                     mask_found = true;
                 }

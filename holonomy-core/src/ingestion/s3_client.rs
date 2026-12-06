@@ -55,6 +55,7 @@ pub struct VendedStorageCredentials {
 pub struct S3Client {
     client: Client,
     pub sdk_config: Option<aws_config::SdkConfig>,
+    isolated_vended: bool,
 }
 
 #[derive(Debug)]
@@ -100,11 +101,15 @@ impl S3Client {
             .build()
             .unwrap_or_else(|_| Client::new());
 
-        Self { client, sdk_config }
+        Self {
+            client,
+            sdk_config,
+            isolated_vended: false,
+        }
     }
 
     /// Constructs an `S3Client` configured with explicit catalog-vended credentials,
-    /// without inheriting ambient host AWS credentials.
+    /// without inheriting ambient host AWS credentials or endpoint environment variables.
     pub fn from_vended_credentials(vended: &VendedStorageCredentials) -> Self {
         let creds = aws_credential_types::Credentials::new(
             vended.access_key_id.clone(),
@@ -132,7 +137,9 @@ impl S3Client {
             builder = builder.endpoint_url(ep.clone());
         }
 
-        Self::new(Some(builder.build()))
+        let mut s3 = Self::new(Some(builder.build()));
+        s3.isolated_vended = true;
+        s3
     }
 
     pub fn parse_url(&self, url: &str) -> Result<ParsedS3Url, IngestionError> {
@@ -147,56 +154,62 @@ impl S3Client {
             .as_ref()
             .and_then(|c| c.endpoint_url().map(|s| s.to_string()))
             .or_else(|| {
-                std::env::var("AWS_ENDPOINT_URL_S3")
-                    .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
-                    .ok()
+                if self.isolated_vended {
+                    None
+                } else {
+                    std::env::var("AWS_ENDPOINT_URL_S3")
+                        .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
+                        .ok()
+                }
             });
 
-        let (bucket, key) = if url.starts_with("s3://") || url.starts_with("r2://") {
-            let without_scheme = url
-                .strip_prefix("s3://")
-                .or_else(|| url.strip_prefix("r2://"))
-                .unwrap_or(url);
+        let (bucket, key) =
+            if url.starts_with("s3://") || url.starts_with("s3a://") || url.starts_with("r2://") {
+                let without_scheme = url
+                    .strip_prefix("s3://")
+                    .or_else(|| url.strip_prefix("s3a://"))
+                    .or_else(|| url.strip_prefix("r2://"))
+                    .unwrap_or(url);
 
-            let slash_idx = without_scheme.find('/').ok_or_else(|| {
-                IngestionError::ParseFailed("Missing key in S3/R2 URL".to_string())
-            })?;
+                let slash_idx = without_scheme.find('/').ok_or_else(|| {
+                    IngestionError::ParseFailed("Missing key in S3/R2 URL".to_string())
+                })?;
 
-            let bucket = &without_scheme[..slash_idx];
-            let key = &without_scheme[slash_idx + 1..];
-            (bucket.to_string(), key.to_string())
-        } else if url.starts_with("http://") || url.starts_with("https://") {
-            let without_scheme = url
-                .strip_prefix("http://")
-                .or_else(|| url.strip_prefix("https://"))
-                .unwrap_or(url);
+                let bucket = &without_scheme[..slash_idx];
+                let key = &without_scheme[slash_idx + 1..];
+                (bucket.to_string(), key.to_string())
+            } else if url.starts_with("http://") || url.starts_with("https://") {
+                let without_scheme = url
+                    .strip_prefix("http://")
+                    .or_else(|| url.strip_prefix("https://"))
+                    .unwrap_or(url);
 
-            let slash_idx = without_scheme.find('/').unwrap_or(without_scheme.len());
-            let domain = &without_scheme[..slash_idx];
-            let path = if slash_idx < without_scheme.len() {
-                &without_scheme[slash_idx + 1..]
-            } else {
-                ""
-            };
-
-            if domain.contains(".s3.") {
-                let bucket = domain.split('.').next().unwrap_or("").to_string();
-                (bucket, path.to_string())
-            } else {
-                let bucket_slash = path.find('/').unwrap_or(path.len());
-                let bucket = &path[..bucket_slash];
-                let key = if bucket_slash < path.len() {
-                    &path[bucket_slash + 1..]
+                let slash_idx = without_scheme.find('/').unwrap_or(without_scheme.len());
+                let domain = &without_scheme[..slash_idx];
+                let path = if slash_idx < without_scheme.len() {
+                    &without_scheme[slash_idx + 1..]
                 } else {
                     ""
                 };
-                (bucket.to_string(), key.to_string())
-            }
-        } else {
-            return Err(IngestionError::ParseFailed(
-                "Unsupported URL scheme".to_string(),
-            ));
-        };
+
+                if domain.contains(".s3.") {
+                    let bucket = domain.split('.').next().unwrap_or("").to_string();
+                    (bucket, path.to_string())
+                } else {
+                    let bucket_slash = path.find('/').unwrap_or(path.len());
+                    let bucket = &path[..bucket_slash];
+                    let key = if bucket_slash < path.len() {
+                        &path[bucket_slash + 1..]
+                    } else {
+                        ""
+                    };
+                    (bucket.to_string(), key.to_string())
+                }
+            } else {
+                return Err(IngestionError::ParseFailed(
+                    "Unsupported URL scheme".to_string(),
+                ));
+            };
 
         let http_url = if url.starts_with("http://") || url.starts_with("https://") {
             url.to_string()
@@ -204,8 +217,11 @@ impl S3Client {
             let ep = ep.trim_end_matches('/');
             format!("{}/{}/{}", ep, bucket, key)
         } else if url.starts_with("r2://") {
-            let account_id =
-                std::env::var("CF_ACCOUNT_ID").unwrap_or_else(|_| "unknown_account".to_string());
+            let account_id = if self.isolated_vended {
+                "unknown_account".to_string()
+            } else {
+                std::env::var("CF_ACCOUNT_ID").unwrap_or_else(|_| "unknown_account".to_string())
+            };
             format!(
                 "https://{}.r2.cloudflarestorage.com/{}/{}",
                 account_id, bucket, key
@@ -325,6 +341,9 @@ impl IngestionProvider for S3Client {
         url: &str,
         range: Range<usize>,
     ) -> Result<Bytes, IngestionError> {
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
         let parsed = self.parse_url(url)?;
         let range_header = format!("bytes={}-{}", range.start, range.end - 1);
         let mut request = self
@@ -636,7 +655,7 @@ impl Predicate {
                     value: PredicateValue::String(v),
                     ..
                 },
-                _,
+                Statistics::ByteArray(_),
             ) => {
                 if let (Some(min_bytes), Some(max_bytes)) =
                     (stats.min_bytes_opt(), stats.max_bytes_opt())
@@ -677,6 +696,16 @@ impl S3Client {
         result
     }
 
+    fn find_primitive_leaf_index(
+        schema_descr: &parquet::schema::types::SchemaDescriptor,
+        column_name: &str,
+    ) -> Option<usize> {
+        schema_descr
+            .columns()
+            .iter()
+            .position(|c| c.path().parts().len() == 1 && c.path().parts()[0] == column_name)
+    }
+
     /// Evaluates predicates against Parquet row group stats to prune blocks before I/O (LF-033).
     pub fn get_pruned_column_byte_ranges(
         metadata: &parquet::file::metadata::ParquetMetaData,
@@ -685,26 +714,15 @@ impl S3Client {
     ) -> Vec<Range<usize>> {
         let mut ranges = Vec::new();
 
-        let file_metadata = metadata.file_metadata();
-        let schema = file_metadata.schema();
-        let col_idx = schema
-            .get_fields()
-            .iter()
-            .position(|c| c.name() == column_name);
+        let schema_descr = metadata.file_metadata().schema_descr();
+        let col_idx = Self::find_primitive_leaf_index(schema_descr, column_name);
 
         if let Some(idx) = col_idx {
             for row_group in metadata.row_groups() {
                 let mut keep = true;
                 for predicate in predicates {
-                    let pred_col_idx = schema.get_fields().iter().position(|c| {
-                        c.name()
-                            == match predicate {
-                                Predicate::Eq { column, .. } => column,
-                                Predicate::Neq { column, .. } => column,
-                                Predicate::Gt { column, .. } => column,
-                                Predicate::Lt { column, .. } => column,
-                            }
-                    });
+                    let pred_col_idx =
+                        Self::find_primitive_leaf_index(schema_descr, predicate.column());
 
                     if let Some(p_idx) = pred_col_idx
                         && let Some(col_chunk) = row_group.columns().get(p_idx)
@@ -734,26 +752,15 @@ impl S3Client {
     ) -> Vec<usize> {
         let mut row_groups = Vec::new();
 
-        let file_metadata = metadata.file_metadata();
-        let schema = file_metadata.schema();
-        let col_idx = schema
-            .get_fields()
-            .iter()
-            .position(|c| c.name() == column_name);
+        let schema_descr = metadata.file_metadata().schema_descr();
+        let col_idx = Self::find_primitive_leaf_index(schema_descr, column_name);
 
         if col_idx.is_some() {
             for (i, row_group) in metadata.row_groups().iter().enumerate() {
                 let mut keep = true;
                 for predicate in predicates {
-                    let pred_col_idx = schema.get_fields().iter().position(|c| {
-                        c.name()
-                            == match predicate {
-                                Predicate::Eq { column, .. } => column,
-                                Predicate::Neq { column, .. } => column,
-                                Predicate::Gt { column, .. } => column,
-                                Predicate::Lt { column, .. } => column,
-                            }
-                    });
+                    let pred_col_idx =
+                        Self::find_primitive_leaf_index(schema_descr, predicate.column());
 
                     if let Some(p_idx) = pred_col_idx
                         && let Some(col_chunk) = row_group.columns().get(p_idx)

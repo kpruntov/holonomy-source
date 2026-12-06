@@ -33,10 +33,24 @@ impl AwsAdapter {
         ciphertext: &[u8],
         encryption_context: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, AwsError> {
+        self.decrypt_with_key_id(ciphertext, encryption_context, None)
+            .await
+    }
+
+    pub async fn decrypt_with_key_id(
+        &self,
+        ciphertext: &[u8],
+        encryption_context: Option<&std::collections::BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, AwsError> {
         let mut builder = self
             .kms_client
             .decrypt()
             .ciphertext_blob(aws_smithy_types::Blob::new(ciphertext));
+
+        if let Some(kid) = master_key_id {
+            builder = builder.key_id(kid);
+        }
 
         if let Some(ctx) = encryption_context {
             for (k, v) in ctx {
@@ -136,8 +150,31 @@ impl crate::manager::crypto_manager::KmsProvider for AwsAdapter {
         key: &[u8],
         context: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
+        self.wrap_key_with_key_id(key, context, None).await
+    }
+
+    async fn decrypt_dek_with_key_id(
+        &self,
+        wrapped_dek_ciphertext: &[u8],
+        context: Option<&std::collections::BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
+        let decrypted = self
+            .decrypt_with_key_id(wrapped_dek_ciphertext, context, master_key_id)
+            .await
+            .map_err(|e| crate::manager::crypto_manager::CryptoError::KmsFailed(format!("AWS KMS decrypt failed. Are you logged in? Try 'aws sso login'. Underlying error: {}", e)))?;
+        Ok(decrypted)
+    }
+
+    async fn wrap_key_with_key_id(
+        &self,
+        key: &[u8],
+        context: Option<&std::collections::BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
+        let target_key_id = master_key_id.unwrap_or(&self.key_id);
         let encrypted = self
-            .encrypt(&self.key_id, key, context)
+            .encrypt(target_key_id, key, context)
             .await
             .map_err(|e| crate::manager::crypto_manager::CryptoError::KmsFailed(format!("AWS KMS encrypt failed. Are you logged in? Try 'aws sso login'. Underlying error: {}", e)))?;
         Ok(encrypted)

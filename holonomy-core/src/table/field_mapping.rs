@@ -26,6 +26,23 @@ pub fn embed_parquet_field_ids(
     let mut updated_fields = Vec::with_capacity(schema.fields().len());
 
     for field in schema.fields() {
+        if matches!(
+            field.data_type(),
+            arrow::datatypes::DataType::Struct(_)
+                | arrow::datatypes::DataType::List(_)
+                | arrow::datatypes::DataType::LargeList(_)
+                | arrow::datatypes::DataType::FixedSizeList(_, _)
+                | arrow::datatypes::DataType::ListView(_)
+                | arrow::datatypes::DataType::LargeListView(_)
+                | arrow::datatypes::DataType::Map(_, _)
+                | arrow::datatypes::DataType::Union(_, _)
+        ) {
+            return Err(TableError::SchemaAlignmentFailed(format!(
+                "Nested/complex column '{}' ({:?}) requires recursive field_id embedding (not yet supported)",
+                field.name(),
+                field.data_type()
+            )));
+        }
         let field_id = field_id_map
             .get(field.name())
             .copied()
@@ -124,7 +141,6 @@ pub fn resolve_field_id_mapping(
     }
 
     let file_has_field_ids = !physical_by_field_id.is_empty();
-    let first_row_group = file_metadata.row_groups().first();
 
     let mut entries = Vec::with_capacity(table_schema.fields().len());
     for (target_idx, target_field) in table_schema.fields().iter().enumerate() {
@@ -143,18 +159,24 @@ pub fn resolve_field_id_mapping(
         let physical_column_name =
             physical_column_index.map(|idx| file_arrow_schema.field(idx).name().clone());
 
-        let is_physically_encrypted = if let (Some(phys_name), Some(rg)) =
-            (physical_column_name.as_deref(), first_row_group)
+        let is_physically_encrypted = if let Some(phys_name) = physical_column_name.as_deref()
+            && !file_metadata.row_groups().is_empty()
         {
-            rg.columns().iter().any(|col_meta| {
-                col_meta
-                    .column_descr()
-                    .path()
-                    .parts()
-                    .first()
-                    .map(String::as_str)
-                    == Some(phys_name)
-                    && col_meta.crypto_metadata().is_some()
+            file_metadata.row_groups().iter().all(|rg| {
+                let mut matching_leaves = rg.columns().iter().filter(|col_meta| {
+                    col_meta
+                        .column_descr()
+                        .path()
+                        .parts()
+                        .first()
+                        .map(String::as_str)
+                        == Some(phys_name)
+                });
+                let Some(first_leaf) = matching_leaves.next() else {
+                    return false;
+                };
+                first_leaf.crypto_metadata().is_some()
+                    && matching_leaves.all(|c| c.crypto_metadata().is_some())
             })
         } else {
             false

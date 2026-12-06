@@ -157,4 +157,17 @@ fn test_embed_parquet_field_ids_fails_closed_when_unmapped() {
             .map(String::as_str),
         Some("2")
     );
+
+    // Reject nested/complex types until recursive field_id embedding is supported
+    let nested_schema = Schema::new(vec![Field::new(
+        "profile",
+        DataType::Struct(vec![Field::new("name", DataType::Utf8, true)].into()),
+        true,
+    )]);
+    let mut nested_map = HashMap::new();
+    nested_map.insert("profile".to_string(), 10);
+    assert!(matches!(
+        embed_parquet_field_ids(&nested_schema, &nested_map),
+        Err(holonomy_core::table::TableError::SchemaAlignmentFailed(_))
+    ));
 }

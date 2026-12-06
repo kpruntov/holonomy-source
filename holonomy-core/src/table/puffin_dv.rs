@@ -51,9 +51,9 @@ pub fn parse_deletion_vector_blob(blob_bytes: &[u8]) -> Result<RoaringTreemap, T
     let total_needed = crc_offset
         .checked_add(4)
         .ok_or_else(|| TableError::CorruptDeletionVector("Blob CRC offset overflow".to_string()))?;
-    if total_needed > blob_bytes.len() {
+    if total_needed != blob_bytes.len() {
         return Err(TableError::CorruptDeletionVector(format!(
-            "Deletion vector blob truncated: needs {} bytes, got {}",
+            "Deletion vector blob size mismatch: expected {} bytes, got {}",
             total_needed,
             blob_bytes.len()
         )));
@@ -77,9 +77,17 @@ pub fn parse_deletion_vector_blob(blob_bytes: &[u8]) -> Result<RoaringTreemap, T
     }
 
     let mut cursor = Cursor::new(&payload[4..]);
-    RoaringTreemap::deserialize_from(&mut cursor).map_err(|e| {
+    let bitmap = RoaringTreemap::deserialize_from(&mut cursor).map_err(|e| {
         TableError::CorruptDeletionVector(format!("Failed decoding RoaringTreemap: {}", e))
-    })
+    })?;
+    if cursor.position() as usize != payload.len() - 4 {
+        return Err(TableError::CorruptDeletionVector(format!(
+            "Trailing unconsumed bytes in RoaringTreemap payload ({} != {})",
+            cursor.position(),
+            payload.len() - 4
+        )));
+    }
+    Ok(bitmap)
 }
 
 /// Parses an entire Apache Iceberg Puffin file and unions all `deletion-vector-v1` blobs
@@ -103,10 +111,16 @@ pub fn parse_puffin_file_dvs(
     }
 
     let flags = u32::from_le_bytes(puffin_bytes[len - 8..len - 4].try_into().unwrap());
-    if (flags as u8) & FOOTER_FLAG_COMPRESSED != 0 {
+    if (flags & u32::from(FOOTER_FLAG_COMPRESSED)) != 0 {
         return Err(TableError::UnsupportedPuffinFeature(
             "Compressed Puffin footers are not supported".to_string(),
         ));
+    }
+    if (flags & !u32::from(FOOTER_FLAG_COMPRESSED)) != 0 {
+        return Err(TableError::UnsupportedPuffinFeature(format!(
+            "Unknown Puffin footer flags {:#010x}",
+            flags
+        )));
     }
 
     let footer_size =

@@ -31,6 +31,10 @@ pub enum KeyMaterialError {
         "Unsupported PKMT1 doubleWrapping=true key material: only single-wrapped DEKs (doubleWrapping=false) are supported"
     )]
     UnsupportedDoubleWrapping,
+    #[error(
+        "Unsupported PKMT1 keyMaterialInternalStorage=false: only internal key material storage is supported"
+    )]
+    UnsupportedExternalStorage,
     #[error("Missing required key material field '{0}'")]
     MissingField(&'static str),
     #[error("Invalid key material JSON: {0}")]
@@ -68,12 +72,24 @@ pub fn parse_key_material(key_metadata: &[u8]) -> Result<ParsedKeyMaterial, KeyM
                 )));
             }
 
-            if obj
-                .get("doubleWrapping")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                return Err(KeyMaterialError::UnsupportedDoubleWrapping);
+            if let Some(internal_val) = obj.get("keyMaterialInternalStorage") {
+                let is_internal = internal_val.as_bool().ok_or_else(|| {
+                    KeyMaterialError::InvalidJson(
+                        "keyMaterialInternalStorage must be a boolean".to_string(),
+                    )
+                })?;
+                if !is_internal {
+                    return Err(KeyMaterialError::UnsupportedExternalStorage);
+                }
+            }
+
+            if let Some(dw_val) = obj.get("doubleWrapping") {
+                let is_double_wrapped = dw_val.as_bool().ok_or_else(|| {
+                    KeyMaterialError::InvalidJson("doubleWrapping must be a boolean".to_string())
+                })?;
+                if is_double_wrapped {
+                    return Err(KeyMaterialError::UnsupportedDoubleWrapping);
+                }
             }
 
             let wrapped_dek_b64 = obj
@@ -158,14 +174,29 @@ pub fn emit_pkmt1_key_material(
     is_footer_key: bool,
 ) -> Vec<u8> {
     let b64_wrapped = base64::engine::general_purpose::STANDARD.encode(wrapped_dek);
-    serde_json::json!({
-        "keyMaterialType": "PKMT1",
-        "keyMaterialInternalStorage": true,
-        "isFooterKey": is_footer_key,
-        "doubleWrapping": false,
-        "masterKeyID": master_key_id,
-        "wrappedDEK": b64_wrapped
-    })
-    .to_string()
-    .into_bytes()
+    if is_footer_key {
+        serde_json::json!({
+            "keyMaterialType": "PKMT1",
+            "keyMaterialInternalStorage": true,
+            "isFooterKey": true,
+            "doubleWrapping": false,
+            "kmsInstanceID": "DEFAULT",
+            "kmsInstanceURL": "DEFAULT",
+            "masterKeyID": master_key_id,
+            "wrappedDEK": b64_wrapped
+        })
+        .to_string()
+        .into_bytes()
+    } else {
+        serde_json::json!({
+            "keyMaterialType": "PKMT1",
+            "keyMaterialInternalStorage": true,
+            "isFooterKey": false,
+            "doubleWrapping": false,
+            "masterKeyID": master_key_id,
+            "wrappedDEK": b64_wrapped
+        })
+        .to_string()
+        .into_bytes()
+    }
 }

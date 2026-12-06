@@ -271,8 +271,35 @@ impl crate::manager::crypto_manager::KmsProvider for GcpAdapter {
         key: &[u8],
         context: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
+        self.wrap_key_with_key_id(key, context, None).await
+    }
+
+    async fn decrypt_dek_with_key_id(
+        &self,
+        wrapped_dek_ciphertext: &[u8],
+        context: Option<&std::collections::BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
+        let ciphertext_str = String::from_utf8(wrapped_dek_ciphertext.to_vec()).map_err(|_| {
+            crate::manager::crypto_manager::CryptoError::KmsFailed("Invalid ciphertext".to_string())
+        })?;
+        let target_key_id = master_key_id.unwrap_or(&self.key_id);
+        let decrypted = self
+            .decrypt(target_key_id, &ciphertext_str, context)
+            .await
+            .map_err(|e| crate::manager::crypto_manager::CryptoError::KmsFailed(format!("GCP KMS decrypt failed. Are you logged in? Try 'gcloud auth application-default login'. Underlying error: {}", e)))?;
+        Ok(decrypted)
+    }
+
+    async fn wrap_key_with_key_id(
+        &self,
+        key: &[u8],
+        context: Option<&std::collections::BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
+        let target_key_id = master_key_id.unwrap_or(&self.key_id);
         let encrypted = self
-            .encrypt(&self.key_id, key, context)
+            .encrypt(target_key_id, key, context)
             .await
             .map_err(|e| crate::manager::crypto_manager::CryptoError::KmsFailed(format!("GCP KMS encrypt failed. Are you logged in? Try 'gcloud auth application-default login'. Underlying error: {}", e)))?;
         Ok(encrypted.into_bytes())

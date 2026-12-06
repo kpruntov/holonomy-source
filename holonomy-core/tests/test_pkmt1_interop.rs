@@ -25,31 +25,87 @@ use rand_core::OsRng;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use zeroize::Zeroizing;
 
-struct EchoKmsProvider;
+struct StrictAadKmsProvider {
+    seen_decrypt_key_ids: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+impl StrictAadKmsProvider {
+    fn new() -> Self {
+        Self {
+            seen_decrypt_key_ids: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
 
 #[async_trait::async_trait]
-impl KmsProvider for EchoKmsProvider {
+impl KmsProvider for StrictAadKmsProvider {
     async fn decrypt_dek(
         &self,
         wrapped_dek_ciphertext: &[u8],
-        _context: Option<&BTreeMap<String, String>>,
+        context: Option<&BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, CryptoError> {
-        let rest = wrapped_dek_ciphertext
-            .strip_prefix(b"wrapped:")
-            .ok_or_else(|| CryptoError::KmsFailed("Missing wrapped prefix".into()))?;
-        Ok(rest.to_vec())
+        self.decrypt_dek_with_key_id(wrapped_dek_ciphertext, context, None)
+            .await
     }
 
     async fn wrap_key(
         &self,
         key: &[u8],
-        _context: Option<&BTreeMap<String, String>>,
+        context: Option<&BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, CryptoError> {
-        let mut out = b"wrapped:".to_vec();
-        out.extend_from_slice(key);
-        Ok(out)
+        self.wrap_key_with_key_id(key, context, None).await
+    }
+
+    async fn decrypt_dek_with_key_id(
+        &self,
+        wrapped_dek_ciphertext: &[u8],
+        context: Option<&BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.seen_decrypt_key_ids
+            .lock()
+            .unwrap()
+            .push(master_key_id.map(str::to_string));
+
+        let envelope: serde_json::Value = serde_json::from_slice(wrapped_dek_ciphertext)
+            .map_err(|e| CryptoError::KmsFailed(e.to_string()))?;
+        let expected_ctx: Option<BTreeMap<String, String>> =
+            serde_json::from_value(envelope["ctx"].clone())
+                .map_err(|e| CryptoError::KmsFailed(e.to_string()))?;
+        if expected_ctx.as_ref() != context {
+            return Err(CryptoError::KmsFailed(format!(
+                "AAD mismatch: expected {:?}, got {:?}",
+                expected_ctx, context
+            )));
+        }
+        let expected_kid = envelope["kid"].as_str();
+        if expected_kid != master_key_id {
+            return Err(CryptoError::KmsFailed(format!(
+                "masterKeyID mismatch: expected {:?}, got {:?}",
+                expected_kid, master_key_id
+            )));
+        }
+        let b64_key = envelope["key"]
+            .as_str()
+            .ok_or_else(|| CryptoError::KmsFailed("Missing key field".into()))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64_key)
+            .map_err(|_| CryptoError::DecryptionFailed)
+    }
+
+    async fn wrap_key_with_key_id(
+        &self,
+        key: &[u8],
+        context: Option<&BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let payload = json!({
+            "ctx": context,
+            "kid": master_key_id,
+            "key": base64::engine::general_purpose::STANDARD.encode(key),
+        });
+        Ok(serde_json::to_vec(&payload).unwrap())
     }
 }
 
@@ -109,6 +165,9 @@ fn test_pkmt1_parse_and_emit_variants() {
         "arn:aws:kms:us-east-1:123456789012:key/test-key",
         true,
     );
+    let footer_json: serde_json::Value = serde_json::from_slice(&pkmt1_footer).unwrap();
+    assert_eq!(footer_json["kmsInstanceID"].as_str(), Some("DEFAULT"));
+    assert_eq!(footer_json["kmsInstanceURL"].as_str(), Some("DEFAULT"));
     let parsed_footer = parse_key_material(&pkmt1_footer).unwrap();
     assert_eq!(parsed_footer.format, KeyMaterialFormat::Pkmt1);
     assert_eq!(parsed_footer.wrapped_dek_b64, b64_wrapped);
@@ -118,7 +177,7 @@ fn test_pkmt1_parse_and_emit_variants() {
     );
     assert_eq!(parsed_footer.is_footer_key, Some(true));
 
-    // 3. Reject doubleWrapping=true fail-closed
+    // 3. Reject doubleWrapping=true, non-boolean doubleWrapping, and external storage fail-closed
     let double_wrapped = json!({
         "keyMaterialType": "PKMT1",
         "keyMaterialInternalStorage": true,
@@ -133,6 +192,32 @@ fn test_pkmt1_parse_and_emit_variants() {
         Err(KeyMaterialError::UnsupportedDoubleWrapping)
     );
 
+    let external_storage = json!({
+        "keyMaterialType": "PKMT1",
+        "keyMaterialInternalStorage": false,
+        "isFooterKey": false,
+        "doubleWrapping": false,
+        "masterKeyID": "kek-1",
+        "wrappedDEK": b64_wrapped
+    })
+    .to_string();
+    assert_eq!(
+        parse_key_material(external_storage.as_bytes()),
+        Err(KeyMaterialError::UnsupportedExternalStorage)
+    );
+
+    let bad_dw_type = json!({
+        "keyMaterialType": "PKMT1",
+        "keyMaterialInternalStorage": true,
+        "doubleWrapping": "yes",
+        "wrappedDEK": b64_wrapped
+    })
+    .to_string();
+    assert!(matches!(
+        parse_key_material(bad_dw_type.as_bytes()),
+        Err(KeyMaterialError::InvalidJson(_))
+    ));
+
     // 4. Legacy raw base64 fallback
     let parsed_legacy = parse_key_material(b64_wrapped.as_bytes()).unwrap();
     assert_eq!(parsed_legacy.format, KeyMaterialFormat::Holonomy);
@@ -142,30 +227,66 @@ fn test_pkmt1_parse_and_emit_variants() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pkmt1_parquet_pme_write_and_read_roundtrip() {
-    let kms_provider = Arc::new(EchoKmsProvider);
+    let kms_provider = Arc::new(StrictAadKmsProvider::new());
     let crypto_manager = Arc::new(CryptoManager::new(
         Arc::new(DekCache::default()),
         kms_provider.clone(),
     ));
 
-    let footer_dek = Zeroizing::new(b"0123456789abcdef".to_vec());
-    let col_dek = Zeroizing::new(b"fedcba9876543210".to_vec());
-    let wrapped_footer_dek = crypto_manager.wrap_key(&footer_dek, None).await.unwrap();
-    let wrapped_col_dek = crypto_manager.wrap_key(&col_dek, None).await.unwrap();
+    let master_key_id = "arn:aws:kms:us-east-1:123456789012:key/iceberg-key";
+
+    // WriteDekCache must isolate Holonomy-wrapped (with AAD) from PKMT1-wrapped (no AAD) DEKs
+    let holonomy_cached = PmeEncryptor::generate_or_get_dek_for_format(
+        &crypto_manager,
+        "warehouse.analytics.users",
+        "analytics",
+        "email",
+        "user1",
+        KeyMaterialFormat::Holonomy,
+        None,
+    )
+    .await
+    .unwrap();
+    let pkmt1_footer_cached = PmeEncryptor::generate_or_get_dek_for_format(
+        &crypto_manager,
+        "warehouse.analytics.users",
+        "analytics",
+        "__footer__",
+        "user1",
+        KeyMaterialFormat::Pkmt1,
+        Some(master_key_id),
+    )
+    .await
+    .unwrap();
+    let pkmt1_col_cached = PmeEncryptor::generate_or_get_dek_for_format(
+        &crypto_manager,
+        "warehouse.analytics.users",
+        "analytics",
+        "email",
+        "user1",
+        KeyMaterialFormat::Pkmt1,
+        Some(master_key_id),
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        holonomy_cached.wrapped, pkmt1_col_cached.wrapped,
+        "WriteDekCache must not mix Holonomy AAD and PKMT1 envelopes"
+    );
 
     let mut column_deks = HashMap::new();
-    column_deks.insert("email".to_string(), col_dek);
+    column_deks.insert("email".to_string(), pkmt1_col_cached.plaintext);
     let mut wrapped_column_deks = HashMap::new();
-    wrapped_column_deks.insert("email".to_string(), wrapped_col_dek);
+    wrapped_column_deks.insert("email".to_string(), pkmt1_col_cached.wrapped);
 
     let encryptor = PmeEncryptor::new(
         "warehouse.analytics.users".to_string(),
-        footer_dek,
-        wrapped_footer_dek,
+        pkmt1_footer_cached.plaintext,
+        pkmt1_footer_cached.wrapped,
         column_deks,
         wrapped_column_deks,
     )
-    .with_pkmt1_master_key_id("arn:aws:kms:us-east-1:123456789012:key/iceberg-key");
+    .with_pkmt1_master_key_id(master_key_id);
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -243,6 +364,15 @@ async fn test_pkmt1_parquet_pme_write_and_read_roundtrip() {
         .unwrap();
     assert_eq!(emails.value(0), "alice@example.com");
     assert_eq!(emails.value(2), "carol@example.com");
+
+    // Verify masterKeyID was forwarded into StrictAadKmsProvider on decrypt
+    let seen_kids = kms_provider.seen_decrypt_key_ids.lock().unwrap();
+    assert!(!seen_kids.is_empty());
+    assert!(
+        seen_kids
+            .iter()
+            .all(|k| k.as_deref() == Some("arn:aws:kms:us-east-1:123456789012:key/iceberg-key"))
+    );
 }
 
 #[tokio::test]
@@ -415,5 +545,57 @@ fn test_table_scoped_policy_and_contract_resolution() {
             .resolve_table_contract("analytics.events", None)
             .as_deref(),
         Some(r#"{"dataset":"events","columns":[]}"#)
+    );
+
+    // 4. Empty discovery (`Ok(vec![])`) must FAIL CLOSED, never synthesize ExplicitSoftMigration
+    struct EmptyPolicyProvider;
+    impl PolicyProvider for EmptyPolicyProvider {
+        fn discover_policies(
+            &self,
+            _target: &str,
+        ) -> Result<Vec<(PolicyLevel, String)>, PolicyError> {
+            Ok(vec![])
+        }
+    }
+    let empty_mgr =
+        PolicyManager::with_public_key(Arc::new(EmptyPolicyProvider), verifying_key.to_bytes());
+    let empty_err = empty_mgr
+        .resolve_table_scoped_policy("s3://bucket/warehouse/missing", Some("db.missing"))
+        .unwrap_err();
+    assert!(matches!(empty_err, PolicyError::DiscoveryFailed(_)));
+}
+
+#[test]
+#[serial_test::serial]
+fn test_vended_credentials_isolate_ambient_endpoint_env() {
+    let prev = std::env::var("AWS_ENDPOINT_URL").ok();
+    // SAFETY: serial_test guarantees exclusive access within test binary
+    unsafe {
+        std::env::set_var("AWS_ENDPOINT_URL", "http://127.0.0.1:9999");
+    }
+
+    let vended = VendedStorageCredentials {
+        access_key_id: "ASIAIOSFODNN7EXAMPLE".to_string(),
+        secret_access_key: "secret".to_string(),
+        session_token: Some("tok".to_string()),
+        endpoint: None,
+        region: Some("us-east-1".to_string()),
+    };
+    let client = S3Client::from_vended_credentials(&vended);
+    let parsed = client
+        .parse_url("s3://my-bucket/warehouse/db/tbl/data/00000.parquet")
+        .unwrap();
+
+    unsafe {
+        if let Some(old) = prev {
+            std::env::set_var("AWS_ENDPOINT_URL", old);
+        } else {
+            std::env::remove_var("AWS_ENDPOINT_URL");
+        }
+    }
+
+    assert_eq!(
+        parsed.http_url,
+        "https://my-bucket.s3.us-east-1.amazonaws.com/warehouse/db/tbl/data/00000.parquet"
     );
 }

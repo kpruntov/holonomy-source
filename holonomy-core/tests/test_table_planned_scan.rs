@@ -353,3 +353,231 @@ async fn test_iceberg_planned_scan_pruned_rg_positional_deletes_masking_and_samp
     assert!(event.file_signature.contains("iceberg://analytics.users"));
     assert!(audit_buffer.pop().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_iceberg_scan_rbac_contract_precedence_and_hidden_dlp_fail_closed() {
+    let table_location = "s3://lake/warehouse/analytics/plain_tbl";
+    let data_uri = "s3://lake/warehouse/analytics/plain_tbl/data/00000.parquet";
+
+    let file_schema = Arc::new(Schema::new(vec![
+        field_with_id("id", DataType::Int64, false, 1),
+        field_with_id("secret_col", DataType::Utf8, false, 2),
+    ]));
+    let batch = RecordBatch::try_new(
+        file_schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec!["s1", "s2"])),
+        ],
+    )
+    .unwrap();
+    let mut parquet_buf = Vec::new();
+    {
+        let mut writer = ArrowWriter::try_new(&mut parquet_buf, file_schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    let mut files = HashMap::new();
+    files.insert(data_uri.to_string(), Bytes::from(parquet_buf));
+    let s3_client: Arc<dyn IngestionProvider> = Arc::new(MemoryStorage { files });
+
+    let mut csprng = OsRng;
+    let signing_key = SigningKey::generate(&mut csprng);
+    let soft_location = "s3://lake/warehouse/analytics/soft_tbl";
+    let unparseable_location = "s3://lake/warehouse/analytics/bad_filter_tbl";
+
+    let sign_manifest = |m: serde_json::Value| {
+        let payload = serde_json::to_string(&m).unwrap();
+        let sig = signing_key.sign(payload.as_bytes());
+        serde_json::to_string(&PolicyEnvelope {
+            signature: hex::encode(sig.to_bytes()),
+            payload,
+        })
+        .unwrap()
+    };
+
+    let soft_env = sign_manifest(json!({
+        "version": "1.0",
+        "principals": {
+            "analyst": { "sampling_cap": 10 },
+            "auditor": { "sampling_cap": 10 }
+        }
+    }));
+    let dlp_env = sign_manifest(json!({
+        "version": "1.0",
+        "principals": {
+            "analyst": {
+                "global_row_filters": ["secret_col == 's1'"],
+                "tag_masks": { "pii": "REDACT" }
+            }
+        },
+        "encryption": { "required_tags": ["pii"] }
+    }));
+    let bad_filter_env = sign_manifest(json!({
+        "version": "1.0",
+        "principals": {
+            "analyst": { "global_row_filters": ["unparseable_syntax_here"] }
+        }
+    }));
+
+    let mut policy_entries = HashMap::new();
+    policy_entries.insert(
+        format!("{}/__table__", soft_location),
+        vec![(PolicyLevel::Local, soft_env)],
+    );
+    policy_entries.insert(
+        format!("{}/__table__", table_location),
+        vec![(PolicyLevel::Local, dlp_env)],
+    );
+    policy_entries.insert(
+        format!("{}/__table__", unparseable_location),
+        vec![(PolicyLevel::Local, bad_filter_env)],
+    );
+    let policy_manager = Arc::new(PolicyManager::with_public_key(
+        Arc::new(StaticPolicyProvider(policy_entries)),
+        signing_key.verifying_key().to_bytes(),
+    ));
+
+    // Canonical contract tags `secret_col` with mixed-case "PII"
+    let canonical_contract = json!({
+        "name": "analytics.plain_tbl",
+        "version": "1.0",
+        "columns": [
+            { "name": "id", "type": "int64", "required": true },
+            { "name": "secret_col", "type": "string", "required": true, "tags": ["PII"] }
+        ]
+    })
+    .to_string();
+    let mut contracts = HashMap::new();
+    contracts.insert(table_location.to_string(), canonical_contract);
+    let gov_manager = Arc::new(GovernanceManager::new(Arc::new(StaticContractProvider(
+        contracts,
+    ))));
+
+    let crypto_manager = Arc::new(CryptoManager::new(
+        Arc::new(DekCache::default()),
+        Arc::new(EchoKms),
+    ));
+    let orchestrator = ScanOrchestrator::new(
+        Arc::new(AuditRingBuffer::new(32)),
+        s3_client,
+        crypto_manager,
+        policy_manager,
+        gov_manager,
+    );
+
+    let make_plan = |loc: &str| IcebergScanPlan {
+        table_identifier: "analytics.tbl".to_string(),
+        table_location: loc.to_string(),
+        table_schema: file_schema.clone(),
+        tasks: vec![IcebergScanTask {
+            data_file_path: data_uri.to_string(),
+            file_size_in_bytes: None,
+            delete_files: vec![],
+            residual_filter: None,
+        }],
+        vended_credentials: None,
+        projected_columns: Some(vec!["id".to_string()]), // notice secret_col is NOT projected
+        predicates: vec![],
+    };
+
+    // 1. Unauthorized role (no match) on ExplicitSoftMigration plaintext table MUST fail closed
+    let no_role_user = UserContext {
+        sub: Some("intruder".into()),
+        client_id: None,
+        email: None,
+        principals: vec!["unknown_role".into()],
+        extra: HashMap::new(),
+    };
+    assert!(
+        orchestrator
+            .scan_iceberg_table(
+                make_plan(soft_location),
+                Some("analytics"),
+                &no_role_user,
+                None,
+                None,
+                None,
+            )
+            .await
+            .is_err()
+    );
+
+    // 2. Ambiguous multiple roles without assumed_role MUST fail closed
+    let multi_role_user = UserContext {
+        sub: Some("dual".into()),
+        client_id: None,
+        email: None,
+        principals: vec!["analyst".into(), "auditor".into()],
+        extra: HashMap::new(),
+    };
+    assert!(
+        orchestrator
+            .scan_iceberg_table(
+                make_plan(soft_location),
+                Some("analytics"),
+                &multi_role_user,
+                None,
+                None,
+                None,
+            )
+            .await
+            .is_err()
+    );
+
+    // 3. Unparseable global_row_filters MUST fail closed
+    let analyst_user = UserContext {
+        sub: Some("user_a".into()),
+        client_id: None,
+        email: None,
+        principals: vec!["analyst".into()],
+        extra: HashMap::new(),
+    };
+    assert!(
+        orchestrator
+            .scan_iceberg_table(
+                make_plan(unparseable_location),
+                Some("analytics"),
+                &analyst_user,
+                None,
+                None,
+                None,
+            )
+            .await
+            .is_err()
+    );
+
+    // 4. Hidden plaintext sensitive RLS column (`secret_col` with tag "PII") MUST trigger
+    // DataLeakPrevented even when NOT projected AND when caller passes an empty explicit contract!
+    let empty_explicit_contract = json!({
+        "name": "empty",
+        "version": "1.0",
+        "columns": [
+            { "name": "id", "type": "int64", "required": true },
+            { "name": "secret_col", "type": "string", "required": true }
+        ]
+    })
+    .to_string();
+    let reader = orchestrator
+        .scan_iceberg_table(
+            make_plan(table_location),
+            Some("analytics"),
+            &analyst_user,
+            Some(&empty_explicit_contract),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let stream_res: Result<Vec<RecordBatch>, _> =
+        tokio::task::spawn_blocking(move || reader.collect())
+            .await
+            .unwrap();
+    let err_msg = stream_res.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("Data Leak Prevented"),
+        "Expected DataLeakPrevented for hidden plaintext column with 'PII' tag, got: {}",
+        err_msg
+    );
+}
