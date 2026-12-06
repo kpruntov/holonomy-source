@@ -29,7 +29,7 @@ pub struct IcebergDeleteFile {
 }
 
 /// Catalog-planned data file task together with associated MoR delete files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IcebergScanTask {
     pub data_file_path: String,
     #[serde(default)]
@@ -38,6 +38,8 @@ pub struct IcebergScanTask {
     pub delete_files: Vec<IcebergDeleteFile>,
     #[serde(default)]
     pub residual_filter: Option<String>,
+    #[serde(default)]
+    pub residual_predicates: Vec<Predicate>,
 }
 
 /// Complete catalog-planned scan request executed by `ScanOrchestrator::scan_iceberg_table`.

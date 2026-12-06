@@ -4,6 +4,45 @@ use bytes::Bytes;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::ParquetMetaDataReader;
 use std::ops::Range;
+use std::path::PathBuf;
+
+/// Converts a `file://` URI (handling percent-encoding and `localhost`) or bare local path into a `PathBuf`.
+pub fn file_uri_to_local_path(uri: &str) -> Result<PathBuf, String> {
+    let trimmed = uri.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|e| format!("Invalid file:// URI '{}': {}", trimmed, e))?;
+        return parsed.to_file_path().map_err(|()| {
+            format!(
+                "Cannot map file:// URI '{}' to local filesystem path",
+                trimmed
+            )
+        });
+    }
+    if trimmed.contains("://") {
+        return Err(format!("Unsupported local URI scheme in '{}'", trimmed));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn is_local_uri_or_path(value: &str) -> bool {
+    let trimmed = value.trim();
+    (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://")) || !trimmed.contains("://")
+}
+
+/// Compares two data file references, canonicalizing percent-encoded `file://` URIs against raw local paths.
+pub fn data_file_paths_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if is_local_uri_or_path(a)
+        && is_local_uri_or_path(b)
+        && let (Ok(pa), Ok(pb)) = (file_uri_to_local_path(a), file_uri_to_local_path(b))
+    {
+        return pa == pb;
+    }
+    false
+}
 
 pub struct LocalFileProvider;
 
@@ -14,7 +53,7 @@ impl IngestionProvider for LocalFileProvider {
         url: &str,
         range: Range<usize>,
     ) -> Result<Bytes, IngestionError> {
-        let path = url.trim_start_matches("file://");
+        let path = file_uri_to_local_path(url).map_err(IngestionError::ParseFailed)?;
         let mut file =
             std::fs::File::open(path).map_err(|e| IngestionError::ParseFailed(e.to_string()))?;
         use std::io::{Read, Seek, SeekFrom};
@@ -27,7 +66,7 @@ impl IngestionProvider for LocalFileProvider {
     }
 
     async fn fetch_entire_file(&self, url: &str) -> Result<Bytes, IngestionError> {
-        let path = url.trim_start_matches("file://");
+        let path = file_uri_to_local_path(url).map_err(IngestionError::ParseFailed)?;
         let bytes = std::fs::read(path).map_err(|e| IngestionError::ParseFailed(e.to_string()))?;
         Ok(Bytes::from(bytes))
     }
@@ -49,7 +88,7 @@ impl IngestionProvider for LocalFileProvider {
         url: &str,
         decryption_props: Option<parquet::encryption::decrypt::FileDecryptionProperties>,
     ) -> Result<ParquetMetaData, IngestionError> {
-        let path = url.trim_start_matches("file://");
+        let path = file_uri_to_local_path(url).map_err(IngestionError::ParseFailed)?;
         let file =
             std::fs::File::open(path).map_err(|e| IngestionError::ParseFailed(e.to_string()))?;
         let mut builder = ParquetMetaDataReader::new();
@@ -59,5 +98,29 @@ impl IngestionProvider for LocalFileProvider {
         Ok(builder
             .parse_and_finish(&file)
             .map_err(IngestionError::Parquet)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_file_uri_percent_decoding_and_matching() {
+        let decoded =
+            file_uri_to_local_path("file:///tmp/my%20warehouse/data/part%231.parquet").unwrap();
+        assert_eq!(
+            decoded,
+            PathBuf::from("/tmp/my warehouse/data/part#1.parquet")
+        );
+        assert!(data_file_paths_match(
+            "/tmp/my warehouse/data/part#1.parquet",
+            "file:///tmp/my%20warehouse/data/part%231.parquet"
+        ));
+        assert!(data_file_paths_match(
+            "file://localhost/tmp/a%20b.parquet",
+            "file:///tmp/a%20b.parquet"
+        ));
+        assert!(file_uri_to_local_path("s3://bucket/key.parquet").is_err());
     }
 }

@@ -215,6 +215,7 @@ async fn test_mor_positional_puffin_and_encrypted_equality_deletes() {
             },
         ],
         residual_filter: None,
+        residual_predicates: Vec::new(),
     };
 
     // Authorized caller loads all deletes and filters rows 0 (pos), 1 (eq), 3 (DV) -> keeps rows 2 & 4
@@ -340,6 +341,7 @@ async fn test_mor_edge_cases_null_neg_zero_widening_and_invalid_tasks() {
             referenced_data_file: None,
         }],
         residual_filter: None,
+        residual_predicates: Vec::new(),
     };
     let mor_state =
         load_mor_delete_state(&eq_task, &table_schema, &storage, &crypto_ok, Some("u1"))
@@ -394,6 +396,7 @@ async fn test_mor_edge_cases_null_neg_zero_widening_and_invalid_tasks() {
             referenced_data_file: Some("s3://bucket/table/data/other.parquet".to_string()),
         }],
         residual_filter: None,
+        residual_predicates: Vec::new(),
     };
     let mismatch_err =
         load_mor_delete_state(&mismatch_task, &table_schema, &storage, &crypto_ok, None)
@@ -414,6 +417,7 @@ async fn test_mor_edge_cases_null_neg_zero_widening_and_invalid_tasks() {
             referenced_data_file: None,
         }],
         residual_filter: None,
+        residual_predicates: Vec::new(),
     };
     let zero_err = load_mor_delete_state(&zero_dv_task, &table_schema, &storage, &crypto_ok, None)
         .await
@@ -433,6 +437,7 @@ async fn test_mor_edge_cases_null_neg_zero_widening_and_invalid_tasks() {
             referenced_data_file: None,
         }],
         residual_filter: None,
+        residual_predicates: Vec::new(),
     };
     let neg_err = load_mor_delete_state(&neg_pos_task, &table_schema, &storage, &crypto_ok, None)
         .await

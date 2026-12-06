@@ -1824,6 +1824,15 @@ impl ScanOrchestrator {
             }
         }
 
+        for pred in &plan.predicates {
+            if plan.table_schema.field_with_name(pred.column()).is_err() {
+                return Err(format!(
+                    "Requested filter column '{}' does not exist in table schema",
+                    pred.column()
+                ));
+            }
+        }
+
         let requested_cols: Vec<String> = if let Some(ref cols) = plan.projected_columns {
             for col in cols {
                 if plan.table_schema.field_with_name(col).is_err() {
@@ -1861,8 +1870,12 @@ impl ScanOrchestrator {
             .get_decryption_properties(None, Some(user_hash.to_string()))
             .map_err(|e| e.to_string())?;
 
-        let mut combined_predicates = plan.predicates.clone();
-        combined_predicates.extend(policy_predicates.clone());
+        let combined_predicates = {
+            let mut combined = plan.predicates.clone();
+            combined.extend(policy_predicates.clone());
+            combined
+        };
+        let caller_plan_predicates = plan.predicates;
 
         let event = AuditEvent {
             timestamp: Utc::now(),
@@ -1935,7 +1948,22 @@ impl ScanOrchestrator {
                     }
                 };
 
-                let residual_pred: Option<Predicate> = if let Some(ref rf) = task.residual_filter
+                let mut task_caller_predicates = caller_plan_predicates.clone();
+                for rp in &task.residual_predicates {
+                    if table_schema.field_with_name(rp.column()).is_err() {
+                        let _ = tx
+                            .send(Err(ArrowError::InvalidArgumentError(format!(
+                                "Task residual_predicate references missing column '{}'",
+                                rp.column()
+                            ))))
+                            .await;
+                        break 'task_loop;
+                    }
+                    task_caller_predicates.push(rp.clone());
+                }
+
+                if task.residual_predicates.is_empty()
+                    && let Some(ref rf) = task.residual_filter
                     && !rf.trim().is_empty()
                 {
                     let pred = match Predicate::parse_filter(rf) {
@@ -1959,10 +1987,8 @@ impl ScanOrchestrator {
                             .await;
                         break 'task_loop;
                     }
-                    Some(pred)
-                } else {
-                    None
-                };
+                    task_caller_predicates.push(pred);
+                }
 
                 let mut working_cols = requested_cols.clone();
                 for col in &hidden_rls_cols {
@@ -1975,10 +2001,10 @@ impl ScanOrchestrator {
                         working_cols.push(col);
                     }
                 }
-                if let Some(ref r_pred) = residual_pred {
-                    let r_col = r_pred.column().to_string();
-                    if !working_cols.contains(&r_col) {
-                        working_cols.push(r_col);
+                for caller_pred in &task_caller_predicates {
+                    let c_col = caller_pred.column().to_string();
+                    if !working_cols.contains(&c_col) {
+                        working_cols.push(c_col);
                     }
                 }
 
@@ -1990,6 +2016,88 @@ impl ScanOrchestrator {
                     working_fields,
                     table_schema.metadata().clone(),
                 ));
+
+                let physical_encryption_map = mapping.physical_encryption_map();
+                let mut column_tags_map: std::collections::HashMap<String, Vec<String>> =
+                    std::collections::HashMap::new();
+                for col_name in &working_cols {
+                    let mut tags = contract_tags_by_col
+                        .get(col_name)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(kv_meta) = parquet_meta.file_metadata().key_value_metadata() {
+                        let target_tag_key = format!("holonomy.tags.{}", col_name);
+                        let phys_tag_key = mapping
+                            .entry_by_target_name(col_name)
+                            .and_then(|e| e.physical_column_name.as_ref())
+                            .map(|phys| format!("holonomy.tags.{}", phys));
+
+                        for kv in kv_meta {
+                            let key_matches = kv.key == target_tag_key
+                                || phys_tag_key.as_deref() == Some(kv.key.as_str());
+                            if key_matches && let Some(val) = &kv.value {
+                                for tag in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                    if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                                        tags.push(tag.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Enforce fail-closed DataLeakPrevented across ALL physically present working
+                    // columns (including hidden RLS, caller-filter, and equality-delete columns).
+                    let physically_present = mapping
+                        .entry_by_target_name(col_name)
+                        .is_some_and(|e| e.physical_column_index.is_some());
+                    if physically_present {
+                        let is_phys_enc =
+                            physical_encryption_map.get(col_name).copied().unwrap_or(false);
+                        if let Err(e) = GovernanceManager::check_plaintext_leak(
+                            &merged_policy,
+                            col_name,
+                            is_phys_enc,
+                            &tags,
+                        ) {
+                            let _ = tx
+                                .send(Err(ArrowError::ExternalError(e.to_string().into())))
+                                .await;
+                            break 'task_loop;
+                        }
+                    }
+
+                    column_tags_map.insert(col_name.clone(), tags);
+                }
+
+                // Prevent plaintext oracle attacks via caller-supplied row_filter / plan predicates
+                // on protected columns before row-group pruning or pre-masking row filtering.
+                for caller_pred in &task_caller_predicates {
+                    let col_name = caller_pred.column();
+                    let empty_tags = Vec::new();
+                    let tags = column_tags_map.get(col_name).unwrap_or(&empty_tags);
+                    let is_phys_enc =
+                        physical_encryption_map.get(col_name).copied().unwrap_or(false);
+                    let is_policy_enc =
+                        crate::manager::policy_manager::PolicyManager::is_column_policy_encrypted(
+                            &merged_policy,
+                            col_name,
+                            tags,
+                        );
+                    if let Err(e) = GovernanceManager::ensure_column_filter_allowed(
+                        &user_ctx_clone,
+                        &merged_policy,
+                        col_name,
+                        assumed_role_clone.as_deref(),
+                        Some(&valid_purpose),
+                        is_phys_enc || is_policy_enc,
+                        tags,
+                    ) {
+                        let _ = tx
+                            .send(Err(ArrowError::ExternalError(e.to_string().into())))
+                            .await;
+                        break 'task_loop;
+                    }
+                }
 
                 let mut projected_leaf_indices = Vec::new();
                 let mut projected_phys_names = Vec::new();
@@ -2013,9 +2121,7 @@ impl ScanOrchestrator {
                 }
 
                 let mut task_predicates = combined_predicates.clone();
-                if let Some(ref r_pred) = residual_pred {
-                    task_predicates.push(r_pred.clone());
-                }
+                task_predicates.extend(task_caller_predicates.clone());
 
                 let physical_predicates: Vec<Predicate> = task_predicates
                     .iter()
@@ -2053,62 +2159,7 @@ impl ScanOrchestrator {
                     running_offset += rg.num_rows() as u64;
                 }
 
-                let physical_encryption_map = mapping.physical_encryption_map();
-                let mut column_tags_map: std::collections::HashMap<String, Vec<String>> =
-                    std::collections::HashMap::new();
-                for col_name in &working_cols {
-                    let mut tags = contract_tags_by_col
-                        .get(col_name)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(kv_meta) = parquet_meta.file_metadata().key_value_metadata() {
-                        let target_tag_key = format!("holonomy.tags.{}", col_name);
-                        let phys_tag_key = mapping
-                            .entry_by_target_name(col_name)
-                            .and_then(|e| e.physical_column_name.as_ref())
-                            .map(|phys| format!("holonomy.tags.{}", phys));
-
-                        for kv in kv_meta {
-                            let key_matches = kv.key == target_tag_key
-                                || phys_tag_key.as_deref() == Some(kv.key.as_str());
-                            if key_matches && let Some(val) = &kv.value {
-                                for tag in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                                    if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
-                                        tags.push(tag.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Enforce fail-closed DataLeakPrevented across ALL physically present working
-                    // columns (including hidden RLS, residual-filter, and equality-delete columns).
-                    let physically_present = mapping
-                        .entry_by_target_name(col_name)
-                        .is_some_and(|e| e.physical_column_index.is_some());
-                    if physically_present {
-                        let is_phys_enc =
-                            physical_encryption_map.get(col_name).copied().unwrap_or(false);
-                        if let Err(e) = GovernanceManager::check_plaintext_leak(
-                            &merged_policy,
-                            col_name,
-                            is_phys_enc,
-                            &tags,
-                        ) {
-                            let _ = tx
-                                .send(Err(ArrowError::ExternalError(e.to_string().into())))
-                                .await;
-                            break 'task_loop;
-                        }
-                    }
-
-                    column_tags_map.insert(col_name.clone(), tags);
-                }
-
-                let mut active_row_filters = policy_predicates.clone();
-                if let Some(r_pred) = residual_pred {
-                    active_row_filters.push(r_pred);
-                }
+                let active_row_filters = task_predicates;
 
                 for rg_idx in valid_row_groups {
                     if let Some(cap) = sampling_cap

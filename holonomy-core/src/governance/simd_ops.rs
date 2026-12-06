@@ -298,25 +298,37 @@ fn build_scalar_string_array(
         } else {
             Err(format!("Could not parse '{}' as Date64", s))
         }
-    } else if let DataType::Timestamp(tu, _) = data_type {
+    } else if let DataType::Timestamp(tu, tz) = data_type {
         if let Some(millis) = parse_date_string_to_timestamp_millis(s) {
             match tu {
-                TimeUnit::Millisecond => Ok(std::sync::Arc::new(TimestampMillisecondArray::from(
-                    vec![millis; len],
-                ))),
-                TimeUnit::Microsecond => Ok(std::sync::Arc::new(TimestampMicrosecondArray::from(
-                    vec![millis * 1000; len],
-                ))),
-                TimeUnit::Nanosecond => Ok(std::sync::Arc::new(TimestampNanosecondArray::from(
-                    vec![millis * 1_000_000; len],
-                ))),
-                TimeUnit::Second => Ok(std::sync::Arc::new(TimestampSecondArray::from(
-                    vec![millis / 1000; len],
-                ))),
+                TimeUnit::Millisecond => Ok(std::sync::Arc::new(
+                    TimestampMillisecondArray::from(vec![millis; len])
+                        .with_timezone_opt(tz.clone()),
+                )),
+                TimeUnit::Microsecond => Ok(std::sync::Arc::new(
+                    TimestampMicrosecondArray::from(vec![millis * 1000; len])
+                        .with_timezone_opt(tz.clone()),
+                )),
+                TimeUnit::Nanosecond => Ok(std::sync::Arc::new(
+                    TimestampNanosecondArray::from(vec![millis * 1_000_000; len])
+                        .with_timezone_opt(tz.clone()),
+                )),
+                TimeUnit::Second => Ok(std::sync::Arc::new(
+                    TimestampSecondArray::from(vec![millis / 1000; len])
+                        .with_timezone_opt(tz.clone()),
+                )),
             }
         } else {
             Err(format!("Could not parse '{}' as Timestamp", s))
         }
+    } else if data_type == &DataType::LargeUtf8 {
+        Ok(std::sync::Arc::new(arrow::array::LargeStringArray::from(
+            vec![s; len],
+        )))
+    } else if data_type == &DataType::Utf8View {
+        Ok(std::sync::Arc::new(arrow::array::StringViewArray::from(
+            vec![s; len],
+        )))
     } else {
         Ok(std::sync::Arc::new(StringArray::from(vec![s; len])))
     }
@@ -337,4 +349,26 @@ pub fn compute_salted_hash_into<'a>(val: &str, hex_buffer: &'a mut [u8; 64]) -> 
     }
 
     unsafe { std::str::from_utf8_unchecked(hex_buffer) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_evaluate_filter_supports_large_utf8_and_utf8_view() {
+        let large = arrow::array::LargeStringArray::from(vec![Some("US"), Some("DE"), None]);
+        let pred = Predicate::Eq {
+            column: "country".to_string(),
+            value: PredicateValue::String("US".to_string()),
+        };
+        let mask = GovernanceEngine::evaluate_filter(&large, &pred).unwrap();
+        assert!(mask.value(0));
+        assert!(!mask.value(1));
+
+        let view = arrow::array::StringViewArray::from(vec![Some("US"), Some("DE")]);
+        let mask_view = GovernanceEngine::evaluate_filter(&view, &pred).unwrap();
+        assert!(mask_view.value(0));
+        assert!(!mask_view.value(1));
+    }
 }

@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "holonomy"
 version = "0.1.5"
 description = "Python SDK bridge for Holonomy"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 readme = "../README.md"
 license = {file = "../LICENSE"}
 classifiers = [

@@ -295,6 +295,7 @@ async fn test_iceberg_planned_scan_pruned_rg_positional_deletes_masking_and_samp
                 referenced_data_file: Some(data_uri.to_string()),
             }],
             residual_filter: None,
+            residual_predicates: Vec::new(),
         }],
         vended_credentials: None,
         projected_columns: None,
@@ -476,6 +477,7 @@ async fn test_iceberg_scan_rbac_contract_precedence_and_hidden_dlp_fail_closed()
             file_size_in_bytes: None,
             delete_files: vec![],
             residual_filter: None,
+            residual_predicates: Vec::new(),
         }],
         vended_credentials: None,
         projected_columns: Some(vec!["id".to_string()]), // notice secret_col is NOT projected

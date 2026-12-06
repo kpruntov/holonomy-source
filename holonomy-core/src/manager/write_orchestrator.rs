@@ -12,8 +12,9 @@ use crate::linter::validator::{DataContract, LinterError, Validator};
 use crate::manager::crypto_manager::CryptoManager;
 use crate::manager::governance_manager::GovernanceManager;
 use crate::manager::policy_manager::{PolicyManager, TableEncryptionMode};
-use crate::table::field_mapping::embed_batch_field_ids;
+use crate::table::field_mapping::embed_parquet_field_ids;
 use crate::table::scan_task::{IcebergTableWriteRequest, WrittenTableDataFile};
+use arrow::array::RecordBatchReader;
 use arrow::record_batch::RecordBatch;
 use chrono::Utc;
 use parquet::arrow::ArrowWriter;
@@ -331,16 +332,18 @@ impl WriteOrchestrator {
 
     fn parse_bucket_and_key(uri: &str) -> Result<(String, String), WriteError> {
         let trimmed = uri.trim();
-        let without_scheme = trimmed
-            .strip_prefix("s3://")
-            .or_else(|| trimmed.strip_prefix("s3a://"))
-            .or_else(|| trimmed.strip_prefix("r2://"))
-            .ok_or_else(|| {
-                WriteError::UploadFailed(format!(
-                    "Expected s3://, s3a://, or r2:// URI for object upload, got '{}'",
-                    trimmed
-                ))
-            })?;
+        let lower = trimmed.to_ascii_lowercase();
+        let rest_offset = if lower.starts_with("s3a://") {
+            6
+        } else if lower.starts_with("s3://") || lower.starts_with("r2://") {
+            5
+        } else {
+            return Err(WriteError::UploadFailed(format!(
+                "Expected s3://, s3a://, or r2:// URI for object upload, got '{}'",
+                trimmed
+            )));
+        };
+        let without_scheme = &trimmed[rest_offset..];
         let slash_idx = without_scheme.find('/').ok_or_else(|| {
             WriteError::UploadFailed(format!("Missing object key in URI '{}'", trimmed))
         })?;
@@ -355,12 +358,55 @@ impl WriteOrchestrator {
         Ok((bucket, key))
     }
 
+    fn resolve_table_target_uri(
+        target_file_uri: &str,
+        has_vended_credentials: bool,
+    ) -> Result<(Option<String>, String), WriteError> {
+        let trimmed = target_file_uri.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("file://") {
+            if has_vended_credentials {
+                return Err(WriteError::UploadFailed(
+                    "Vended S3 credentials cannot be used with local file:// targets".to_string(),
+                ));
+            }
+            return Ok((None, trimmed.to_string()));
+        }
+        let (bucket, key) = Self::parse_bucket_and_key(trimmed)?;
+        Ok((Some(bucket), key))
+    }
+
     /// Validates `batch` against the table's contract, embeds `PARQUET:field_id` metadata,
     /// applies fail-closed table-scoped PME encryption (`PKMT1` or Holonomy format),
     /// and uploads a single Iceberg data file for atomic catalog snapshot commitment.
     pub async fn write_table_data_file(
         &self,
         batch: &RecordBatch,
+        request: &IcebergTableWriteRequest,
+        purpose: Option<&str>,
+        user_hash: &str,
+        explicit_contract_json: Option<&str>,
+    ) -> Result<WrittenTableDataFile, WriteError> {
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(arrow::record_batch::RecordBatchIterator::new(
+                std::iter::once(Ok(batch.clone())),
+                batch.schema(),
+            ));
+        self.write_table_data_file_stream(
+            reader,
+            request,
+            purpose,
+            user_hash,
+            explicit_contract_json,
+        )
+        .await
+    }
+
+    /// Streams batches from `reader`, validates every batch against the table contract before
+    /// writing, embeds `PARQUET:field_id` metadata, encrypts with PME, and uploads atomically.
+    pub async fn write_table_data_file_stream(
+        &self,
+        mut reader: Box<dyn RecordBatchReader + Send>,
         request: &IcebergTableWriteRequest,
         purpose: Option<&str>,
         user_hash: &str,
@@ -388,7 +434,22 @@ impl WriteOrchestrator {
         let validator = Validator::from_json(&contract_str)
             .map_err(|e| WriteError::InvalidContract(format!("Invalid contract: {}", e)))?;
 
-        let lint_errors = validator.validate(batch);
+        // Pull and validate the first non-empty batch BEFORE KMS wrapping, auditing, or upload.
+        let mut first_batch: Option<RecordBatch> = None;
+        for next in &mut reader {
+            let b = next.map_err(|e| WriteError::SerializationError(e.to_string()))?;
+            if b.num_rows() > 0 {
+                first_batch = Some(b);
+                break;
+            }
+        }
+        let first_batch = first_batch.ok_or_else(|| {
+            WriteError::SerializationError(
+                "Cannot write an empty stream to an Iceberg data file".to_string(),
+            )
+        })?;
+
+        let lint_errors = validator.validate(&first_batch);
         if !lint_errors.is_empty() {
             return Err(WriteError::LintFailed(lint_errors));
         }
@@ -400,28 +461,23 @@ impl WriteOrchestrator {
                 WriteError::EncryptionFailed(format!("Policy resolution failed: {}", e))
             })?;
 
-        let annotated_batch = embed_batch_field_ids(batch, &request.field_id_map)
-            .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+        let annotated_schema =
+            embed_parquet_field_ids(first_batch.schema().as_ref(), &request.field_id_map)
+                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
 
         let mut columns_to_encrypt = self
             .policy_manager
             .resolve_columns_to_encrypt(&validator.contract, &merged_policy);
-        columns_to_encrypt.retain(|col| batch.schema().field_with_name(col).is_ok());
+        columns_to_encrypt.retain(|col| first_batch.schema().field_with_name(col).is_ok());
 
         let should_encrypt =
             !columns_to_encrypt.is_empty() || encryption_mode == TableEncryptionMode::Required;
 
         // Parse & validate target storage URI before allocating DEKs, spawning tasks, or auditing.
-        let (parsed_bucket, object_key) = if request.vended_credentials.is_some()
-            || request.target_file_uri.trim().starts_with("s3://")
-            || request.target_file_uri.trim().starts_with("s3a://")
-            || request.target_file_uri.trim().starts_with("r2://")
-        {
-            let (bucket, key) = Self::parse_bucket_and_key(&request.target_file_uri)?;
-            (Some(bucket), key)
-        } else {
-            (None, request.target_file_uri.clone())
-        };
+        let (parsed_bucket, object_key) = Self::resolve_table_target_uri(
+            &request.target_file_uri,
+            request.vended_credentials.is_some(),
+        )?;
 
         let mut props_builder = if should_encrypt {
             let footer_dek = PmeEncryptor::generate_or_get_dek_for_format(
@@ -492,11 +548,10 @@ impl WriteOrchestrator {
         let chunk_size = 5 * 1024 * 1024;
         let bytes_written = Arc::new(AtomicU64::new(0));
         let bytes_written_clone = bytes_written.clone();
+        let rows_written = Arc::new(AtomicU64::new(0));
+        let rows_written_clone = rows_written.clone();
 
-        let batch_clone = annotated_batch.clone();
-        let schema_clone = annotated_batch.schema();
-        let record_count = annotated_batch.num_rows() as u64;
-
+        let schema_clone = annotated_schema.clone();
         let tx_clone = tx.clone();
         let write_task = tokio::task::spawn_blocking(move || {
             let writer_sink = ChannelWriter {
@@ -507,11 +562,33 @@ impl WriteOrchestrator {
                 bytes_written: bytes_written_clone,
             };
 
-            let mut writer = ArrowWriter::try_new(writer_sink, schema_clone, Some(props))
+            let mut writer = ArrowWriter::try_new(writer_sink, schema_clone.clone(), Some(props))
                 .map_err(|e| WriteError::SerializationError(e.to_string()))?;
-            writer
-                .write(&batch_clone)
-                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+
+            let mut write_annotated = |raw_batch: RecordBatch| -> Result<(), WriteError> {
+                rows_written_clone.fetch_add(raw_batch.num_rows() as u64, Ordering::Relaxed);
+                let annotated =
+                    RecordBatch::try_new(schema_clone.clone(), raw_batch.columns().to_vec())
+                        .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+                writer
+                    .write(&annotated)
+                    .map_err(|e| WriteError::SerializationError(e.to_string()))
+            };
+
+            write_annotated(first_batch)?;
+
+            for next in reader {
+                let batch = next.map_err(|e| WriteError::SerializationError(e.to_string()))?;
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let batch_errors = validator.validate(&batch);
+                if !batch_errors.is_empty() {
+                    return Err(WriteError::LintFailed(batch_errors));
+                }
+                write_annotated(batch)?;
+            }
+
             writer
                 .close()
                 .map_err(|e| WriteError::SerializationError(e.to_string()))?;
@@ -548,7 +625,7 @@ impl WriteOrchestrator {
 
         Ok(WrittenTableDataFile {
             file_uri: request.target_file_uri.clone(),
-            record_count,
+            record_count: rows_written.load(Ordering::Relaxed),
             file_size_in_bytes: bytes_written.load(Ordering::Relaxed),
             encrypted_columns: columns_to_encrypt,
         })

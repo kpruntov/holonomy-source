@@ -157,7 +157,11 @@ pub fn parse_puffin_file_dvs(
 
         if let Some(target_file) = referenced_data_file {
             match blob.properties.get("referenced-data-file") {
-                Some(ref_file) if ref_file == target_file => {}
+                Some(ref_file)
+                    if crate::ingestion::local_file_provider::data_file_paths_match(
+                        ref_file,
+                        target_file,
+                    ) => {}
                 _ => continue,
             }
         }

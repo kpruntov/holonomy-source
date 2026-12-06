@@ -42,13 +42,98 @@ pub trait IngestionProvider: Send + Sync {
 }
 
 /// Short-lived catalog-vended S3 STS credentials for table-scoped storage access.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VendedStorageCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
     pub endpoint: Option<String>,
     pub region: Option<String>,
+}
+
+impl std::fmt::Debug for VendedStorageCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VendedStorageCredentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .finish()
+    }
+}
+
+impl Drop for VendedStorageCredentials {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.secret_access_key.zeroize();
+        if let Some(ref mut token) = self.session_token {
+            token.zeroize();
+        }
+    }
+}
+
+/// Fail-closed fallback provider used when vended credentials handle I/O so no ambient
+/// AWS credential / IMDS probes can run.
+pub struct DisabledIngestionProvider;
+
+#[async_trait::async_trait]
+impl IngestionProvider for DisabledIngestionProvider {
+    async fn fetch_byte_range(
+        &self,
+        _url: &str,
+        _range: Range<usize>,
+    ) -> Result<Bytes, IngestionError> {
+        Err(IngestionError::ParseFailed(
+            "Ambient fallback S3 provider disabled when vended credentials are active".to_string(),
+        ))
+    }
+
+    async fn fetch_entire_file(&self, _url: &str) -> Result<Bytes, IngestionError> {
+        Err(IngestionError::ParseFailed(
+            "Ambient fallback S3 provider disabled when vended credentials are active".to_string(),
+        ))
+    }
+
+    async fn fetch_multiple_ranges(
+        &self,
+        _url: &str,
+        _ranges: Vec<Range<usize>>,
+    ) -> Result<Vec<Bytes>, IngestionError> {
+        Err(IngestionError::ParseFailed(
+            "Ambient fallback S3 provider disabled when vended credentials are active".to_string(),
+        ))
+    }
+
+    async fn fetch_parquet_metadata(
+        &self,
+        _url: &str,
+        _decryption_props: Option<parquet::encryption::decrypt::FileDecryptionProperties>,
+    ) -> Result<parquet::file::metadata::ParquetMetaData, IngestionError> {
+        Err(IngestionError::ParseFailed(
+            "Ambient fallback S3 provider disabled when vended credentials are active".to_string(),
+        ))
+    }
+}
+
+/// Validates that an S3/object-store endpoint URL uses `http://` or `https://` with a non-empty host.
+pub fn validate_http_endpoint_url(endpoint: &str) -> Result<String, String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err("Empty S3 endpoint URL".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid S3 endpoint URL '{}': {}", trimmed, e))?;
+    if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none() {
+        return Err(format!(
+            "S3 endpoint URL '{}' must use http:// or https:// with a valid host",
+            trimmed
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// S3/HTTP client for targeted byte-range requests.
@@ -473,13 +558,13 @@ use parquet::file::statistics::Statistics;
 use serde::{Deserialize, Serialize};
 
 // @trace TASK-053
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PredicateValue {
     Int64(i64),
     String(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum Predicate {
     Eq {
@@ -503,40 +588,86 @@ pub enum Predicate {
 impl Predicate {
     pub fn parse_filter(filter_str: &str) -> Option<Self> {
         let operators = ["==", "!=", "=", ">", "<"];
-        for op in operators {
-            if let Some(idx) = filter_str.find(op) {
-                let col = filter_str[..idx].trim().to_string();
-                let val_str = filter_str[idx + op.len()..].trim();
-                let val = if val_str.starts_with('\'') && val_str.ends_with('\'') {
-                    PredicateValue::String(val_str[1..val_str.len() - 1].to_string())
-                } else if let Ok(num) = val_str.parse::<i64>() {
-                    PredicateValue::Int64(num)
-                } else {
-                    PredicateValue::String(val_str.to_string())
-                };
+        let mut found: Option<(usize, &str)> = None;
+        let mut in_single_quote = false;
+        let mut escaped = false;
 
-                return match op {
-                    "==" | "=" => Some(Predicate::Eq {
-                        column: col,
-                        value: val,
-                    }),
-                    "!=" => Some(Predicate::Neq {
-                        column: col,
-                        value: val,
-                    }),
-                    ">" => Some(Predicate::Gt {
-                        column: col,
-                        value: val,
-                    }),
-                    "<" => Some(Predicate::Lt {
-                        column: col,
-                        value: val,
-                    }),
-                    _ => None,
-                };
+        for (byte_idx, ch) in filter_str.char_indices() {
+            if in_single_quote {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == '\'' {
+                    in_single_quote = false;
+                }
+                continue;
+            }
+            if ch == '\'' {
+                in_single_quote = true;
+                continue;
+            }
+
+            let rest = &filter_str[byte_idx..];
+            for op in operators {
+                if rest.starts_with(op) {
+                    found = Some((byte_idx, op));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
             }
         }
-        None
+
+        let (idx, op) = found?;
+        let col = filter_str[..idx].trim().to_string();
+        if col.is_empty() {
+            return None;
+        }
+        let val_str = filter_str[idx + op.len()..].trim();
+        let val = if val_str.starts_with('\'') && val_str.ends_with('\'') && val_str.len() >= 2 {
+            let inner = &val_str[1..val_str.len() - 1];
+            let mut unescaped = String::with_capacity(inner.len());
+            let mut chars = inner.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\\' && chars.peek() == Some(&'\'') {
+                    unescaped.push('\'');
+                    chars.next();
+                } else {
+                    unescaped.push(c);
+                }
+            }
+            PredicateValue::String(unescaped)
+        } else if let Ok(num) = val_str.parse::<i64>() {
+            PredicateValue::Int64(num)
+        } else {
+            PredicateValue::String(val_str.to_string())
+        };
+
+        match op {
+            "==" | "=" => Some(Predicate::Eq {
+                column: col,
+                value: val,
+            }),
+            "!=" => Some(Predicate::Neq {
+                column: col,
+                value: val,
+            }),
+            ">" => Some(Predicate::Gt {
+                column: col,
+                value: val,
+            }),
+            "<" => Some(Predicate::Lt {
+                column: col,
+                value: val,
+            }),
+            _ => None,
+        }
     }
 
     pub fn column(&self) -> &str {
@@ -857,5 +988,47 @@ impl parquet::arrow::async_reader::AsyncFileReader for S3AsyncFileReader {
                 .map(std::sync::Arc::new)
                 .map_err(|e| parquet::errors::ParquetError::General(format!("{:?}", e)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vended_creds_debug_redacts_secrets() {
+        let creds = VendedStorageCredentials {
+            access_key_id: "AKIAEXAMPLE".to_string(),
+            secret_access_key: "super-secret-key".to_string(),
+            session_token: Some("super-secret-token".to_string()),
+            endpoint: Some("https://s3.example.com".to_string()),
+            region: Some("us-east-1".to_string()),
+        };
+        let dbg = format!("{:?}", creds);
+        assert!(dbg.contains("AKIAEXAMPLE"));
+        assert!(!dbg.contains("super-secret-key"));
+        assert!(!dbg.contains("super-secret-token"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_parse_filter_respects_quotes_and_escapes() {
+        let p = Predicate::parse_filter("tag != 'a==b'").unwrap();
+        match p {
+            Predicate::Neq { column, value } => {
+                assert_eq!(column, "tag");
+                assert!(matches!(value, PredicateValue::String(s) if s == "a==b"));
+            }
+            _ => panic!("Expected Neq"),
+        }
+
+        let p2 = Predicate::parse_filter("name == 'O\\'Brien'").unwrap();
+        match p2 {
+            Predicate::Eq { column, value } => {
+                assert_eq!(column, "name");
+                assert!(matches!(value, PredicateValue::String(s) if s == "O'Brien"));
+            }
+            _ => panic!("Expected Eq"),
+        }
     }
 }

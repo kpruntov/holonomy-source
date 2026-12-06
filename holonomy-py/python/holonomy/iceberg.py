@@ -1,14 +1,23 @@
+from __future__ import annotations
+
+import inspect
 import json
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 import uuid
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
-import holonomy
 from ._holonomy import (
     iceberg_scan_planned as _rust_iceberg_scan_planned,
     iceberg_write_data_file as _rust_iceberg_write_data_file,
 )
+from ._internal import _resolve_credentials, _resolve_write_identity, serialize_filters
+
+_SUPPORTED_STORAGE_SCHEMES = {"s3", "s3a", "r2", "file"}
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
 
 
 def _require_pyiceberg():
@@ -24,8 +33,15 @@ def _require_pyiceberg():
 
 def _normalize_storage_uri(path: str) -> str:
     trimmed = str(path).strip()
-    if trimmed.startswith(("s3://", "s3a://", "r2://", "file://", "http://", "https://")):
-        return trimmed
+    if "://" in trimmed:
+        parsed = urlparse(trimmed)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in _SUPPORTED_STORAGE_SCHEMES:
+            raise ValueError(
+                f"Unsupported storage URI scheme '{scheme or '<empty>'}://' in '{trimmed}': "
+                "expected s3://, s3a://, r2://, or file://"
+            )
+        return f"{scheme}://{trimmed[len(scheme) + 3:]}"
     return Path(trimmed).resolve().as_uri()
 
 
@@ -41,16 +57,31 @@ def _table_identifier_str(table) -> str:
     return "iceberg_table"
 
 
-def extract_vended_s3_config(table) -> dict | None:
-    """Extracts short-lived S3 STS credentials, endpoint, and region from `table.io.properties`."""
-    props: dict[str, str] = {}
-    table_props = getattr(table, "properties", None)
-    if isinstance(table_props, dict):
-        props.update({str(k): str(v) for k, v in table_props.items() if v is not None})
+def _validate_http_endpoint(endpoint: str | None) -> str | None:
+    if endpoint is None:
+        return None
+    trimmed = str(endpoint).strip()
+    if not trimmed:
+        return None
+    parsed = urlparse(trimmed)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"Invalid S3 endpoint URL '{trimmed}': expected http:// or https:// with a valid host"
+        )
+    return trimmed
+
+
+def _io_properties_dict(table) -> dict[str, str]:
     io_obj = getattr(table, "io", None)
     io_props = getattr(io_obj, "properties", None)
     if isinstance(io_props, dict):
-        props.update({str(k): str(v) for k, v in io_props.items() if v is not None})
+        return {str(k): str(v) for k, v in io_props.items() if v is not None}
+    return {}
+
+
+def extract_vended_s3_config(table) -> dict | None:
+    """Extracts short-lived S3 STS credentials, endpoint, and region exclusively from `table.io.properties`."""
+    props = _io_properties_dict(table)
 
     access_key = props.get("s3.access-key-id")
     secret_key = props.get("s3.secret-access-key")
@@ -63,47 +94,57 @@ def extract_vended_s3_config(table) -> dict | None:
         )
 
     session_token = props.get("s3.session-token")
-    endpoint = props.get("s3.endpoint")
+    endpoint = _validate_http_endpoint(props.get("s3.endpoint"))
     region = props.get("s3.region") or props.get("client.region")
 
     return {
         "access_key_id": access_key,
         "secret_access_key": secret_key,
         "session_token": session_token if session_token else None,
-        "endpoint": endpoint if endpoint else None,
+        "endpoint": endpoint,
         "region": region if region else None,
     }
 
 
-def _format_literal(value) -> str:
-    if isinstance(value, str):
-        escaped = value.replace("'", "\\'")
-        return f"'{escaped}'"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return str(value)
+def _extract_io_s3_hints(table) -> tuple[str | None, str | None]:
+    props = _io_properties_dict(table)
+    endpoint = _validate_http_endpoint(props.get("s3.endpoint"))
+    region = props.get("s3.region") or props.get("client.region")
+    return endpoint, (region if region else None)
 
 
-def _serialize_residual_expr(expr) -> str | None:
+def _serialize_residual_predicates(expr) -> tuple[bool, list[dict]]:
+    """Serializes supported PyIceberg residual expressions into structured Rust `Predicate` dicts."""
     if expr is None:
-        return None
+        return False, []
     cls_name = type(expr).__name__
     if cls_name == "AlwaysTrue":
-        return None
+        return False, []
+    if cls_name == "AlwaysFalse":
+        return True, []
+    if cls_name == "And":
+        left_false, left_preds = _serialize_residual_predicates(getattr(expr, "left", None))
+        right_false, right_preds = _serialize_residual_predicates(getattr(expr, "right", None))
+        if left_false or right_false:
+            return True, []
+        return False, left_preds + right_preds
 
     op_map = {
-        "EqualTo": "==",
-        "NotEqualTo": "!=",
-        "GreaterThan": ">",
-        "LessThan": "<",
+        "EqualTo": "Eq",
+        "NotEqualTo": "Neq",
+        "GreaterThan": "Gt",
+        "LessThan": "Lt",
     }
     if cls_name in op_map:
         term = getattr(expr, "term", None)
         literal = getattr(expr, "literal", None)
         col_name = getattr(term, "name", None)
         lit_val = getattr(literal, "value", literal)
-        if col_name and lit_val is not None and isinstance(lit_val, (str, int)):
-            return f"{col_name} {op_map[cls_name]} {_format_literal(lit_val)}"
+        if col_name and lit_val is not None and not isinstance(lit_val, bool):
+            if isinstance(lit_val, str):
+                return False, [{"op": op_map[cls_name], "column": str(col_name), "value": {"String": lit_val}}]
+            if isinstance(lit_val, int) and _I64_MIN <= lit_val <= _I64_MAX:
+                return False, [{"op": op_map[cls_name], "column": str(col_name), "value": {"Int64": lit_val}}]
 
     raise NotImplementedError(
         f"Unsupported Iceberg scan task residual expression '{expr}'. "
@@ -111,26 +152,38 @@ def _serialize_residual_expr(expr) -> str | None:
     )
 
 
-def _classify_delete_file(df, fallback_data_file_path: str) -> dict:
-    file_format = getattr(df, "file_format", None)
-    format_name = getattr(file_format, "name", str(file_format or "")).upper()
+def _file_format_name(raw_format) -> str:
+    return str(getattr(raw_format, "name", raw_format or "")).strip().upper()
+
+
+def _classify_delete_file(df) -> dict:
+    format_name = _file_format_name(getattr(df, "file_format", None))
     content = getattr(df, "content", None)
-    content_name = getattr(content, "name", str(content or "")).upper()
+    content_name = str(getattr(content, "name", content or "")).strip().upper()
 
     content_offset = getattr(df, "content_offset", None)
     content_size = getattr(df, "content_size_in_bytes", None)
     referenced = getattr(df, "referenced_data_file", None)
     ref_uri = _normalize_storage_uri(referenced) if referenced else None
 
-    if format_name == "PUFFIN" or content_offset is not None:
+    if format_name == "PUFFIN":
         kind = "deletion_vector"
         eq_ids: list[int] = []
-    elif "EQUALITY" in content_name:
-        kind = "equality"
-        eq_ids = [int(i) for i in (getattr(df, "equality_ids", None) or [])]
+    elif format_name == "PARQUET":
+        if content_name == "POSITION_DELETES" or content == 1:
+            kind = "positional"
+            eq_ids = []
+        elif content_name == "EQUALITY_DELETES" or content == 2:
+            kind = "equality"
+            eq_ids = [int(i) for i in (getattr(df, "equality_ids", None) or [])]
+        else:
+            raise NotImplementedError(
+                f"Unsupported Iceberg delete file content '{content!r}' for '{getattr(df, 'file_path', '<unknown>')}'"
+            )
     else:
-        kind = "positional"
-        eq_ids = []
+        raise NotImplementedError(
+            f"Unsupported Iceberg delete file format '{format_name or '<empty>'}' for '{getattr(df, 'file_path', '<unknown>')}'"
+        )
 
     return {
         "path": _normalize_storage_uri(df.file_path),
@@ -140,6 +193,20 @@ def _classify_delete_file(df, fallback_data_file_path: str) -> dict:
         "content_size_in_bytes": int(content_size) if content_size is not None else None,
         "referenced_data_file": ref_uri,
     }
+
+
+def _resolve_scan_schema(table, snapshot_id: int | None):
+    if snapshot_id is None:
+        return table.schema()
+    snap = table.snapshot_by_id(snapshot_id)
+    if snap is None:
+        raise ValueError(f"Unknown Iceberg snapshot_id: {snapshot_id}")
+    schema_id = getattr(snap, "schema_id", None)
+    if schema_id is not None:
+        schemas = table.schemas() if callable(getattr(table, "schemas", None)) else {}
+        if schema_id in schemas:
+            return schemas[schema_id]
+    return table.schema()
 
 
 def plan_iceberg_scan_tasks(
@@ -154,7 +221,8 @@ def plan_iceberg_scan_tasks(
 
     table_identifier = _table_identifier_str(table)
     table_location = _normalize_storage_uri(table.location())
-    table_schema = schema_to_pyarrow(table.schema(), include_field_ids=True)
+    active_schema = _resolve_scan_schema(table, snapshot_id)
+    table_schema = schema_to_pyarrow(active_schema, include_field_ids=True)
 
     scan_kwargs: dict = {}
     if row_filter is not None:
@@ -169,19 +237,31 @@ def plan_iceberg_scan_tasks(
 
     serialized_tasks: list[dict] = []
     for task in planned_tasks:
+        data_format = _file_format_name(getattr(task.file, "file_format", "PARQUET"))
+        if data_format != "PARQUET":
+            raise NotImplementedError(
+                f"Unsupported Iceberg data file format '{data_format}' for '{task.file.file_path}'"
+            )
+
+        is_always_false, residual_predicates = _serialize_residual_predicates(
+            getattr(task, "residual", None)
+        )
+        if is_always_false:
+            continue
+
         data_file_path = _normalize_storage_uri(task.file.file_path)
         file_size = getattr(task.file, "file_size_in_bytes", None)
         delete_files = [
-            _classify_delete_file(df, data_file_path)
+            _classify_delete_file(df)
             for df in (getattr(task, "delete_files", None) or [])
         ]
-        residual_filter = _serialize_residual_expr(getattr(task, "residual", None))
         serialized_tasks.append(
             {
                 "data_file_path": data_file_path,
                 "file_size_in_bytes": int(file_size) if file_size is not None else None,
                 "delete_files": delete_files,
-                "residual_filter": residual_filter,
+                "residual_filter": None,
+                "residual_predicates": residual_predicates,
             }
         )
 
@@ -202,7 +282,7 @@ def scan(
     """Scans a catalog-managed Apache Iceberg table lazily with Rust MoR, RBAC, and masking."""
     _require_pyiceberg()
     if user_context is None:
-        user_context = holonomy._resolve_credentials()
+        user_context = _resolve_credentials()
 
     table_identifier, table_location, table_schema, tasks = plan_iceberg_scan_tasks(
         table,
@@ -211,7 +291,10 @@ def scan(
         snapshot_id=snapshot_id,
     )
     vended_creds = extract_vended_s3_config(table)
-    filters_json = holonomy.serialize_filters(filters) if filters is not None else None
+    storage_endpoint, storage_region = (
+        (None, None) if vended_creds is not None else _extract_io_s3_hints(table)
+    )
+    filters_json = serialize_filters(filters) if filters is not None else None
 
     return _rust_iceberg_scan_planned(
         table_identifier=table_identifier,
@@ -225,6 +308,8 @@ def scan(
         contract_json=contract_json,
         assumed_role=assumed_role,
         vended_credentials_json=json.dumps(vended_creds) if vended_creds is not None else None,
+        storage_endpoint=storage_endpoint,
+        storage_region=storage_region,
     )
 
 
@@ -253,32 +338,51 @@ def read(
     ).read_all()
 
 
-def _coerce_to_batches(data) -> list[pa.RecordBatch]:
+def _iter_raw_batches(data):
+    """Yields `pyarrow.RecordBatch` chunks lazily without full-table consolidation."""
     if isinstance(data, pa.RecordBatch):
-        batches = [data]
-    elif isinstance(data, pa.Table):
-        combined = data.combine_chunks()
-        batches = combined.to_batches()
-    elif hasattr(data, "to_arrow"):
-        arrow_obj = data.to_arrow()
-        return _coerce_to_batches(arrow_obj)
-    elif hasattr(data, "read_all"):
-        return _coerce_to_batches(data.read_all())
-    else:
-        raise TypeError(
-            f"Unsupported data type '{type(data).__name__}': expected pyarrow.RecordBatch, pyarrow.Table, or object exposing to_arrow()"
-        )
+        if data.num_rows > 0:
+            yield data
+        return
+    if isinstance(data, pa.Table):
+        for batch in data.to_batches():
+            if batch.num_rows > 0:
+                yield batch
+        return
+    if isinstance(data, pa.RecordBatchReader) or (
+        hasattr(data, "__iter__") and hasattr(data, "schema")
+    ):
+        for batch in data:
+            if batch.num_rows > 0:
+                yield batch
+        return
+    if hasattr(data, "to_arrow"):
+        yield from _iter_raw_batches(data.to_arrow())
+        return
+    raise TypeError(
+        f"Unsupported data type '{type(data).__name__}': expected pyarrow.RecordBatch, "
+        "pyarrow.Table, pyarrow.RecordBatchReader, or object exposing to_arrow()"
+    )
 
-    non_empty = [b for b in batches if b.num_rows > 0]
-    if not non_empty:
-        raise ValueError("Cannot write an empty batch to an Apache Iceberg table")
-    return non_empty
+
+def _is_safe_representation_cast(src_type: pa.DataType, dst_type: pa.DataType) -> bool:
+    """Only permits representation-equivalent Arrow casts (never lossy or cross-domain coercions)."""
+    if src_type == dst_type:
+        return True
+    if (pa.types.is_string(src_type) or pa.types.is_string_view(src_type)) and pa.types.is_large_string(dst_type):
+        return True
+    if (pa.types.is_binary(src_type) or pa.types.is_binary_view(src_type)) and pa.types.is_large_binary(dst_type):
+        return True
+    if pa.types.is_timestamp(src_type) and pa.types.is_timestamp(dst_type):
+        return (src_type.tz is None) == (dst_type.tz is None)
+    return False
 
 
-def _align_batch_to_table_write_schema(batch: pa.RecordBatch, table_schema) -> pa.RecordBatch:
-    from pyiceberg.io.pyarrow import schema_to_pyarrow
+def _align_batch_to_table_write_schema(batch: pa.RecordBatch, target_arrow: pa.Schema) -> pa.RecordBatch:
+    src_names = [f.name for f in batch.schema]
+    if len(src_names) != len(set(src_names)):
+        raise ValueError("Input batch contains duplicate column names")
 
-    target_arrow = schema_to_pyarrow(table_schema, include_field_ids=False)
     arrays = []
     target_fields = []
     seen_names: set[str] = set()
@@ -289,20 +393,28 @@ def _align_batch_to_table_write_schema(batch: pa.RecordBatch, table_schema) -> p
         if idx != -1:
             col_arr = batch.column(idx)
             if col_arr.type != field.type:
-                col_arr = col_arr.cast(field.type)
-            if not field.nullable and col_arr.null_count > 0:
+                if _is_safe_representation_cast(col_arr.type, field.type):
+                    col_arr = col_arr.cast(field.type)
+                    target_field = field
+                else:
+                    # Leave mismatched types intact so Rust Validator fails closed with TypeMismatch.
+                    target_field = batch.schema.field(idx).with_nullable(field.nullable)
+            else:
+                target_field = field
+
+            if not target_field.nullable and col_arr.null_count > 0:
                 raise ValueError(
                     f"Required Iceberg field '{field.name}' contains {col_arr.null_count} null values"
                 )
             arrays.append(col_arr)
-            target_fields.append(field)
+            target_fields.append(target_field)
         elif field.nullable:
             arrays.append(pa.nulls(batch.num_rows, type=field.type))
             target_fields.append(field)
         else:
             raise ValueError(f"Missing required Iceberg field '{field.name}' in input batch")
 
-    # Preserve any undocumented extra columns so the contract Validator fails closed with ExtraColumn.
+    # Preserve undocumented extra columns so contract Validator fails closed with ExtraColumn.
     for i, src_field in enumerate(batch.schema):
         if src_field.name not in seen_names:
             arrays.append(batch.column(i))
@@ -311,7 +423,91 @@ def _align_batch_to_table_write_schema(batch: pa.RecordBatch, table_schema) -> p
     return pa.RecordBatch.from_arrays(arrays, schema=pa.schema(target_fields))
 
 
-def _write_table_batches(
+class _RunningColumnStats:
+    """Accumulates Iceberg manifest metrics over streamed batches for non-encrypted columns."""
+
+    def __init__(self, table_schema):
+        from pyiceberg.types import DoubleType, FloatType, PrimitiveType
+
+        self.fields = list(table_schema.fields)
+        self._primitive_type = PrimitiveType
+        self._float_types = (FloatType, DoubleType)
+        self.value_counts: dict[int, int] = {int(f.field_id): 0 for f in self.fields}
+        self.null_value_counts: dict[int, int] = {int(f.field_id): 0 for f in self.fields}
+        self.nan_value_counts: dict[int, int] = {}
+        self._min_vals: dict[int, object] = {}
+        self._max_vals: dict[int, object] = {}
+
+    def update(self, batch: pa.RecordBatch) -> None:
+        for field in self.fields:
+            fid = int(field.field_id)
+            idx = batch.schema.get_field_index(field.name)
+            if idx == -1:
+                continue
+            col = batch.column(idx)
+            self.value_counts[fid] += len(col)
+            self.null_value_counts[fid] += col.null_count
+
+            if isinstance(field.field_type, self._float_types):
+                nan_count = pc.sum(pc.is_nan(col)).as_py()
+                self.nan_value_counts[fid] = self.nan_value_counts.get(fid, 0) + int(nan_count or 0)
+
+            if not isinstance(field.field_type, self._primitive_type):
+                continue
+            if col.null_count >= len(col):
+                continue
+
+            try:
+                mm = pc.min_max(col).as_py()
+            except Exception:
+                mm = None
+            if not mm:
+                continue
+
+            b_min = mm.get("min")
+            b_max = mm.get("max")
+            if b_min is not None:
+                if fid not in self._min_vals or b_min < self._min_vals[fid]:
+                    self._min_vals[fid] = b_min
+            if b_max is not None:
+                if fid not in self._max_vals or b_max > self._max_vals[fid]:
+                    self._max_vals[fid] = b_max
+
+    def to_manifest_kwargs(self, encrypted_columns: set[str]) -> dict:
+        from pyiceberg.conversions import to_bytes
+
+        encrypted_fids = {int(f.field_id) for f in self.fields if f.name in encrypted_columns}
+        value_counts = {fid: cnt for fid, cnt in self.value_counts.items() if fid not in encrypted_fids}
+        null_counts = {fid: cnt for fid, cnt in self.null_value_counts.items() if fid not in encrypted_fids}
+        nan_counts = {fid: cnt for fid, cnt in self.nan_value_counts.items() if fid not in encrypted_fids}
+
+        lower_bounds: dict[int, bytes] = {}
+        upper_bounds: dict[int, bytes] = {}
+        for field in self.fields:
+            fid = int(field.field_id)
+            if fid in encrypted_fids or not isinstance(field.field_type, self._primitive_type):
+                continue
+            if fid in self._min_vals:
+                try:
+                    lower_bounds[fid] = to_bytes(field.field_type, self._min_vals[fid])
+                except Exception:
+                    pass
+            if fid in self._max_vals:
+                try:
+                    upper_bounds[fid] = to_bytes(field.field_type, self._max_vals[fid])
+                except Exception:
+                    pass
+
+        return {
+            "value_counts": value_counts or None,
+            "null_value_counts": null_counts or None,
+            "nan_value_counts": nan_counts or None,
+            "lower_bounds": lower_bounds or None,
+            "upper_bounds": upper_bounds or None,
+        }
+
+
+def _write_table_data_stream(
     table,
     data,
     purpose: str | None,
@@ -319,56 +515,83 @@ def _write_table_batches(
     contract_json: str | None,
     key_material_format: str,
     master_key_id: str | None,
-) -> list[dict]:
+) -> tuple[dict, _RunningColumnStats]:
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
     if not table.spec().is_unpartitioned():
         raise NotImplementedError(
             "Writing to partitioned Apache Iceberg tables is not yet supported"
         )
 
-    batches = [
-        _align_batch_to_table_write_schema(b, table.schema())
-        for b in _coerce_to_batches(data)
-    ]
-    user_identity = holonomy._resolve_write_identity(user_context)
+    iceberg_schema = table.schema()
+    target_arrow = schema_to_pyarrow(iceberg_schema, include_field_ids=False)
 
+    raw_iter = _iter_raw_batches(data)
+    try:
+        first_raw = next(raw_iter)
+    except StopIteration as exc:
+        raise ValueError("Cannot write an empty batch to an Apache Iceberg table") from exc
+
+    stats = _RunningColumnStats(iceberg_schema)
+    first_aligned = _align_batch_to_table_write_schema(first_raw, target_arrow)
+    stats.update(first_aligned)
+    stream_schema = first_aligned.schema
+
+    def aligned_batch_gen():
+        yield first_aligned
+        for raw_batch in raw_iter:
+            aligned = _align_batch_to_table_write_schema(raw_batch, target_arrow)
+            stats.update(aligned)
+            yield aligned
+
+    batch_reader = pa.RecordBatchReader.from_batches(stream_schema, aligned_batch_gen())
+
+    user_identity = _resolve_write_identity(user_context)
     table_identifier = _table_identifier_str(table)
     table_location = _normalize_storage_uri(table.location())
-    field_id_map = {field.name: int(field.field_id) for field in table.schema().fields}
+    field_id_map = {field.name: int(field.field_id) for field in iceberg_schema.fields}
     field_id_map_json = json.dumps(field_id_map)
 
     vended_creds = extract_vended_s3_config(table)
     vended_json = json.dumps(vended_creds) if vended_creds is not None else None
+    storage_endpoint, storage_region = (
+        (None, None) if vended_creds is not None else _extract_io_s3_hints(table)
+    )
 
-    written_files: list[dict] = []
+    target_uri = f"{table_location.rstrip('/')}/data/00000-000-{uuid.uuid4().hex}.parquet"
     try:
-        for idx, batch in enumerate(batches):
-            target_uri = f"{table_location.rstrip('/')}/data/00000-{idx:03d}-{uuid.uuid4().hex}.parquet"
-            result_json = _rust_iceberg_write_data_file(
-                batch=batch,
-                table_identifier=table_identifier,
-                table_location=table_location,
-                target_file_uri=target_uri,
-                field_id_map_json=field_id_map_json,
-                user_context=user_identity,
-                purpose=purpose,
-                contract_json=contract_json,
-                key_material_format=key_material_format,
-                master_key_id=master_key_id,
-                vended_credentials_json=vended_json,
-            )
-            written_files.append(json.loads(result_json))
+        result_json = _rust_iceberg_write_data_file(
+            batch_reader=batch_reader,
+            table_identifier=table_identifier,
+            table_location=table_location,
+            target_file_uri=target_uri,
+            field_id_map_json=field_id_map_json,
+            user_context=user_identity,
+            purpose=purpose,
+            contract_json=contract_json,
+            key_material_format=key_material_format,
+            master_key_id=master_key_id,
+            vended_credentials_json=vended_json,
+            storage_endpoint=storage_endpoint,
+            storage_region=storage_region,
+        )
+        return json.loads(result_json), stats
     except Exception:
-        _cleanup_local_files([w["file_uri"] for w in written_files])
+        _cleanup_uploaded_files(table, [target_uri])
         raise
 
-    return written_files
 
-
-def _cleanup_local_files(file_uris: list[str]) -> None:
-    from urllib.parse import unquote, urlparse
-
+def _cleanup_uploaded_files(table, file_uris: list[str]) -> None:
+    io_obj = getattr(table, "io", None)
     for uri in file_uris:
-        if uri.startswith("file://"):
+        deleted = False
+        if io_obj is not None and callable(getattr(io_obj, "delete", None)):
+            try:
+                io_obj.delete(uri)
+                deleted = True
+            except Exception:
+                pass
+        if not deleted and uri.lower().startswith("file://"):
             parsed = urlparse(uri)
             local_path = Path(unquote(parsed.path))
             try:
@@ -378,26 +601,31 @@ def _cleanup_local_files(file_uris: list[str]) -> None:
                 pass
 
 
-def _build_iceberg_data_file(table_metadata, written: dict):
+def _build_iceberg_data_file(table_metadata, written: dict, stats: _RunningColumnStats):
     from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
     from pyiceberg.typedef import Record
 
-    return DataFile.from_args(
-        _table_format_version=table_metadata.format_version,
-        content=DataFileContent.DATA,
-        file_path=written["file_uri"],
-        file_format=FileFormat.PARQUET,
-        partition=Record(),
-        record_count=int(written["record_count"]),
-        file_size_in_bytes=int(written["file_size_in_bytes"]),
-        spec_id=table_metadata.default_spec_id,
-        sort_order_id=None,
-    )
+    encrypted_cols = set(written.get("encrypted_columns") or [])
+    stats_kwargs = stats.to_manifest_kwargs(encrypted_cols)
+    args = {
+        "content": DataFileContent.DATA,
+        "file_path": written["file_uri"],
+        "file_format": FileFormat.PARQUET,
+        "partition": Record(),
+        "record_count": int(written["record_count"]),
+        "file_size_in_bytes": int(written["file_size_in_bytes"]),
+        "spec_id": table_metadata.default_spec_id,
+        "sort_order_id": None,
+        **stats_kwargs,
+    }
+    sig = inspect.signature(DataFile.from_args)
+    if "_table_format_version" in sig.parameters:
+        args["_table_format_version"] = table_metadata.format_version
+    return DataFile.from_args(**args)
 
 
-def _append_written_data_files(tx, written_files: list[dict], props: dict[str, str]) -> None:
+def _ensure_default_name_mapping(tx) -> None:
     from pyiceberg.table import TableProperties
-    from pyiceberg.utils.properties import property_as_bool
 
     if tx.table_metadata.name_mapping() is None:
         tx.set_properties(
@@ -406,105 +634,131 @@ def _append_written_data_files(tx, written_files: list[dict], props: dict[str, s
             }
         )
 
-    manifest_merge_enabled = property_as_bool(
-        tx.table_metadata.properties,
-        TableProperties.MANIFEST_MERGE_ENABLED,
-        TableProperties.MANIFEST_MERGE_ENABLED_DEFAULT,
-    )
-    updater = tx.update_snapshot(snapshot_properties=props)
-    producer = updater.merge_append() if manifest_merge_enabled else updater.fast_append()
-    with producer as append_files:
-        for written in written_files:
-            append_files.append_data_file(
-                _build_iceberg_data_file(tx.table_metadata, written)
-            )
+
+def _is_definite_precommit_error(exc: Exception) -> bool:
+    from pyiceberg.exceptions import CommitFailedException, ValidationException
+
+    return isinstance(exc, (CommitFailedException, ValidationException, ValueError, TypeError, NotImplementedError))
+
+
+def _resolve_write_payload(data, batch):
+    if data is not None and batch is not None:
+        raise ValueError("Pass either 'data' or 'batch', not both")
+    payload = data if data is not None else batch
+    if payload is None:
+        raise ValueError("Missing required write payload ('data' / 'batch')")
+    return payload
 
 
 def append(
     table,
-    data,
+    data=None,
     purpose: str | None = None,
     user_context: str | None = None,
     contract_json: str | None = None,
     key_material_format: str = "pkmt1",
     master_key_id: str | None = None,
     snapshot_properties: dict[str, str] | None = None,
+    batch=None,
 ) -> dict:
-    """Validates `data`, writes encrypted Parquet data file(s), and atomically appends a snapshot."""
+    """Validates data, streams an encrypted Parquet file, and atomically appends an Iceberg snapshot."""
     _require_pyiceberg()
-    written_files = _write_table_batches(
+    from pyiceberg.table import TableProperties
+    from pyiceberg.utils.properties import property_as_bool
+
+    payload = _resolve_write_payload(data, batch)
+    written_file, stats = _write_table_data_stream(
         table=table,
-        data=data,
+        data=payload,
         purpose=purpose,
         user_context=user_context,
         contract_json=contract_json,
         key_material_format=key_material_format,
         master_key_id=master_key_id,
     )
-    file_uris = [w["file_uri"] for w in written_files]
     props = {str(k): str(v) for k, v in (snapshot_properties or {}).items()}
 
     try:
         with table.transaction() as tx:
-            _append_written_data_files(tx, written_files, props)
-    except Exception:
-        _cleanup_local_files(file_uris)
+            _ensure_default_name_mapping(tx)
+            manifest_merge_enabled = property_as_bool(
+                tx.table_metadata.properties,
+                TableProperties.MANIFEST_MERGE_ENABLED,
+                TableProperties.MANIFEST_MERGE_ENABLED_DEFAULT,
+            )
+            updater = tx.update_snapshot(snapshot_properties=props)
+            producer = updater.merge_append() if manifest_merge_enabled else updater.fast_append()
+            with producer as append_files:
+                append_files.append_data_file(
+                    _build_iceberg_data_file(tx.table_metadata, written_file, stats)
+                )
+    except Exception as exc:
+        if _is_definite_precommit_error(exc):
+            _cleanup_uploaded_files(table, [written_file["file_uri"]])
         raise
 
     current_snap = table.current_snapshot()
     return {
         "operation": "append",
         "snapshot_id": current_snap.snapshot_id if current_snap is not None else None,
-        "files": written_files,
-        "total_records": sum(w["record_count"] for w in written_files),
+        "files": [written_file],
+        "total_records": written_file["record_count"],
     }
 
 
 def overwrite(
     table,
-    data,
+    data=None,
     purpose: str | None = None,
     user_context: str | None = None,
     contract_json: str | None = None,
     key_material_format: str = "pkmt1",
     master_key_id: str | None = None,
     snapshot_properties: dict[str, str] | None = None,
+    batch=None,
 ) -> dict:
-    """Validates `data`, writes encrypted Parquet data file(s), and atomically overwrites the table."""
+    """Validates data, streams an encrypted Parquet file, and commits one atomic OVERWRITE snapshot."""
     _require_pyiceberg()
-    from pyiceberg.expressions import AlwaysTrue
-    from pyiceberg.table.snapshots import Operation
+    from pyiceberg.manifest import DataFileContent, ManifestContent
 
-    written_files = _write_table_batches(
+    payload = _resolve_write_payload(data, batch)
+    written_file, stats = _write_table_data_stream(
         table=table,
-        data=data,
+        data=payload,
         purpose=purpose,
         user_context=user_context,
         contract_json=contract_json,
         key_material_format=key_material_format,
         master_key_id=master_key_id,
     )
-    file_uris = [w["file_uri"] for w in written_files]
     props = {str(k): str(v) for k, v in (snapshot_properties or {}).items()}
 
     try:
         with table.transaction() as tx:
-            tx.delete(
-                delete_filter=AlwaysTrue(),
-                snapshot_properties=props,
-                _isolation_operation=Operation.OVERWRITE,
-            )
-            _append_written_data_files(tx, written_files, props)
-    except Exception:
-        _cleanup_local_files(file_uris)
+            _ensure_default_name_mapping(tx)
+            with tx.update_snapshot(snapshot_properties=props).overwrite() as overwrite_files:
+                if current := tx.table_metadata.current_snapshot():
+                    for manifest_file in current.manifests(io=table.io):
+                        if manifest_file.content == ManifestContent.DATA:
+                            for entry in manifest_file.fetch_manifest_entry(
+                                io=table.io, discard_deleted=True
+                            ):
+                                if entry.data_file.content == DataFileContent.DATA:
+                                    overwrite_files.delete_data_file(entry.data_file)
+                overwrite_files.append_data_file(
+                    _build_iceberg_data_file(tx.table_metadata, written_file, stats)
+                )
+    except Exception as exc:
+        if _is_definite_precommit_error(exc):
+            _cleanup_uploaded_files(table, [written_file["file_uri"]])
         raise
 
     current_snap = table.current_snapshot()
     return {
         "operation": "overwrite",
         "snapshot_id": current_snap.snapshot_id if current_snap is not None else None,
-        "files": written_files,
-        "total_records": sum(w["record_count"] for w in written_files),
+        "files": [written_file],
+        "total_records": written_file["record_count"],
     }
 
 

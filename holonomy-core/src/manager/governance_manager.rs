@@ -168,32 +168,14 @@ impl GovernanceManager {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_rls(
-        &self,
-        array: std::sync::Arc<dyn arrow::array::Array>,
+    fn resolve_column_masks(
         user_ctx: &UserContext,
         policy: &PolicyManifest,
         column_name: &str,
         assumed_role: Option<&str>,
         purpose: Option<&str>,
-        fail_closed_mode: Option<FailClosedMode>,
-        is_physically_encrypted: bool,
         tags: &[String],
-    ) -> Result<std::sync::Arc<dyn arrow::array::Array>, GovernanceError> {
-        let mode = fail_closed_mode.unwrap_or_default();
-        // LF-007: SIMD RLS & Masking
-        // @trace TASK-104
-        // @trace TASK-097
-        // @trace TASK-012
-        Self::check_plaintext_leak(policy, column_name, is_physically_encrypted, tags)?;
-
-        let padded_col = format!("_{}_", column_name.to_lowercase());
-
-        if !is_physically_encrypted {
-            return Ok(array); // Permissive read for public columns
-        }
-
+    ) -> Result<(String, std::collections::HashSet<String>), GovernanceError> {
         let active_role = Self::resolve_active_role(user_ctx, policy, assumed_role, purpose)?;
 
         if !policy.principals.contains_key(active_role) {
@@ -203,6 +185,7 @@ impl GovernanceManager {
             )));
         }
 
+        let padded_col = format!("_{}_", column_name.to_lowercase());
         let mut masks = std::collections::HashSet::new();
 
         if let Some(role_policy) = policy.principals.get(active_role) {
@@ -228,6 +211,62 @@ impl GovernanceManager {
                 masks.insert("UNLISTED".to_string());
             }
         }
+
+        Ok((active_role.to_string(), masks))
+    }
+
+    /// Fails closed if an untrusted caller filter targets a protected column without `PLAINTEXT` access.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_column_filter_allowed(
+        user_ctx: &UserContext,
+        policy: &PolicyManifest,
+        column_name: &str,
+        assumed_role: Option<&str>,
+        purpose: Option<&str>,
+        is_protected_column: bool,
+        tags: &[String],
+    ) -> Result<(), GovernanceError> {
+        if !is_protected_column {
+            return Ok(());
+        }
+        let (active_role, masks) =
+            Self::resolve_column_masks(user_ctx, policy, column_name, assumed_role, purpose, tags)?;
+        if masks.contains("PLAINTEXT") {
+            Ok(())
+        } else {
+            Err(GovernanceError::AccessDenied(format!(
+                "Caller filter on protected column '{}' is forbidden for role '{}' without PLAINTEXT access",
+                column_name, active_role
+            )))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_rls(
+        &self,
+        array: std::sync::Arc<dyn arrow::array::Array>,
+        user_ctx: &UserContext,
+        policy: &PolicyManifest,
+        column_name: &str,
+        assumed_role: Option<&str>,
+        purpose: Option<&str>,
+        fail_closed_mode: Option<FailClosedMode>,
+        is_physically_encrypted: bool,
+        tags: &[String],
+    ) -> Result<std::sync::Arc<dyn arrow::array::Array>, GovernanceError> {
+        let mode = fail_closed_mode.unwrap_or_default();
+        // LF-007: SIMD RLS & Masking
+        // @trace TASK-104
+        // @trace TASK-097
+        // @trace TASK-012
+        Self::check_plaintext_leak(policy, column_name, is_physically_encrypted, tags)?;
+
+        if !is_physically_encrypted {
+            return Ok(array); // Permissive read for public columns
+        }
+
+        let (_active_role, masks) =
+            Self::resolve_column_masks(user_ctx, policy, column_name, assumed_role, purpose, tags)?;
 
         if masks.contains("PLAINTEXT") {
             return Ok(array);

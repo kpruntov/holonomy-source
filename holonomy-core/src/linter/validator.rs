@@ -86,9 +86,13 @@ fn expected_data_type(type_str: &str) -> Option<DataType> {
             arrow::datatypes::TimeUnit::Second,
             None,
         )),
-        "timestamp_us" => Some(DataType::Timestamp(
+        "timestamp" | "timestamp_us" => Some(DataType::Timestamp(
             arrow::datatypes::TimeUnit::Microsecond,
             None,
+        )),
+        "timestamptz" | "timestamp_tz" => Some(DataType::Timestamp(
+            arrow::datatypes::TimeUnit::Microsecond,
+            Some("UTC".into()),
         )),
         "timestamp_ns" => Some(DataType::Timestamp(
             arrow::datatypes::TimeUnit::Nanosecond,
@@ -161,10 +165,19 @@ impl Validator {
             let field = schema.field(col_idx);
             let col = batch.column(col_idx);
 
-            // Strict Type Matching (treat LargeUtf8 identically to Utf8 for PyIceberg/Polars interop)
+            // Strict Type Matching (treat representation-equivalent Arrow types cleanly for PyIceberg/Polars interop)
             if let Some(expected_dt) = expected_data_type(&col_policy.data_type) {
                 let compatible = field.data_type() == &expected_dt
-                    || (expected_dt == DataType::Utf8 && field.data_type() == &DataType::LargeUtf8);
+                    || (expected_dt == DataType::Utf8 && field.data_type() == &DataType::LargeUtf8)
+                    || (expected_dt == DataType::Binary
+                        && field.data_type() == &DataType::LargeBinary)
+                    || matches!(
+                        (&expected_dt, field.data_type()),
+                        (
+                            DataType::Timestamp(eu, Some(_)),
+                            DataType::Timestamp(fu, Some(_)),
+                        ) if eu == fu
+                    );
                 if !compatible {
                     errors.push(LinterError::TypeMismatch(col_policy.name.clone()));
                 }

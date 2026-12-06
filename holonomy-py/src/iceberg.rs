@@ -1,18 +1,23 @@
 use arrow::array::RecordBatchReader;
+use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::PyArrowType;
-use arrow::record_batch::RecordBatch;
 use holonomy_core::crypto::pkmt1::KeyMaterialFormat;
 use holonomy_core::crypto::pme_encrypt::{S3MultipartUploader, StorageUploader, StreamItem};
+use holonomy_core::ingestion::local_file_provider::file_uri_to_local_path;
 use holonomy_core::ingestion::s3_client::{
-    IngestionProvider, Predicate, S3Client, VendedStorageCredentials,
+    DisabledIngestionProvider, IngestionProvider, Predicate, S3Client, VendedStorageCredentials,
+    validate_http_endpoint_url,
 };
 use holonomy_core::manager::scan_orchestrator::ScanOrchestrator;
 use holonomy_core::manager::write_orchestrator::WriteOrchestrator;
 use holonomy_core::table::scan_task::{IcebergScanPlan, IcebergScanTask, IcebergTableWriteRequest};
 use pyo3::prelude::*;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_UPLOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(serde::Deserialize)]
 struct VendedCredsInput {
@@ -40,13 +45,94 @@ fn parse_vended_credentials(
             "Vended storage credentials require non-empty access_key_id and secret_access_key",
         ));
     }
+    let validated_endpoint = match parsed.endpoint {
+        Some(ep) => {
+            let trimmed = ep.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    validate_http_endpoint_url(trimmed)
+                        .map_err(pyo3::exceptions::PyValueError::new_err)?,
+                )
+            }
+        }
+        None => None,
+    };
     Ok(Some(VendedStorageCredentials {
         access_key_id: parsed.access_key_id,
         secret_access_key: parsed.secret_access_key,
         session_token: parsed.session_token.filter(|s| !s.trim().is_empty()),
-        endpoint: parsed.endpoint.filter(|s| !s.trim().is_empty()),
+        endpoint: validated_endpoint,
         region: parsed.region.filter(|s| !s.trim().is_empty()),
     }))
+}
+
+fn validate_optional_endpoint(ep: Option<String>) -> PyResult<Option<String>> {
+    match ep {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                validate_http_endpoint_url(trimmed)
+                    .map(Some)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+fn classify_iceberg_uri_is_local(uri: &str) -> PyResult<bool> {
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        return Ok(true);
+    }
+    if lower.starts_with("s3://") || lower.starts_with("s3a://") || lower.starts_with("r2://") {
+        return Ok(false);
+    }
+    Err(pyo3::exceptions::PyValueError::new_err(format!(
+        "Unsupported Iceberg storage URI scheme in '{}': expected file://, s3://, s3a://, or r2://",
+        trimmed
+    )))
+}
+
+fn validate_and_decode_local_path(uri: &str, allowed_root: Option<&Path>) -> PyResult<PathBuf> {
+    let decoded = file_uri_to_local_path(uri).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    if decoded
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Local file:// URI '{}' must not contain '..' path traversal components",
+            uri
+        )));
+    }
+    if let Some(root) = allowed_root
+        && !decoded.starts_with(root)
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Target local path '{}' escapes table_location root '{}'",
+            decoded.display(),
+            root.display()
+        )));
+    }
+    Ok(decoded)
+}
+
+struct FailClosedFallbackUploader;
+
+#[async_trait::async_trait]
+impl StorageUploader for FailClosedFallbackUploader {
+    async fn upload_stream(
+        &self,
+        _key: &str,
+        _rx: tokio::sync::mpsc::Receiver<StreamItem>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err("Ambient fallback S3 uploader disabled when vended credentials are active".into())
+    }
 }
 
 fn parse_key_material_format(format_str: Option<&str>) -> PyResult<KeyMaterialFormat> {
@@ -62,7 +148,7 @@ fn parse_key_material_format(format_str: Option<&str>) -> PyResult<KeyMaterialFo
 }
 
 struct LocalAtomicFileUploader {
-    target_path: String,
+    target_path: PathBuf,
 }
 
 #[async_trait::async_trait]
@@ -74,13 +160,19 @@ impl StorageUploader for LocalAtomicFileUploader {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use tokio::io::AsyncWriteExt;
 
-        let dest = PathBuf::from(&self.target_path);
+        let dest = &self.target_path;
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
         {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let tmp_path = PathBuf::from(format!("{}.holonomy_tmp", self.target_path));
+        let unique_id = TMP_UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = PathBuf::from(format!(
+            "{}.{}.{}.holonomy_tmp",
+            dest.display(),
+            std::process::id(),
+            unique_id
+        ));
 
         let mut file = tokio::fs::File::create(&tmp_path).await?;
         let mut completed = false;
@@ -99,6 +191,7 @@ impl StorageUploader for LocalAtomicFileUploader {
                 return Err("Local upload aborted before StreamItem::Success".into());
             }
             file.flush().await?;
+            file.sync_all().await?;
             Ok(())
         }
         .await;
@@ -109,7 +202,7 @@ impl StorageUploader for LocalAtomicFileUploader {
             return Err(err);
         }
 
-        tokio::fs::rename(&tmp_path, &dest).await?;
+        tokio::fs::rename(&tmp_path, dest).await?;
         Ok(())
     }
 }
@@ -128,7 +221,9 @@ impl StorageUploader for LocalAtomicFileUploader {
     filters_json=None,
     contract_json=None,
     assumed_role=None,
-    vended_credentials_json=None
+    vended_credentials_json=None,
+    storage_endpoint=None,
+    storage_region=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn iceberg_scan_planned(
@@ -144,6 +239,8 @@ pub fn iceberg_scan_planned(
     contract_json: Option<String>,
     assumed_role: Option<String>,
     vended_credentials_json: Option<String>,
+    storage_endpoint: Option<String>,
+    storage_region: Option<String>,
 ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
     let user_ctx_str = user_context.ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err("MissingIdentityError: user_context is required")
@@ -153,6 +250,8 @@ pub fn iceberg_scan_planned(
         pyo3::exceptions::PyValueError::new_err(format!("Invalid tasks_json: {}", e))
     })?;
     let vended_credentials = parse_vended_credentials(vended_credentials_json)?;
+    let validated_storage_endpoint = validate_optional_endpoint(storage_endpoint)?;
+    let cleaned_storage_region = storage_region.filter(|s| !s.trim().is_empty());
     let predicates: Vec<Predicate> = if let Some(json) = filters_json {
         serde_json::from_str(&json).map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("Failed to parse filters_json: {}", e))
@@ -161,29 +260,33 @@ pub fn iceberg_scan_planned(
         Vec::new()
     };
 
-    let mut all_paths: Vec<&str> = Vec::new();
+    let table_is_local = classify_iceberg_uri_is_local(&table_location)?;
+    if table_is_local {
+        validate_and_decode_local_path(&table_location, None)?;
+    }
+
     for task in &tasks {
-        all_paths.push(&task.data_file_path);
+        if classify_iceberg_uri_is_local(&task.data_file_path)? != table_is_local {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Cannot mix local file:// and remote Iceberg task paths with table_location",
+            ));
+        }
+        if table_is_local {
+            validate_and_decode_local_path(&task.data_file_path, None)?;
+        }
         for df in &task.delete_files {
-            all_paths.push(&df.path);
+            if classify_iceberg_uri_is_local(&df.path)? != table_is_local {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Cannot mix local file:// and remote delete file paths with table_location",
+                ));
+            }
+            if table_is_local {
+                validate_and_decode_local_path(&df.path, None)?;
+            }
         }
     }
 
-    let (all_local, any_local) = if all_paths.is_empty() {
-        let is_local = table_location.starts_with("file://");
-        (is_local, is_local)
-    } else {
-        (
-            all_paths.iter().all(|p| p.starts_with("file://")),
-            all_paths.iter().any(|p| p.starts_with("file://")),
-        )
-    };
-    if any_local && !all_local {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "Cannot mix local file:// and remote Iceberg task paths in a single scan",
-        ));
-    }
-    if all_local && vended_credentials.is_some() {
+    if table_is_local && vended_credentials.is_some() {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "Vended S3 credentials cannot be used with local file:// Iceberg paths",
         ));
@@ -203,19 +306,35 @@ pub fn iceberg_scan_planned(
         predicates,
     };
 
+    let has_vended = plan.vended_credentials.is_some();
+
     let result = py.detach(|| {
         rt.block_on(async {
             let user_ctx = crate::parse_user_context(&user_ctx_str, config).await?;
 
-            let fallback_storage: Arc<dyn IngestionProvider> = if all_local {
+            let fallback_storage: Arc<dyn IngestionProvider> = if table_is_local {
                 Arc::new(holonomy_core::ingestion::local_file_provider::LocalFileProvider)
+            } else if has_vended {
+                Arc::new(DisabledIngestionProvider)
             } else {
                 let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-                if !config.storage.endpoint.is_empty() {
-                    loader = loader.endpoint_url(&config.storage.endpoint);
+                if let Some(ep) = validated_storage_endpoint.as_deref().or({
+                    if config.storage.endpoint.is_empty() {
+                        None
+                    } else {
+                        Some(config.storage.endpoint.as_str())
+                    }
+                }) {
+                    loader = loader.endpoint_url(ep);
                 }
-                if !config.storage.region.is_empty() {
-                    loader = loader.region(aws_config::Region::new(config.storage.region.clone()));
+                if let Some(reg) = cleaned_storage_region.as_deref().or({
+                    if config.storage.region.is_empty() {
+                        None
+                    } else {
+                        Some(config.storage.region.as_str())
+                    }
+                }) {
+                    loader = loader.region(aws_config::Region::new(reg.to_string()));
                 }
                 let aws_config = loader.load().await;
                 Arc::new(S3Client::new(Some(aws_config)))
@@ -249,10 +368,11 @@ pub fn iceberg_scan_planned(
 }
 
 /// Validates, embeds `PARQUET:field_id` metadata, encrypts, and uploads a single Parquet data
-/// file for an Apache Iceberg table commit, returning serialized `WrittenTableDataFile` JSON.
+/// file from a streaming `RecordBatchReader` for an Apache Iceberg table commit,
+/// returning serialized `WrittenTableDataFile` JSON.
 #[pyfunction]
 #[pyo3(signature = (
-    batch,
+    batch_reader,
     table_identifier,
     table_location,
     target_file_uri,
@@ -262,12 +382,14 @@ pub fn iceberg_scan_planned(
     contract_json=None,
     key_material_format=None,
     master_key_id=None,
-    vended_credentials_json=None
+    vended_credentials_json=None,
+    storage_endpoint=None,
+    storage_region=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn iceberg_write_data_file(
     py: Python<'_>,
-    batch: PyArrowType<RecordBatch>,
+    batch_reader: PyArrowType<ArrowArrayStreamReader>,
     table_identifier: String,
     table_location: String,
     target_file_uri: String,
@@ -278,6 +400,8 @@ pub fn iceberg_write_data_file(
     key_material_format: Option<String>,
     master_key_id: Option<String>,
     vended_credentials_json: Option<String>,
+    storage_endpoint: Option<String>,
+    storage_region: Option<String>,
 ) -> PyResult<String> {
     let user_ctx_str = user_context.ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err("MissingIdentityError: user_context is required")
@@ -288,9 +412,28 @@ pub fn iceberg_write_data_file(
         })?;
     let key_format = parse_key_material_format(key_material_format.as_deref())?;
     let vended_credentials = parse_vended_credentials(vended_credentials_json)?;
+    let validated_storage_endpoint = validate_optional_endpoint(storage_endpoint)?;
+    let cleaned_storage_region = storage_region.filter(|s| !s.trim().is_empty());
 
-    let is_local = target_file_uri.starts_with("file://");
-    if is_local && vended_credentials.is_some() {
+    let table_is_local = classify_iceberg_uri_is_local(&table_location)?;
+    let target_is_local = classify_iceberg_uri_is_local(&target_file_uri)?;
+    if table_is_local != target_is_local {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "target_file_uri scheme does not match table_location local/remote scheme",
+        ));
+    }
+
+    let decoded_local_target = if target_is_local {
+        let root_path = validate_and_decode_local_path(&table_location, None)?;
+        Some(validate_and_decode_local_path(
+            &target_file_uri,
+            Some(&root_path),
+        )?)
+    } else {
+        None
+    };
+
+    if target_is_local && vended_credentials.is_some() {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "Vended S3 credentials cannot be used with local file:// target_file_uri",
         ));
@@ -313,25 +456,33 @@ pub fn iceberg_write_data_file(
 
     let rt = crate::get_runtime();
     let state = crate::get_engine_state().map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-    let batch_inner = batch.0;
+    let reader_inner: Box<dyn RecordBatchReader + Send> = Box::new(batch_reader.0);
+    let has_vended = vended_credentials.is_some();
 
     let result = py.detach(|| {
         rt.block_on(async move {
-            let uploader: Arc<dyn StorageUploader> = if is_local {
+            let uploader: Arc<dyn StorageUploader> = if let Some(local_path) = decoded_local_target
+            {
                 Arc::new(LocalAtomicFileUploader {
-                    target_path: target_file_uri.trim_start_matches("file://").to_string(),
+                    target_path: local_path,
                 })
+            } else if has_vended {
+                Arc::new(FailClosedFallbackUploader)
             } else {
-                let storage_endpoint = if config.storage.endpoint.is_empty() {
-                    None
-                } else {
-                    Some(config.storage.endpoint.clone())
-                };
-                let storage_region = if config.storage.region.is_empty() {
-                    None
-                } else {
-                    Some(config.storage.region.clone())
-                };
+                let storage_endpoint = validated_storage_endpoint.or_else(|| {
+                    if config.storage.endpoint.is_empty() {
+                        None
+                    } else {
+                        Some(config.storage.endpoint.clone())
+                    }
+                });
+                let storage_region = cleaned_storage_region.or_else(|| {
+                    if config.storage.region.is_empty() {
+                        None
+                    } else {
+                        Some(config.storage.region.clone())
+                    }
+                });
                 let (bucket, _key, endpoint) =
                     crate::parse_target(&target_file_uri, storage_endpoint);
                 Arc::new(
@@ -358,8 +509,8 @@ pub fn iceberg_write_data_file(
             };
 
             let written = orchestrator
-                .write_table_data_file(
-                    &batch_inner,
+                .write_table_data_file_stream(
+                    reader_inner,
                     &request,
                     purpose.as_deref(),
                     &user_ctx_str,

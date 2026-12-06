@@ -299,7 +299,10 @@ fn parse_positional_delete_parquet(
                 continue;
             }
             let row_file_path = string_value_at(path_col.as_ref(), row_idx)?;
-            if row_file_path == target_data_file_path {
+            if crate::ingestion::local_file_provider::data_file_paths_match(
+                row_file_path,
+                target_data_file_path,
+            ) {
                 let pos_val = pos_arr.value(row_idx);
                 if pos_val < 0 {
                     return Err(TableError::DeleteLoadFailed(format!(
