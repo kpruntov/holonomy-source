@@ -49,3 +49,4 @@ pub mod linter;
 pub mod manager;
 pub mod policy;
 pub mod schema;
+pub mod table;

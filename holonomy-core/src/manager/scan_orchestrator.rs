@@ -1705,16 +1705,539 @@ impl ScanOrchestrator {
 
 
         Ok(Box::new(ScanIterator {
-
             receiver: rx,
-
-
-
             schema,
-
         }))
-
     }
 
+    /// Executes a catalog-planned Merge-on-Read Apache Iceberg table scan across one or more
+    /// `IcebergScanTask`s, applying field-ID mapping, positional/DV/equality deletes post-decryption,
+    /// RLS row filters, sampling caps, and column masking.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scan_iceberg_table(
+        &self,
+        plan: crate::table::scan_task::IcebergScanPlan,
+        purpose: Option<&str>,
+        user_ctx: &crate::auth::jwt_validator::UserContext,
+        explicit_contract_json: Option<&str>,
+        assumed_role: Option<&str>,
+        fail_closed_mode: Option<crate::manager::governance_manager::FailClosedMode>,
+    ) -> Result<Box<dyn RecordBatchReader + Send>, String> {
+        use crate::audit::ring_buffer::{Action, AuditEvent};
+        use crate::ingestion::s3_client::{IngestionProvider, Predicate, S3AsyncFileReader, S3Client};
+        use crate::manager::governance_manager::GovernanceManager;
+        use crate::table::field_mapping::{align_batch_to_table_schema, resolve_field_id_mapping};
+        use crate::table::mor_deletes::{filter_batch_mor_deletes, load_mor_delete_state};
+        use chrono::Utc;
+        use futures::stream::StreamExt;
+        use parquet::arrow::ProjectionMask;
+        use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+        use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+
+        let user_hash = user_ctx.identity();
+        let valid_purpose = match purpose {
+            Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+            _ => return Err("Missing purpose".to_string()),
+        };
+
+        let storage: Arc<dyn IngestionProvider> = if let Some(ref vended) = plan.vended_credentials {
+            Arc::new(S3Client::from_vended_credentials(vended))
+        } else {
+            self._s3_client.clone()
+        };
+
+        let (merged_policy, _encryption_mode) = self
+            ._policy_manager
+            .resolve_table_scoped_policy(&plan.table_location, Some(&plan.table_identifier))
+            .map_err(|e| e.to_string())?;
+
+        let resolved_contract_json = if let Some(explicit) = explicit_contract_json {
+            Some(explicit.to_string())
+        } else {
+            self._governance_manager
+                .resolve_table_contract(&plan.table_identifier, Some(&plan.table_location))
+        };
+
+        let mut contract_tags_by_col: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        if let Some(ref json) = resolved_contract_json {
+            let validator =
+                crate::linter::validator::Validator::from_json(json).map_err(|e| e.to_string())?;
+            for col in validator.contract.columns {
+                if let Some(tags) = col.tags {
+                    contract_tags_by_col.insert(col.name, tags);
+                }
+            }
+        }
+
+        let mut policy_predicates: Vec<Predicate> = Vec::new();
+        let mut hidden_rls_cols: Vec<String> = Vec::new();
+        let mut sampling_cap: Option<u64> = None;
+
+        if let Ok(active_role) = GovernanceManager::resolve_active_role(
+            user_ctx,
+            &merged_policy,
+            assumed_role,
+            Some(&valid_purpose),
+        ) && let Some(role_policy) = merged_policy.principals.get(active_role)
+        {
+            sampling_cap = role_policy.sampling_cap;
+
+            for filter_str in &role_policy.global_row_filters {
+                if let Some(pred) = Predicate::parse_filter(filter_str) {
+                    let col = pred.column().to_string();
+                    if plan.table_schema.field_with_name(&col).is_err() {
+                        return Err(format!(
+                            "Access Denied: Global row filter references missing column '{}'",
+                            col
+                        ));
+                    }
+                    policy_predicates.push(pred);
+                    if !hidden_rls_cols.contains(&col) {
+                        hidden_rls_cols.push(col);
+                    }
+                }
+            }
+
+            for filter_str in &role_policy.selective_row_filters {
+                if let Some(pred) = Predicate::parse_filter(filter_str) {
+                    let col = pred.column().to_string();
+                    if plan.table_schema.field_with_name(&col).is_ok() {
+                        policy_predicates.push(pred);
+                        if !hidden_rls_cols.contains(&col) {
+                            hidden_rls_cols.push(col);
+                        }
+                    }
+                }
+            }
+        }
+
+        let requested_cols: Vec<String> = if let Some(ref cols) = plan.projected_columns {
+            for col in cols {
+                if plan.table_schema.field_with_name(col).is_err() {
+                    return Err(format!(
+                        "Requested column '{}' does not exist in table schema",
+                        col
+                    ));
+                }
+            }
+            cols.clone()
+        } else {
+            plan.table_schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect()
+        };
+
+        let output_fields: Vec<arrow::datatypes::Field> = requested_cols
+            .iter()
+            .filter_map(|col| {
+                plan.table_schema
+                    .field_with_name(col)
+                    .ok()
+                    .map(|f| f.clone().with_nullable(true))
+            })
+            .collect();
+        let output_schema = Arc::new(arrow::datatypes::Schema::new_with_metadata(
+            output_fields,
+            plan.table_schema.metadata().clone(),
+        ));
+
+        let decryption_props = self
+            ._crypto_manager
+            .get_decryption_properties(None, Some(user_hash.to_string()))
+            .map_err(|e| e.to_string())?;
+
+        let mut combined_predicates = plan.predicates.clone();
+        combined_predicates.extend(policy_predicates.clone());
+
+        let event = AuditEvent {
+            timestamp: Utc::now(),
+            user_hash: user_hash.clone(),
+            file_signature: format!("iceberg://{} ({})", plan.table_identifier, plan.table_location),
+            accessed_columns: Some(requested_cols.clone()),
+            business_purpose: valid_purpose.clone(),
+            action: Action::Read,
+        };
+        self._audit_buffer.push(event);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, ArrowError>>(10);
+
+        let crypto_manager = self._crypto_manager.clone();
+        let gov_manager = self._governance_manager.clone();
+        let user_ctx_clone = user_ctx.clone();
+        let assumed_role_clone = assumed_role.map(str::to_string);
+        let output_schema_clone = output_schema.clone();
+        let table_schema = plan.table_schema.clone();
+        let tasks = plan.tasks;
+
+        tokio::spawn(async move {
+            let mut emitted_rows: u64 = 0;
+
+            'task_loop: for task in tasks {
+                if let Some(cap) = sampling_cap
+                    && emitted_rows >= cap
+                {
+                    break 'task_loop;
+                }
+
+                let mut meta_reader = S3AsyncFileReader::new(
+                    storage.clone(),
+                    task.data_file_path.clone(),
+                    Some(decryption_props.clone()),
+                );
+                let options = ArrowReaderOptions::new()
+                    .with_file_decryption_properties(decryption_props.clone());
+
+                let reader_metadata =
+                    match ArrowReaderMetadata::load_async(&mut meta_reader, options).await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let _ = tx.send(Err(ArrowError::ExternalError(e.to_string().into()))).await;
+                            break 'task_loop;
+                        }
+                    };
+
+                let parquet_meta = reader_metadata.metadata().clone();
+                let file_arrow_schema = reader_metadata.schema().clone();
+                let mapping = resolve_field_id_mapping(
+                    table_schema.as_ref(),
+                    &parquet_meta,
+                    file_arrow_schema.as_ref(),
+                );
+
+                let mor_state = match load_mor_delete_state(
+                    &task,
+                    table_schema.as_ref(),
+                    &storage,
+                    &crypto_manager,
+                    Some(&user_hash),
+                )
+                .await
+                {
+                    Ok(state) => state,
+                    Err(e) => {
+                        let _ = tx.send(Err(ArrowError::ExternalError(e.to_string().into()))).await;
+                        break 'task_loop;
+                    }
+                };
+
+                let mut working_cols = requested_cols.clone();
+                for col in &hidden_rls_cols {
+                    if !working_cols.contains(col) {
+                        working_cols.push(col.clone());
+                    }
+                }
+                for col in mor_state.required_equality_column_names() {
+                    if !working_cols.contains(&col) {
+                        working_cols.push(col);
+                    }
+                }
+
+                let working_fields: Vec<arrow::datatypes::Field> = working_cols
+                    .iter()
+                    .filter_map(|col| table_schema.field_with_name(col).ok().cloned())
+                    .collect();
+                let working_schema = Arc::new(arrow::datatypes::Schema::new_with_metadata(
+                    working_fields,
+                    table_schema.metadata().clone(),
+                ));
+
+                let mut projected_leaf_indices = Vec::new();
+                let mut projected_phys_names = Vec::new();
+                for col_name in &working_cols {
+                    if let Some(entry) = mapping.entry_by_target_name(col_name)
+                        && let Some(ref phys_name) = entry.physical_column_name
+                    {
+                        if !projected_phys_names.contains(phys_name) {
+                            projected_phys_names.push(phys_name.clone());
+                        }
+                        for (leaf_idx, col_descr) in
+                            reader_metadata.parquet_schema().columns().iter().enumerate()
+                        {
+                            if col_descr.path().parts().first() == Some(phys_name)
+                                && !projected_leaf_indices.contains(&leaf_idx)
+                            {
+                                projected_leaf_indices.push(leaf_idx);
+                            }
+                        }
+                    }
+                }
+
+                let physical_predicates: Vec<Predicate> = combined_predicates
+                    .iter()
+                    .filter_map(|pred| {
+                        mapping
+                            .entry_by_target_name(pred.column())
+                            .and_then(|e| e.physical_column_name.clone())
+                            .map(|phys_col| pred.with_column(phys_col))
+                    })
+                    .collect();
+
+                let valid_row_groups = if !physical_predicates.is_empty()
+                    && let Some(probe_col) = projected_phys_names
+                        .first()
+                        .map(String::as_str)
+                        .or_else(|| {
+                            file_arrow_schema
+                                .fields()
+                                .first()
+                                .map(|f| f.name().as_str())
+                        }) {
+                    S3Client::get_pruned_row_groups(
+                        &parquet_meta,
+                        probe_col,
+                        &physical_predicates,
+                    )
+                } else {
+                    (0..parquet_meta.num_row_groups()).collect()
+                };
+
+                let mut rg_start_offsets = Vec::with_capacity(parquet_meta.num_row_groups());
+                let mut running_offset = 0u64;
+                for rg in parquet_meta.row_groups() {
+                    rg_start_offsets.push(running_offset);
+                    running_offset += rg.num_rows() as u64;
+                }
+
+                let physical_encryption_map = mapping.physical_encryption_map();
+                let mut column_tags_map: std::collections::HashMap<String, Vec<String>> =
+                    std::collections::HashMap::new();
+                for col_name in &requested_cols {
+                    let mut tags = contract_tags_by_col
+                        .get(col_name)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(kv_meta) = parquet_meta.file_metadata().key_value_metadata() {
+                        let target_tag_key = format!("holonomy.tags.{}", col_name);
+                        let phys_tag_key = mapping
+                            .entry_by_target_name(col_name)
+                            .and_then(|e| e.physical_column_name.as_ref())
+                            .map(|phys| format!("holonomy.tags.{}", phys));
+
+                        for kv in kv_meta {
+                            let key_matches = kv.key == target_tag_key
+                                || phys_tag_key.as_deref() == Some(kv.key.as_str());
+                            if key_matches && let Some(val) = &kv.value {
+                                for tag in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                    if !tags.iter().any(|t| t == tag) {
+                                        tags.push(tag.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    column_tags_map.insert(col_name.clone(), tags);
+                }
+
+                for rg_idx in valid_row_groups {
+                    if let Some(cap) = sampling_cap
+                        && emitted_rows >= cap
+                    {
+                        break 'task_loop;
+                    }
+
+                    let rg_reader = S3AsyncFileReader::new(
+                        storage.clone(),
+                        task.data_file_path.clone(),
+                        Some(decryption_props.clone()),
+                    );
+                    let mask = ProjectionMask::leaves(
+                        reader_metadata.parquet_schema(),
+                        projected_leaf_indices.clone(),
+                    );
+                    let mut stream = match ParquetRecordBatchStreamBuilder::new_with_metadata(
+                        rg_reader,
+                        reader_metadata.clone(),
+                    )
+                    .with_projection(mask)
+                    .with_row_groups(vec![rg_idx])
+                    .build()
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx
+                                .send(Err(ArrowError::ExternalError(e.to_string().into())))
+                                .await;
+                            break 'task_loop;
+                        }
+                    };
+
+                    let mut row_pos = rg_start_offsets[rg_idx];
+
+                    while let Some(batch_res) = stream.next().await {
+                        let raw_batch = match batch_res {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = tx.send(Err(e.into())).await;
+                                break 'task_loop;
+                            }
+                        };
+
+                        let batch_start_row_pos = row_pos;
+                        row_pos += raw_batch.num_rows() as u64;
+
+                        let aligned = match align_batch_to_table_schema(
+                            &raw_batch,
+                            &working_schema,
+                            &mapping,
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = tx
+                                    .send(Err(ArrowError::ExternalError(e.to_string().into())))
+                                    .await;
+                                break 'task_loop;
+                            }
+                        };
+
+                        let mut current_batch = match filter_batch_mor_deletes(
+                            &aligned,
+                            batch_start_row_pos,
+                            &mor_state,
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = tx
+                                    .send(Err(ArrowError::ExternalError(e.to_string().into())))
+                                    .await;
+                                break 'task_loop;
+                            }
+                        };
+
+                        if current_batch.num_rows() == 0 {
+                            continue;
+                        }
+
+                        for pred in &policy_predicates {
+                            if let Some(col_array) = current_batch.column_by_name(pred.column()) {
+                                match crate::governance::simd_ops::GovernanceEngine::evaluate_filter(
+                                    col_array, pred,
+                                ) {
+                                    Ok(row_mask) => {
+                                        match arrow::compute::filter_record_batch(
+                                            &current_batch,
+                                            &row_mask,
+                                        ) {
+                                            Ok(filtered) => current_batch = filtered,
+                                            Err(e) => {
+                                                let _ = tx
+                                                    .send(Err(ArrowError::ComputeError(
+                                                        e.to_string(),
+                                                    )))
+                                                    .await;
+                                                break 'task_loop;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = tx
+                                            .send(Err(ArrowError::ComputeError(e.to_string())))
+                                            .await;
+                                        break 'task_loop;
+                                    }
+                                }
+                            }
+                        }
+
+                        if current_batch.num_rows() == 0 {
+                            continue;
+                        }
+
+                        if let Some(cap) = sampling_cap {
+                            if emitted_rows >= cap {
+                                break 'task_loop;
+                            }
+                            let remaining = (cap - emitted_rows) as usize;
+                            if current_batch.num_rows() > remaining {
+                                current_batch = current_batch.slice(0, remaining);
+                            }
+                            emitted_rows += current_batch.num_rows() as u64;
+                        }
+
+                        let mut final_arrays: Vec<Arc<dyn arrow::array::Array>> =
+                            Vec::with_capacity(requested_cols.len());
+                        for col_name in &requested_cols {
+                            let col_arr = current_batch
+                                .column_by_name(col_name)
+                                .cloned()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "Column '{}' missing after table schema alignment",
+                                        col_name
+                                    )
+                                });
+                            let col_arr = match col_arr {
+                                Ok(arr) => arr,
+                                Err(msg) => {
+                                    let _ = tx
+                                        .send(Err(ArrowError::ExternalError(msg.into())))
+                                        .await;
+                                    break 'task_loop;
+                                }
+                            };
+
+                            let physically_present = mapping
+                                .entry_by_target_name(col_name)
+                                .is_some_and(|e| e.physical_column_index.is_some());
+
+                            if !physically_present {
+                                // Synthesized all-null evolved column: contains no physical plaintext values.
+                                final_arrays.push(col_arr);
+                                continue;
+                            }
+
+                            let is_physically_encrypted = physical_encryption_map
+                                .get(col_name)
+                                .copied()
+                                .unwrap_or(false);
+                            let empty_tags = Vec::new();
+                            let tags = column_tags_map.get(col_name).unwrap_or(&empty_tags);
+
+                            match gov_manager.apply_rls(
+                                col_arr,
+                                &user_ctx_clone,
+                                &merged_policy,
+                                col_name,
+                                assumed_role_clone.as_deref(),
+                                Some(&valid_purpose),
+                                fail_closed_mode,
+                                is_physically_encrypted,
+                                tags,
+                            ) {
+                                Ok(masked_arr) => final_arrays.push(masked_arr),
+                                Err(e) => {
+                                    let _ = tx
+                                        .send(Err(ArrowError::ExternalError(
+                                            e.to_string().into(),
+                                        )))
+                                        .await;
+                                    break 'task_loop;
+                                }
+                            }
+                        }
+
+                        match RecordBatch::try_new(output_schema_clone.clone(), final_arrays) {
+                            Ok(final_batch) => {
+                                if tx.send(Ok(final_batch)).await.is_err() {
+                                    break 'task_loop;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                break 'task_loop;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Box::new(ScanIterator {
+            receiver: rx,
+            schema: output_schema,
+        }))
+    }
 }
 

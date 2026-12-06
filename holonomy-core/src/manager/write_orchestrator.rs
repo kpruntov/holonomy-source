@@ -7,16 +7,18 @@
 // @trace TASK-122
 
 use crate::audit::ring_buffer::{Action, AuditEvent, AuditRingBuffer};
-use crate::crypto::pme_encrypt::StreamItem;
-use crate::crypto::pme_encrypt::{PmeEncryptor, StorageUploader};
-use crate::linter::validator::{LinterError, Validator};
+use crate::crypto::pme_encrypt::{PmeEncryptor, S3MultipartUploader, StorageUploader, StreamItem};
+use crate::linter::validator::{DataContract, LinterError, Validator};
 use crate::manager::crypto_manager::CryptoManager;
 use crate::manager::governance_manager::GovernanceManager;
-use crate::manager::policy_manager::PolicyManager;
+use crate::manager::policy_manager::{PolicyManager, TableEncryptionMode};
+use crate::table::field_mapping::embed_batch_field_ids;
+use crate::table::scan_task::{IcebergTableWriteRequest, WrittenTableDataFile};
 use arrow::record_batch::RecordBatch;
 use chrono::Utc;
 use parquet::arrow::ArrowWriter;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 // @trace TASK-039
@@ -25,11 +27,14 @@ struct ChannelWriter {
     chunk_size: usize,
     tx: tokio::sync::mpsc::Sender<StreamItem>,
     has_failed: bool,
+    bytes_written: Arc<AtomicU64>,
 }
 
 impl std::io::Write for ChannelWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.buffer.extend_from_slice(buf);
+        self.bytes_written
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
         while self.buffer.len() >= self.chunk_size {
             let remaining = self.buffer.split_off(self.chunk_size);
             let chunk = std::mem::replace(&mut self.buffer, remaining);
@@ -230,18 +235,7 @@ impl WriteOrchestrator {
         let mut props_builder = encryptor.get_writer_properties_builder();
 
         // Extract semantic tags from DataContract and inject into KeyValue metadata
-        let mut kv_metadata = Vec::new();
-        for col in &validator.contract.columns {
-            if let Some(tags) = &col.tags
-                && !tags.is_empty()
-            {
-                let tags_str = tags.join(",");
-                kv_metadata.push(parquet::file::metadata::KeyValue::new(
-                    format!("holonomy.tags.{}", col.name),
-                    tags_str,
-                ));
-            }
-        }
+        let kv_metadata = Self::build_tags_kv_metadata(&validator.contract);
 
         if !kv_metadata.is_empty() {
             props_builder = props_builder.set_key_value_metadata(Some(kv_metadata));
@@ -253,6 +247,8 @@ impl WriteOrchestrator {
         // @trace TASK-039
         let (tx, rx) = tokio::sync::mpsc::channel(10);
         let chunk_size = 5 * 1024 * 1024; // 5MB minimum for S3 multipart
+        let bytes_written = Arc::new(AtomicU64::new(0));
+        let bytes_written_clone = bytes_written.clone();
 
         let batch_clone = batch.clone();
         let schema_clone = batch.schema();
@@ -264,6 +260,7 @@ impl WriteOrchestrator {
                 chunk_size,
                 tx: tx_clone.clone(),
                 has_failed: false,
+                bytes_written: bytes_written_clone,
             };
 
             let mut writer = ArrowWriter::try_new(writer_sink, schema_clone, Some(props))
@@ -307,6 +304,221 @@ impl WriteOrchestrator {
         upload_res.map_err(|e| WriteError::UploadFailed(format!("{:#?}", e)))?;
 
         Ok(())
+    }
+
+    fn build_tags_kv_metadata(contract: &DataContract) -> Vec<parquet::file::metadata::KeyValue> {
+        let mut kv_metadata = Vec::new();
+        for col in &contract.columns {
+            if let Some(tags) = &col.tags
+                && !tags.is_empty()
+            {
+                let tags_str = tags.join(",");
+                kv_metadata.push(parquet::file::metadata::KeyValue::new(
+                    format!("holonomy.tags.{}", col.name),
+                    tags_str,
+                ));
+            }
+        }
+        kv_metadata
+    }
+
+    fn parse_bucket_and_key(uri: &str) -> Result<(String, String), WriteError> {
+        let trimmed = uri.trim();
+        let without_scheme = trimmed
+            .strip_prefix("s3://")
+            .or_else(|| trimmed.strip_prefix("r2://"))
+            .ok_or_else(|| {
+                WriteError::UploadFailed(format!(
+                    "Expected s3:// or r2:// URI for vended upload, got '{}'",
+                    trimmed
+                ))
+            })?;
+        let slash_idx = without_scheme.find('/').ok_or_else(|| {
+            WriteError::UploadFailed(format!("Missing object key in URI '{}'", trimmed))
+        })?;
+        let bucket = without_scheme[..slash_idx].to_string();
+        let key = without_scheme[slash_idx + 1..].to_string();
+        if bucket.is_empty() || key.is_empty() {
+            return Err(WriteError::UploadFailed(format!(
+                "Invalid bucket/key in URI '{}'",
+                trimmed
+            )));
+        }
+        Ok((bucket, key))
+    }
+
+    /// Validates `batch` against the table's contract, embeds `PARQUET:field_id` metadata,
+    /// applies fail-closed table-scoped PME encryption (`PKMT1` or Holonomy format),
+    /// and uploads a single Iceberg data file for atomic catalog snapshot commitment.
+    pub async fn write_table_data_file(
+        &self,
+        batch: &RecordBatch,
+        request: &IcebergTableWriteRequest,
+        purpose: Option<&str>,
+        user_hash: &str,
+        explicit_contract_json: Option<&str>,
+    ) -> Result<WrittenTableDataFile, WriteError> {
+        let valid_purpose = match purpose {
+            Some(p) if !p.trim().is_empty() => p.trim(),
+            _ => return Err(WriteError::MissingPurpose),
+        };
+
+        let contract_str = if let Some(canonical) = self
+            .governance_manager
+            .resolve_table_contract(&request.table_identifier, Some(&request.table_location))
+        {
+            canonical
+        } else if let Ok(local_file) = std::fs::read_to_string(".holonomy_contract.json") {
+            local_file
+        } else if let Some(explicit) = explicit_contract_json {
+            explicit.to_string()
+        } else {
+            return Err(WriteError::MissingContract);
+        };
+
+        let validator = Validator::from_json(&contract_str)
+            .map_err(|e| WriteError::InvalidContract(format!("Invalid contract: {}", e)))?;
+
+        let lint_errors = validator.validate(batch);
+        if !lint_errors.is_empty() {
+            return Err(WriteError::LintFailed(lint_errors));
+        }
+
+        let (merged_policy, encryption_mode) = self
+            .policy_manager
+            .resolve_table_scoped_policy(&request.table_location, Some(&request.table_identifier))
+            .map_err(|e| {
+                WriteError::EncryptionFailed(format!("Policy resolution failed: {}", e))
+            })?;
+
+        let annotated_batch = embed_batch_field_ids(batch, &request.field_id_map)
+            .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+
+        let columns_to_encrypt = self
+            .policy_manager
+            .resolve_columns_to_encrypt(&validator.contract, &merged_policy);
+
+        let should_encrypt =
+            !columns_to_encrypt.is_empty() || encryption_mode == TableEncryptionMode::Required;
+
+        let mut props_builder = if should_encrypt {
+            let footer_dek = PmeEncryptor::generate_or_get_dek(
+                &self.crypto_manager,
+                validator.contract.name.as_str(),
+                valid_purpose,
+                "__footer__",
+                user_hash,
+            )
+            .await
+            .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
+
+            let mut column_deks = std::collections::HashMap::new();
+            let mut wrapped_column_deks = std::collections::HashMap::new();
+            for col in &columns_to_encrypt {
+                let col_dek = PmeEncryptor::generate_or_get_dek(
+                    &self.crypto_manager,
+                    validator.contract.name.as_str(),
+                    valid_purpose,
+                    col,
+                    user_hash,
+                )
+                .await
+                .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
+                column_deks.insert(col.clone(), col_dek.plaintext);
+                wrapped_column_deks.insert(col.clone(), col_dek.wrapped);
+            }
+
+            let mut encryptor = PmeEncryptor::new(
+                validator.contract.name.clone(),
+                footer_dek.plaintext,
+                footer_dek.wrapped,
+                column_deks,
+                wrapped_column_deks,
+            );
+            if request.key_material_format == crate::crypto::pkmt1::KeyMaterialFormat::Pkmt1 {
+                encryptor = encryptor.with_pkmt1_master_key_id(
+                    request.master_key_id.as_deref().unwrap_or("default"),
+                );
+            }
+            encryptor.get_writer_properties_builder()
+        } else {
+            parquet::file::properties::WriterProperties::builder()
+                .set_writer_version(parquet::file::properties::WriterVersion::PARQUET_2_0)
+        };
+
+        let kv_metadata = Self::build_tags_kv_metadata(&validator.contract);
+        if !kv_metadata.is_empty() {
+            props_builder = props_builder.set_key_value_metadata(Some(kv_metadata));
+        }
+        let props = props_builder.build();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(10);
+        let chunk_size = 5 * 1024 * 1024;
+        let bytes_written = Arc::new(AtomicU64::new(0));
+        let bytes_written_clone = bytes_written.clone();
+
+        let batch_clone = annotated_batch.clone();
+        let schema_clone = annotated_batch.schema();
+        let record_count = annotated_batch.num_rows() as u64;
+
+        let tx_clone = tx.clone();
+        let write_task = tokio::task::spawn_blocking(move || {
+            let writer_sink = ChannelWriter {
+                buffer: Vec::with_capacity(chunk_size),
+                chunk_size,
+                tx: tx_clone.clone(),
+                has_failed: false,
+                bytes_written: bytes_written_clone,
+            };
+
+            let mut writer = ArrowWriter::try_new(writer_sink, schema_clone, Some(props))
+                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+            writer
+                .write(&batch_clone)
+                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+            writer
+                .close()
+                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+
+            let _ = tx_clone.blocking_send(StreamItem::Success);
+            Ok::<(), WriteError>(())
+        });
+
+        let event = AuditEvent {
+            timestamp: Utc::now(),
+            user_hash: user_hash.to_string(),
+            file_signature: request.target_file_uri.clone(),
+            accessed_columns: None,
+            business_purpose: valid_purpose.to_string(),
+            action: Action::Write,
+        };
+        self.audit_buffer.push(event);
+
+        drop(tx);
+
+        let upload_res = if let Some(vended) = &request.vended_credentials {
+            let (bucket, key) = Self::parse_bucket_and_key(&request.target_file_uri)?;
+            let vended_uploader =
+                S3MultipartUploader::new_with_vended_credentials(bucket, vended, Some(chunk_size));
+            vended_uploader.upload_stream(&key, rx).await
+        } else {
+            self.uploader
+                .upload_stream(&request.target_file_uri, rx)
+                .await
+        };
+
+        let write_res = write_task
+            .await
+            .map_err(|_| WriteError::SerializationError("Task panicked".to_string()))?;
+        write_res?;
+        upload_res.map_err(|e| WriteError::UploadFailed(format!("{:#?}", e)))?;
+
+        Ok(WrittenTableDataFile {
+            file_uri: request.target_file_uri.clone(),
+            record_count,
+            file_size_in_bytes: bytes_written.load(Ordering::Relaxed),
+            encrypted_columns: columns_to_encrypt,
+        })
     }
 
     pub async fn flush_partition(&self, partition_root: &str) -> Result<(), WriteError> {

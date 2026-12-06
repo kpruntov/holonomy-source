@@ -529,6 +529,27 @@ impl Predicate {
         }
     }
 
+    pub fn with_column(&self, new_column: String) -> Self {
+        match self {
+            Predicate::Eq { value, .. } => Predicate::Eq {
+                column: new_column,
+                value: value.clone(),
+            },
+            Predicate::Neq { value, .. } => Predicate::Neq {
+                column: new_column,
+                value: value.clone(),
+            },
+            Predicate::Gt { value, .. } => Predicate::Gt {
+                column: new_column,
+                value: value.clone(),
+            },
+            Predicate::Lt { value, .. } => Predicate::Lt {
+                column: new_column,
+                value: value.clone(),
+            },
+        }
+    }
+
     pub fn evaluate_statistics(&self, stats: &Statistics) -> bool {
         match (self, stats) {
             (Predicate::Neq { .. }, _) => true, // Conservatively keep row group for Neq
