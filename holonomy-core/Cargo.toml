@@ -2,7 +2,7 @@
 # @trace TASK-091
 [package]
 name = "holonomy-core"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 
 [dependencies]
