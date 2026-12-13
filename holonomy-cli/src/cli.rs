@@ -318,9 +318,7 @@ where
                     (arr, false)
                 }
                 None => {
-                    use rand_core::{OsRng, RngCore};
-                    let mut arr = [0u8; 32];
-                    OsRng.fill_bytes(&mut arr);
+                    let arr: [u8; 32] = rand::random();
                     (arr, true)
                 }
             };

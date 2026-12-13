@@ -19,10 +19,8 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64
-            manylinux: auto
           - os: ubuntu-24.04-arm
             target: aarch64
-            manylinux: auto
           - os: macos-latest
             target: x86_64
           - os: macos-latest
@@ -45,7 +43,6 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: auto
           args: --release --out dist
-          manylinux: ${{ matrix.manylinux || 'auto' }}
           manifest-path: holonomy-py/Cargo.toml
           working-directory: holonomy-py
 

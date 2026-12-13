@@ -18,7 +18,6 @@ use holonomy_core::table::scan_task::IcebergTableWriteRequest;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::file::column_crypto_metadata::ColumnCryptoMetaData;
 use parquet::file::metadata::ParquetMetaDataReader;
-use rand_core::OsRng;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -155,8 +154,7 @@ async fn test_table_write_embeds_field_ids_pkmt1_and_aborts_invalid_batches() {
     let table_location = "s3://lake/warehouse/analytics/orders";
     let target_file_uri = "s3://lake/warehouse/analytics/orders/data/part-00001.parquet";
 
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let required_env = sign_policy(
         &signing_key,
         json!({

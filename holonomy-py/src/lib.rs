@@ -365,10 +365,8 @@ fn build_engine_state(
         Option<String>,
     ) = if bucket == "mock" || bucket == "local" {
         use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
 
-        let mut csprng = OsRng;
-        let signing_key = SigningKey::generate(&mut csprng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let private_key = signing_key.to_bytes();
         let public_key_hex = holonomy_core::policy::signer::get_public_key_hex(&private_key);
 
