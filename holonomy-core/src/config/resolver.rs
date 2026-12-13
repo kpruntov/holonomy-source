@@ -66,7 +66,7 @@ pub struct ResolvedStorageConfig {
 }
 
 // @trace TASK-133
-#[derive(Debug, Clone, Zeroize, Default)]
+#[derive(Clone, Zeroize, Default)]
 pub struct ResolvedAuthConfig {
     pub provider: String,
     pub jwks_url: String,
@@ -74,6 +74,30 @@ pub struct ResolvedAuthConfig {
     pub issuer: String,
     pub client_id: String,
     pub credential_file: Option<String>,
+    pub client_secret: Option<String>,
+    pub scope: Option<String>,
+}
+
+impl fmt::Debug for ResolvedAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedAuthConfig")
+            .field("provider", &self.provider)
+            .field("jwks_url", &self.jwks_url)
+            .field("audience", &self.audience)
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("credential_file", &self.credential_file)
+            .field(
+                "client_secret",
+                &if self.client_secret.is_some() {
+                    "<REDACTED>"
+                } else {
+                    "None"
+                },
+            )
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 #[derive(Clone, Zeroize, Default)]
@@ -192,6 +216,12 @@ fn merge_config(base: &mut Configuration, over: Configuration) {
         }
         if a.credential_file.is_some() {
             b.credential_file = a.credential_file;
+        }
+        if a.client_secret.is_some() {
+            b.client_secret = a.client_secret;
+        }
+        if a.scope.is_some() {
+            b.scope = a.scope;
         }
         base.auth = Some(b);
     }
@@ -383,6 +413,11 @@ pub fn resolve_configuration(
     env_cfg.storage = Some(env_storage);
 
     let mut env_auth = super::AuthConfig::default();
+    if let Ok(v) =
+        env::var("HOLONOMY_IDENTITY_PROVIDER").or_else(|_| env::var("HOLONOMY_AUTH_PROVIDER"))
+    {
+        env_auth.provider = Some(v);
+    }
     if let Ok(v) = env::var("HOLONOMY_JWKS_URL") {
         env_auth.jwks_url = Some(v);
     }
@@ -397,6 +432,12 @@ pub fn resolve_configuration(
     }
     if let Ok(v) = env::var("HOLONOMY_CREDENTIAL_FILE") {
         env_auth.credential_file = Some(v);
+    }
+    if let Ok(v) = env::var("HOLONOMY_CLIENT_SECRET") {
+        env_auth.client_secret = Some(v);
+    }
+    if let Ok(v) = env::var("HOLONOMY_AUTH_SCOPE") {
+        env_auth.scope = Some(v);
     }
     env_cfg.auth = Some(env_auth);
 
@@ -524,6 +565,8 @@ pub fn resolve_configuration(
                 .and_then(|a| a.client_id.clone())
                 .unwrap_or_default(),
             credential_file: merged.auth.as_ref().and_then(|a| a.credential_file.clone()),
+            client_secret: merged.auth.as_ref().and_then(|a| a.client_secret.clone()),
+            scope: merged.auth.as_ref().and_then(|a| a.scope.clone()),
         },
         telemetry: ResolvedTelemetryConfig {
             endpoint: merged
@@ -537,6 +580,58 @@ pub fn resolve_configuration(
             key: merged.license.as_ref().and_then(|l| l.key.clone()),
         },
     }
+}
+
+/// Persists non-secret `[auth]` configuration updates into a user TOML file while
+/// preserving existing sections (`[kms]`, `[policy]`, `[storage]`, etc.).
+pub fn save_user_auth_config(
+    config_path: &std::path::Path,
+    mut auth_update: super::AuthConfig,
+) -> Result<(), String> {
+    auth_update.client_secret = None;
+
+    let mut existing = if config_path.exists() {
+        let raw = fs::read_to_string(config_path)
+            .map_err(|e| format!("Failed to read config file {:?}: {}", config_path, e))?;
+        if raw.trim().is_empty() {
+            Configuration::default()
+        } else {
+            Configuration::from_toml(&raw).map_err(|e| {
+                format!(
+                    "Failed to parse existing config file {:?}: {}",
+                    config_path, e
+                )
+            })?
+        }
+    } else {
+        Configuration::default()
+    };
+
+    merge_config(
+        &mut existing,
+        Configuration {
+            auth: Some(auth_update),
+            ..Default::default()
+        },
+    );
+
+    if let Some(auth) = existing.auth.as_mut() {
+        auth.client_secret = None;
+    }
+
+    if let Some(parent) = config_path.parent()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create config directory {:?}: {}", parent, e))?;
+    }
+
+    let serialized = toml::to_string_pretty(&existing)
+        .map_err(|e| format!("Failed to serialize configuration: {}", e))?;
+    fs::write(config_path, serialized)
+        .map_err(|e| format!("Failed to write config file {:?}: {}", config_path, e))?;
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -611,5 +706,90 @@ mod tests {
         );
         assert_eq!(normalize_bucket_name("s3://my-bucket/"), "my-bucket");
         assert_eq!(normalize_bucket_name("  plain-bucket  "), "plain-bucket");
+    }
+
+    #[test]
+    fn test_resolved_auth_config_redacts_client_secret() {
+        let auth = ResolvedAuthConfig {
+            issuer: "https://sso.example.com".to_string(),
+            client_id: "holonomy-cli".to_string(),
+            client_secret: Some("super-secret-value".to_string()),
+            scope: Some("openid profile".to_string()),
+            ..Default::default()
+        };
+        let debug_str = format!("{:?}", auth);
+        assert!(debug_str.contains("<REDACTED>"));
+        assert!(!debug_str.contains("super-secret-value"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_env_client_secret_and_auth_scope_resolution() {
+        unsafe {
+            env::set_var("HOLONOMY_CLIENT_SECRET", "env-secret-123");
+            env::set_var("HOLONOMY_AUTH_SCOPE", "openid data:read");
+        }
+        let resolved = resolve_configuration(None, None);
+        assert_eq!(
+            resolved.auth.client_secret.as_deref(),
+            Some("env-secret-123")
+        );
+        assert_eq!(resolved.auth.scope.as_deref(), Some("openid data:read"));
+        unsafe {
+            env::remove_var("HOLONOMY_CLIENT_SECRET");
+            env::remove_var("HOLONOMY_AUTH_SCOPE");
+        }
+    }
+
+    #[test]
+    fn test_save_user_auth_config_preserves_other_sections_and_strips_secret() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_path = temp_dir.path().join("holonomy").join("config.toml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &config_path,
+            r#"[kms]
+provider = "aws"
+key_id = "arn:aws:kms:us-east-1:123:key/abc"
+
+[policy]
+central_bucket = "company-policies"
+
+[auth]
+audience = "api://existing"
+"#,
+        )
+        .unwrap();
+
+        save_user_auth_config(
+            &config_path,
+            crate::config::AuthConfig {
+                issuer: Some("https://sso.example.com/realms/data".to_string()),
+                client_id: Some("holonomy-cli".to_string()),
+                jwks_url: Some(
+                    "https://sso.example.com/realms/data/protocol/openid-connect/certs".to_string(),
+                ),
+                client_secret: Some("must-not-be-persisted".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let saved_raw = fs::read_to_string(&config_path).unwrap();
+        assert!(!saved_raw.contains("must-not-be-persisted"));
+        let parsed = Configuration::from_toml(&saved_raw).unwrap();
+        assert_eq!(parsed.kms.unwrap().provider.as_deref(), Some("aws"));
+        assert_eq!(
+            parsed.policy.unwrap().central_bucket.as_deref(),
+            Some("company-policies")
+        );
+        let auth = parsed.auth.unwrap();
+        assert_eq!(
+            auth.issuer.as_deref(),
+            Some("https://sso.example.com/realms/data")
+        );
+        assert_eq!(auth.client_id.as_deref(), Some("holonomy-cli"));
+        assert_eq!(auth.audience.as_deref(), Some("api://existing"));
+        assert!(auth.client_secret.is_none());
     }
 }

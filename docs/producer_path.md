@@ -61,19 +61,22 @@ with holonomy.Writer("s3://my-bucket/huge_dataset.parquet", purpose="etl_job") a
 3. **Audit Binding**: The `user_context` identity is bound into the audit logs and KMS request for the Data Encryption Key (DEK). This enforces an immutable audit trail of the encrypting identity without requiring cryptographic JWT validation (which is reserved for reads).
 4. **Target Resolution**: The `target` URI (e.g., `https://<account>.r2.cloudflarestorage.com/bucket/dataset.parquet`) allows dynamic multipart uploader routing without mutating environment variables.
 5. The dataset is chunked and processed securely.
-6. **Concurrent Multipart Uploads**: Encrypted chunks are flushed directly to the target location via the `S3MultipartUploader`. Rather than sequentially awaiting each multi-megabyte chunk to reach S3/R2 over the network, `S3MultipartUploader` utilizes `tokio::spawn` to orchestrate massive parallel ingestion asynchronously, dramatically reducing network IO bottlenecks for large datasets.
+6. **Concurrent Multipart Uploads**: Encrypted chunks are flushed directly to the target location via the `S3MultipartUploader`. Rather than sequentially awaiting each multi-megabyte chunk to reach S3/R2 over the network, `S3MultipartUploader` uses `tokio::spawn` to orchestrate massive parallel ingestion asynchronously, dramatically reducing network IO bottlenecks for large datasets.
 7. **Graceful Drop Guard**: In the event that the Python process crashes, the `write` orchestrator panics, or the upload stream is cancelled prematurely, an RAII `Drop` guard automatically catches the dropped future and issues an `abort_multipart_upload` request to S3/R2 in the background. This prevents orphaned chunk accumulation and storage leakage on the target bucket.
 
 ### Identity Resolution & Auditability
-Because data ingestion (M2M pipelines) is strictly authorized by the KMS credentials (e.g. `GOOGLE_APPLICATION_CREDENTIALS`) rather than an end-user JWT, cryptographic validation is bypassed on writes. However, to ensure secure and accurate audit trails without leaking active Bearer tokens, the Python SDK intelligently resolves the `user_context` through 5 strict scenarios:
+Data ingestion writes are authorized by your KMS credentials (e.g., AWS IAM, `GOOGLE_APPLICATION_CREDENTIALS`, or Vault token), while the Python SDK records an immutable writer identity for audit logs and KMS encryption context based on the active `[auth] provider`:
 
-1. **Explicit Identity overrides Active ID Token**: If a developer explicitly provides a `user_context` (e.g., `"nightly-etl-pipeline"`) but their environment contains an active human ID token (with a `sub` claim), the explicit string is overridden by the human's `sub` claim to prevent accountability obfuscation, and a warning is logged.
-2. **Explicit Identity with Active Access Token**: If a developer provides an explicit context but their environment contains a machine Access Token (no `sub` claim), their explicit context string is respected and logged.
-3. **Implicit ID Token**: If no context is provided, the SDK reads the environment's `HOLONOMY_CREDENTIAL_FILE`, extracts the JWT payload, and if a `sub` claim exists, logs it securely.
-4. **Implicit Access Token (M2M)**: If no context is provided and the environment token lacks a `sub` claim (typical for M2M workloads), the SDK extracts the `client_id` or `azp` claim to identify the service account, emitting a warning that a machine token was utilized.
-5. **No Identity Provided**: If no context is provided and no tokens exist in the environment, the SDK safely falls back to recording `"undefined"` in the audit logs.
+- **`aws_iam` / `gcp_iam` modes:** Automatically resolves and records your verified AWS STS caller ARN or verified GCP email address—ignoring local OIDC token files and emitting zero OIDC override warnings.
+- **`mock` mode:** Uses the literal `user_context` string passed by the caller (or `"mock-user"` when omitted).
+- **`oidc` *(default)* mode:** Resolves `user_context` from the active JWT / token cascade without leaking raw Bearer strings:
+  1. **Explicit Identity overrides Active ID Token**: If a developer explicitly provides a `user_context` (e.g., `"nightly-etl-pipeline"`) but their environment contains an active human ID token (with a `sub` claim), the explicit string is overridden by the human's `sub` claim to prevent accountability obfuscation, and a warning is logged.
+  2. **Explicit Identity with Active Access Token**: If a developer provides an explicit context but their environment contains a machine Access Token (no `sub` claim), their explicit context string is respected and logged.
+  3. **Implicit ID Token**: If no context is provided, the SDK reads the environment's credential cascade, extracts the JWT payload, and if a `sub` claim exists, logs it securely.
+  4. **Implicit Access Token (M2M)**: If no context is provided and the environment token lacks a `sub` claim (typical for M2M workloads), the SDK extracts the `client_id` or `azp` claim to identify the service account, emitting a warning that a machine token was used.
+  5. **No Identity Provided**: If no context is provided and no tokens exist in the environment, the SDK safely falls back to recording `"undefined"` in the audit logs.
 
-*Note: If an explicit `user_context` is provided that structurally resembles a JWT, the SDK will automatically extract its claims rather than logging the raw token string, preventing credential leakage in audit logs.*
+*Note: In `oidc` mode, if an explicit `user_context` is provided that structurally resembles a JWT, the SDK automatically extracts its claims rather than logging the raw token string, preventing credential leakage in audit logs.*
 
 ## Edge Quality Linters & Validations
 Before encryption begins, the `WriteOrchestrator` invokes the `Validator`. This is the "upstream quarantine block."
@@ -106,7 +109,7 @@ Holonomy does not encrypt the entire Parquet file as a single blob. Instead, it 
 - **Query Optimization**: Because non-sensitive data remains plaintext, downstream tools can perform metadata pruning (like predicate pushdown) over the plaintext columns without paying the CPU cost of decrypting the sensitive ones.
 
 **Encryption Algorithm:**
-Holonomy utilizes hardware-accelerated **AES-GCM** natively supported by the Apache Parquet specification. This provides authenticated encryption, ensuring that both the confidentiality and the integrity of the data chunks are mathematically guaranteed before they are parsed into Arrow arrays.
+Holonomy uses hardware-accelerated **AES-GCM** natively supported by the Apache Parquet specification. This provides authenticated encryption, ensuring that both the confidentiality and the integrity of the data chunks are mathematically guaranteed before they are parsed into Arrow arrays.
 
 ## Time-Based DEK Caching (Streaming Writes)
 During streaming ingestion (where millions of rows are continually flushed to object storage), fetching Data Encryption Keys (DEKs) from the KMS for every single file partition can exhaust KMS API quotas and introduce significant latency.
@@ -119,3 +122,33 @@ To mitigate this, Holonomy implements a `WriteDekCache` that operates inside `Pm
 - Future continuous writes to the same target/purpose combination reuse this cached DEK seamlessly.
 
 **Recommendation for Users:** DEKs are automatically rotated (flushed from the cache) based on a default 15-minute Time-To-Live (TTL). This ensures optimal performance without sacrificing security. For most streaming architectures, the default 15-minute TTL provides the best balance of throughput and cryptographic rotation.
+
+## Writing to Apache Iceberg Tables (`holonomy[iceberg]`)
+
+For catalog-managed Apache Iceberg tables, `holonomy.iceberg.append()`, `holonomy.iceberg.overwrite()`, and `holonomy.write_iceberg()` validate Arrow batches/streams against the table contract, embed `PARQUET:field_id` metadata, encrypt policy-protected columns (defaulting to Spark/Trino-compatible `PKMT1` key material), and register the resulting Parquet files atomically in an Iceberg catalog transaction.
+
+**Example:**
+```python
+import pyarrow as pa
+import holonomy
+
+batch = pa.record_batch({"id": [1, 2], "email": ["alice@example.com", "bob@example.com"]})
+commit = holonomy.write_iceberg(
+    table,
+    batch=batch,  # supports RecordBatch, Table, or streaming RecordBatchReader
+    mode="append",
+    purpose="etl",
+    contract_json=contract_json,
+    key_material_format="pkmt1",
+    master_key_id="arn:aws:kms:us-east-1:123456789012:key/orders-key",
+)
+```
+
+**Key Iceberg Write Guarantees:**
+- **Fail-Closed Upstream Quarantine:** Every batch is validated against the table contract and `field_id` map before finalizing the Parquet stream or committing a catalog snapshot. Invalid streams abort before catalog commitment and clean up staged files on definite non-commit errors.
+- **Privacy-Preserving Manifest Statistics:** Committed Iceberg `DataFile` entries preserve `value_counts`, `null_value_counts`, `lower_bounds`, and `upper_bounds` for non-encrypted columns (enabling native Iceberg file-level pruning) while strictly omitting bounds on encrypted columns.
+- **Atomic `append` & Single-Snapshot `overwrite`:** `append()` stages a single append snapshot; `overwrite()` replaces active `DATA` entries in a single atomic `OVERWRITE` snapshot.
+- **Spark / PyArrow `PKMT1` `master_key_id` Tip:** When configuring external Spark (`parquet-mr`) or PyArrow (`parquet-cpp`) `column_keys` writers alongside Holonomy, prefer colon-free KMS identifiers (bare key ID or `alias/...`) rather than full AWS ARNs, because Parquet's `column_keys` property parser splits keys from column lists on `:`.
+- **Current Scope:** Partitioned Iceberg table writes fail closed with `NotImplementedError` (unpartitioned tables supported).
+
+See [Cookbook: Apache Iceberg & Catalogs](cookbook_iceberg_catalogs.md) for catalog setup examples, registry contract binding, and cross-engine `PKMT1` recipes.

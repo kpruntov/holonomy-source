@@ -30,6 +30,37 @@ pub trait SchemaRegistryProvider: Send + Sync {
     fn resolve_contract(&self, target: &str) -> Option<String>;
 }
 
+/// Builds deduplicated lookup keys in deterministic priority order for Iceberg table contracts.
+pub fn table_contract_candidates(
+    table_identifier: &str,
+    table_location: Option<&str>,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.is_empty() && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+
+    if let Some(loc) = table_location {
+        let normalized = loc.trim().trim_end_matches('/');
+        if !normalized.is_empty() {
+            push_unique(normalized.to_string());
+            push_unique(format!("{}/", normalized));
+        }
+    }
+
+    let tid = table_identifier.trim();
+    if !tid.is_empty() {
+        push_unique(tid.to_string());
+        if !tid.contains("://") {
+            push_unique(format!("iceberg://{}", tid));
+        }
+    }
+
+    candidates
+}
+
 #[derive(Clone)]
 pub struct GovernanceManager {
     schema_provider: Arc<dyn SchemaRegistryProvider>,
@@ -43,6 +74,20 @@ impl GovernanceManager {
     // @trace TASK-057
     pub fn resolve_contract(&self, target: &str) -> Option<String> {
         self.schema_provider.resolve_contract(target)
+    }
+
+    /// Resolves a table-level data contract across canonical location and identifier keys.
+    pub fn resolve_table_contract(
+        &self,
+        table_identifier: &str,
+        table_location: Option<&str>,
+    ) -> Option<String> {
+        for candidate in table_contract_candidates(table_identifier, table_location) {
+            if let Some(contract) = self.schema_provider.resolve_contract(&candidate) {
+                return Some(contract);
+            }
+        }
+        None
     }
 
     pub fn resolve_active_role<'a>(
@@ -101,6 +146,101 @@ impl GovernanceManager {
         }
     }
 
+    /// Enforces `DataLeakPrevented` if a physically plaintext column requires encryption by policy.
+    pub fn check_plaintext_leak(
+        policy: &PolicyManifest,
+        column_name: &str,
+        is_physically_encrypted: bool,
+        tags: &[String],
+    ) -> Result<(), GovernanceError> {
+        let is_policy_encrypted =
+            crate::manager::policy_manager::PolicyManager::is_column_policy_encrypted(
+                policy,
+                column_name,
+                tags,
+            );
+        if !is_physically_encrypted && is_policy_encrypted {
+            return Err(GovernanceError::DataLeakPrevented(format!(
+                "Column {} requires encryption by policy but was found in plaintext in the file",
+                column_name
+            )));
+        }
+        Ok(())
+    }
+
+    fn resolve_column_masks(
+        user_ctx: &UserContext,
+        policy: &PolicyManifest,
+        column_name: &str,
+        assumed_role: Option<&str>,
+        purpose: Option<&str>,
+        tags: &[String],
+    ) -> Result<(String, std::collections::HashSet<String>), GovernanceError> {
+        let active_role = Self::resolve_active_role(user_ctx, policy, assumed_role, purpose)?;
+
+        if !policy.principals.contains_key(active_role) {
+            return Err(GovernanceError::AccessDenied(format!(
+                "Role '{}' not found in policy",
+                active_role
+            )));
+        }
+
+        let padded_col = format!("_{}_", column_name.to_lowercase());
+        let mut masks = std::collections::HashSet::new();
+
+        if let Some(role_policy) = policy.principals.get(active_role) {
+            let mut mask_found = false;
+            for (key, mask) in &role_policy.column_masks {
+                let padded_key = format!("_{}_", key.to_lowercase());
+                if padded_col.contains(&padded_key) {
+                    masks.insert(mask.clone());
+                    mask_found = true;
+                }
+            }
+            for tag in tags {
+                if let Some((_, mask)) = role_policy
+                    .tag_masks
+                    .iter()
+                    .find(|(tag_key, _)| tag_key.eq_ignore_ascii_case(tag))
+                {
+                    masks.insert(mask.clone());
+                    mask_found = true;
+                }
+            }
+            if !mask_found {
+                masks.insert("UNLISTED".to_string());
+            }
+        }
+
+        Ok((active_role.to_string(), masks))
+    }
+
+    /// Fails closed if an untrusted caller filter targets a protected column without `PLAINTEXT` access.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_column_filter_allowed(
+        user_ctx: &UserContext,
+        policy: &PolicyManifest,
+        column_name: &str,
+        assumed_role: Option<&str>,
+        purpose: Option<&str>,
+        is_protected_column: bool,
+        tags: &[String],
+    ) -> Result<(), GovernanceError> {
+        if !is_protected_column {
+            return Ok(());
+        }
+        let (active_role, masks) =
+            Self::resolve_column_masks(user_ctx, policy, column_name, assumed_role, purpose, tags)?;
+        if masks.contains("PLAINTEXT") {
+            Ok(())
+        } else {
+            Err(GovernanceError::AccessDenied(format!(
+                "Caller filter on protected column '{}' is forbidden for role '{}' without PLAINTEXT access",
+                column_name, active_role
+            )))
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn apply_rls(
         &self,
@@ -119,69 +259,14 @@ impl GovernanceManager {
         // @trace TASK-104
         // @trace TASK-097
         // @trace TASK-012
-        let padded_col = format!("_{}_", column_name.to_lowercase());
-        let is_policy_encrypted_by_col = policy.encryption.as_ref().is_some_and(|enc| {
-            enc.required_columns.iter().any(|c| {
-                let padded_key = format!("_{}_", c.to_lowercase());
-                padded_col.contains(&padded_key)
-            })
-        });
-
-        let is_policy_encrypted_by_tag = policy
-            .encryption
-            .as_ref()
-            .is_some_and(|enc| enc.required_tags.iter().any(|t| tags.contains(t)));
-
-        let is_excluded = policy.encryption.as_ref().is_some_and(|enc| {
-            enc.excluded_columns
-                .iter()
-                .any(|ex| ex.eq_ignore_ascii_case(column_name))
-        });
-
-        let is_policy_encrypted =
-            !is_excluded && (is_policy_encrypted_by_col || is_policy_encrypted_by_tag);
-
-        if !is_physically_encrypted && is_policy_encrypted {
-            return Err(GovernanceError::DataLeakPrevented(format!(
-                "Column {} requires encryption by policy but was found in plaintext in the file",
-                column_name
-            )));
-        }
+        Self::check_plaintext_leak(policy, column_name, is_physically_encrypted, tags)?;
 
         if !is_physically_encrypted {
             return Ok(array); // Permissive read for public columns
         }
 
-        let active_role = Self::resolve_active_role(user_ctx, policy, assumed_role, purpose)?;
-
-        if !policy.principals.contains_key(active_role) {
-            return Err(GovernanceError::AccessDenied(format!(
-                "Role '{}' not found in policy",
-                active_role
-            )));
-        }
-
-        let mut masks = std::collections::HashSet::new();
-
-        if let Some(role_policy) = policy.principals.get(active_role) {
-            let mut mask_found = false;
-            for (key, mask) in &role_policy.column_masks {
-                let padded_key = format!("_{}_", key.to_lowercase());
-                if padded_col.contains(&padded_key) {
-                    masks.insert(mask.clone());
-                    mask_found = true;
-                }
-            }
-            for tag in tags {
-                if let Some(mask) = role_policy.tag_masks.get(tag) {
-                    masks.insert(mask.clone());
-                    mask_found = true;
-                }
-            }
-            if !mask_found {
-                masks.insert("UNLISTED".to_string());
-            }
-        }
+        let (_active_role, masks) =
+            Self::resolve_column_masks(user_ctx, policy, column_name, assumed_role, purpose, tags)?;
 
         if masks.contains("PLAINTEXT") {
             return Ok(array);

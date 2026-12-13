@@ -12,7 +12,7 @@ Holonomy runs anywhere you can run Python, with precompiled wheels for primary p
 **Supported Environments:**
 
 - Python 3.10+ (`requires-python >= 3.10`) via prebuilt `cp310-abi3` wheels (no local Rust toolchain required on supported platforms; `sdist` fallback elsewhere).
-- Dependencies: Requires `pyarrow` for in-memory FFI handoffs.
+- Dependencies: Requires `pyarrow` for in-memory FFI handoffs. Optional Apache Iceberg support (`holonomy[iceberg]`) adds `pyiceberg>=0.8.0` without changing plain-Parquet installs.
 
 ## Installation Guide
 Because Holonomy bundles its Rust-compiled `core` and its standalone `cli` directly into the Python wheel, installation is completely unified. 
@@ -20,11 +20,14 @@ Because Holonomy bundles its Rust-compiled `core` and its standalone `cli` direc
 **Using `pip`:**
 ```bash
 pip install holonomy
+# Optional Apache Iceberg gateway (CoW & MoR tables)
+pip install "holonomy[iceberg]"
 ```
 
 **Using `uv` (Recommended for Speed):**
 ```bash
 uv add holonomy
+uv add "holonomy[iceberg]"
 ```
 
 **Verifying the Installation:**
@@ -42,7 +45,7 @@ holonomy --help
 To run Holonomy locally without cloud infrastructure, explicitly configure **Local Dev Mode** using `holonomy.init(kms_provider="mock", policy_bucket="local", identity_provider="mock")` (or the equivalent `HOLONOMY_*` environment variables). Note that omitting `policy_bucket` fails closed with an error rather than silently falling back:
 
 - **KMS Provider (`mock`):** Uses an internal **Local Mock KMS** that wraps/unwraps DEKs in RAM without contacting AWS, GCP, or Vault.
-- **Policy Storage (`local`):** Reads raw JSON/YAML policies in the current working directory. Any raw policy files loaded in local mode are automatically signed in-memory using an ephemeral keypair during startup so the signature verification path still executes identically.
+- **Policy Storage (`local`):** Reads JSON/YAML policies from `./.holonomy/policies/` in the current working directory. Any raw policy files loaded in local mode are automatically signed in-memory using an ephemeral keypair during startup so the signature verification path still executes identically.
 - **Identity Provider (`mock`):** Accepts local identity strings (such as `"data-sci-role"`) instead of requiring OIDC/JWKS token verification.
 - **Audit Logs:** Asynchronous audit telemetry activates only when `telemetry.endpoint` (`HOLONOMY_TELEMETRY_ENDPOINT`) is configured.
 
@@ -68,7 +71,7 @@ It is vital to distinguish between **Configuration** (how Holonomy behaves) and 
 #### Core Configuration (Engine Settings)
 Variables such as your KMS provider/key ID, policy bucket URI, storage routing, telemetry target, and IdP definitions belong in the Holonomy configuration cascade. We recommend keeping these in `.holonomy.toml` or `HOLONOMY_*` environment variables.
 
-*Example `.holonomy.toml` structure:*
+*Example `.holonomy.toml` structure (choose `[auth] provider` based on your environment):*
 ```toml
 [kms]
 provider = "gcp" # "aws", "gcp", "vault", or "mock"
@@ -82,27 +85,37 @@ region = "auto"
 central_bucket = "r2://<your-policy-bucket>"
 public_key = "<64-hex-char-ed25519-public-key>"
 
+# Option A — Zero-OIDC Cloud IAM (recommended if already using AWS or GCP IAM):
 [auth]
-jwks_url = "https://<idp-host>/realms/<realm>/protocol/openid-connect/certs"
-issuer = "https://<idp-host>/realms/<realm>"
+provider = "aws_iam" # "aws_iam", "gcp_iam", "oidc", or "mock"
+
+# Option B — Enterprise OIDC (default when provider = "oidc" or omitted):
+# [auth]
+# provider = "oidc"
+# issuer = "https://<idp-host>/realms/<realm>"
+# client_id = "holonomy-cli"
+# # jwks_url auto-discovers from issuer when omitted
 ```
 
-#### Holonomy Authentication Credentials (JWT Identity)
-For Holonomy to prove *your identity* during policy evaluation, it requires an OIDC/JWT token. This is resolved via:
+#### Holonomy Authentication Credentials (`aws_iam`, `gcp_iam`, or `oidc`)
+How Holonomy verifies *who you are* depends on `[auth] provider` (see [Authentication & Identity Providers](infrastructure.md#authentication--identity-providers) for the full decision matrix and switching guide):
 
-- `credential_file` config / `HOLONOMY_CREDENTIAL_FILE`: Path to a dynamically rotating token file (ideal for Kubernetes service accounts).
-- `HOLONOMY_JWT`: Direct token string (useful in CI/headless scripts).
-- Standard Fallbacks: If omitted, Holonomy checks standard identity paths (`AWS_WEB_IDENTITY_TOKEN_FILE`, `AZURE_FEDERATED_TOKEN_FILE`, Kubernetes service account token) and the local `~/.holonomy/credentials` file written by `holonomy auth login`.
+- **AWS IAM (`provider = "aws_iam"`):** Calls AWS STS `GetCallerIdentity` live using your active AWS SDK credentials (`aws sso login`, `AWS_PROFILE`, EC2/ECS/EKS IRSA, or `AWS_*` env vars) with zero IdP/OIDC setup.
+- **GCP IAM (`provider = "gcp_iam"`):** Validates your active GCP Application Default Credentials (`gcloud auth application-default login`, GKE Workload Identity, or `kms.token_file_path` / `kms.credential`) live against Google `tokeninfo` with zero IdP/OIDC setup.
+- **OIDC / JWT (`provider = "oidc"`, default):** Resolves an OIDC token from `HOLONOMY_CREDENTIAL_FILE`, `HOLONOMY_JWT`, `HOLONOMY_CLIENT_SECRET`, cloud web-identity token files (`AWS_WEB_IDENTITY_TOKEN_FILE`, `AZURE_FEDERATED_TOKEN_FILE`, Kubernetes SA token), or `~/.holonomy/credentials` written by `holonomy auth login`.
+- **Mock (`provider = "mock"`):** Accepts literal `user_context` strings locally and bypasses OIDC and Cloud IAM credential files.
 
 #### Third-Party Infrastructure Credentials (AWS/GCP/Vault)
 **Holonomy does NOT parse or store cloud storage access keys (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) in its TOML files.**
 Storage access is delegated directly to the native AWS SDK (`~/.aws/credentials`, environment variables, IAM roles), and GCP/AWS KMS use native cloud credential discovery (ADC / IAM) with optional KMS overrides (`kms.token_file_path` / `kms.credential` for GCP token files or Vault tokens).
 
+For Apache Iceberg tables managed by REST or Polaris catalogs with vended S3 credentials, Holonomy reads short-lived STS tokens directly from runtime `table.io.properties` in memory without requiring static AWS keys on disk.
+
 ## Quick-Start Tutorial
 
 ### Step 1: Initialization
 
-By default, Holonomy securely initializes its context by looking for your environment's Identity Token (OIDC, AWS IAM, K8s Service Account) and uses standard configuration discovery. 
+By default, Holonomy operates in **OIDC (`provider = "oidc"`)** mode and resolves tokens from your environment cascade, with opt-in support for zero-OIDC Cloud IAM (**`aws_iam`** / **`gcp_iam`**) and Local Dev (**`mock`**) modes via configuration discovery.
 
 For this local development tutorial, we will explicitly configure it to use mock cryptographic keys and local policy files.
 
@@ -118,11 +131,11 @@ holonomy.init(
 ```
 
 ### Local Governance Policy
-Holonomy's core strength is its Decoupled Governance Engine. In Local Dev Mode (`policy_bucket="local"`), Holonomy looks for JSON policies in the current working directory where your script is running. 
+Holonomy's core strength is its Decoupled Governance Engine. In Local Dev Mode (`policy_bucket="local"`), Holonomy loads JSON/YAML policies from `./.holonomy/policies/` in the current working directory where your script runs.
 
-Let's create a local policy that tells Holonomy to automatically redact the `email` column for anyone acting as the `data-sci-role`. 
+Let's create a local policy that tells Holonomy to automatically redact the `email` column for anyone acting as the `data-sci-role`.
 
-Create a file named `demo_policy.json` in your project folder (you may need to create the directory first) and paste this in:
+Create `./.holonomy/policies/demo_policy.json` (`mkdir -p .holonomy/policies`) and paste this in:
 ```json
 {
   "version": "1.0",
@@ -140,11 +153,20 @@ Create a file named `demo_policy.json` in your project folder (you may need to c
 ```
 When you run the read operations in the later steps as `data-sci-role`, the engine will intercept the decrypted data and instantly replace the email addresses with `***` directly in memory!
 
+> [!IMPORTANT]
+> **Switching from Local Dev Mode (`mock`) to Cloud IAM or OIDC:** Each standalone Python script below includes `holonomy.init(kms_provider="mock", policy_bucket="local", identity_provider="mock")` so it runs out of the box even if a `.holonomy.toml` or `~/.holonomy/credentials` exists. When moving to **AWS IAM** (`aws_iam`), **GCP IAM** (`gcp_iam`), or **OIDC** (`oidc`), configure `[auth] provider` and `[kms]` in `.holonomy.toml`, remove both `holonomy.init(...)` and `user_context=...` from **both** `write.py` and `read.py`, re-encrypt test data under your real KMS key, and verify with `holonomy auth status`.
+
 ### Step 2: Writing Protected Data
 Let's encrypt and write a batch of sensitive data. We define an inline JSON contract ensuring structural integrity before the data ever leaves memory.
 ```python
 import holonomy
 import pyarrow as pa
+
+holonomy.init(
+    kms_provider="mock",
+    policy_bucket="local",
+    identity_provider="mock",
+)
 
 # Create some dummy PyArrow data
 schema = pa.schema([
@@ -162,7 +184,7 @@ contract_json = '{"name": "Users", "version": "1.0", "columns": [{"name": "id", 
 holonomy.write(
     batch=batch, 
     target="file://users_encrypted.parquet",
-    user_context="data-eng-role",
+    user_context="data-eng-role", # Mock role; omit user_context when using OIDC
     purpose="business-analysis",
     contract_json=contract_json
 )
@@ -186,7 +208,14 @@ Now, let's load that data securely directly into a Polars DataFrame. Holonomy ha
 import holonomy
 import polars as pl
 
+holonomy.init(
+    kms_provider="mock",
+    policy_bucket="local",
+    identity_provider="mock",
+)
+
 # 3. Read specific encrypted column directly into Arrow
+# Omit user_context when using OIDC; pass user_context="..." only in mock mode
 arrow_data = holonomy.read(
     target="file://users_encrypted.parquet",
     user_context="data-sci-role",
@@ -208,6 +237,12 @@ Note that an Arrow stream is a one-pass iterator that can only be consumed once.
 import holonomy
 import polars as pl
 
+holonomy.init(
+    kms_provider="mock",
+    policy_bucket="local",
+    identity_provider="mock",
+)
+
 # 1. Open an encrypted stream via the Arrow C Stream interface
 stream = holonomy.scan(
     target="file://users_encrypted.parquet",
@@ -226,6 +261,12 @@ If you want to use DuckDB, you must open a fresh stream since the previous one w
 ```python
 import holonomy
 import duckdb
+
+holonomy.init(
+    kms_provider="mock",
+    policy_bucket="local",
+    identity_provider="mock",
+)
 
 stream2 = holonomy.scan(
     target="file://users_encrypted.parquet",
@@ -252,6 +293,12 @@ import holonomy
 import pyarrow.compute as pc
 import polars as pl
 
+holonomy.init(
+    kms_provider="mock",
+    policy_bucket="local",
+    identity_provider="mock",
+)
+
 # 1. Create a native PyArrow filter expression
 filters = pc.field("id") == 1
 
@@ -270,6 +317,24 @@ stream = holonomy.scan(
 df = pl.from_arrow(stream).filter(pl.col("id") == 1)
 print(df)
 ```
+
+### Step 6: Next Steps — Apache Iceberg Tables
+If your data lives in a catalog-managed Apache Iceberg table (REST, Polaris, Glue, SQL, Hive, or Nessie), install the Iceberg extra (`pip install "holonomy[iceberg]"`) and pass any `pyiceberg` `Table` to `holonomy.scan_iceberg()` or `holonomy.write_iceberg()`:
+
+```python
+from pyiceberg.catalog import load_catalog
+import polars as pl
+import holonomy
+
+catalog = load_catalog("prod")
+table = catalog.load_table("analytics.users")
+
+df = pl.from_arrow(
+    holonomy.scan_iceberg(table, columns=["id", "email"], purpose="reporting")
+)
+```
+
+See the [Cookbook: Apache Iceberg & Catalogs](cookbook_iceberg_catalogs.md) for an end-to-end runnable `SqlCatalog` example, REST vended-credential setups, contract publishing, and Merge-on-Read workflows.
 
 ## Configuring your Identity Provider (IdP) for the CLI
 

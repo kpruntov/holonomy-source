@@ -14,12 +14,15 @@ jobs:
     name: Build wheels on ${{ matrix.os }} (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64
+            manylinux: auto
           - os: ubuntu-24.04-arm
             target: aarch64
+            manylinux: auto
           - os: macos-latest
             target: x86_64
           - os: macos-latest
@@ -36,12 +39,14 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Build wheels
+      - name: Build abi3 wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b
         with:
           target: ${{ matrix.target }}
           manylinux: auto
           args: --release --out dist
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          manifest-path: holonomy-py/Cargo.toml
           working-directory: holonomy-py
 
       - name: Upload wheels
@@ -67,13 +72,15 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b
         with:
           command: sdist
-          args: --out dist -m holonomy-py/Cargo.toml
+          args: --out dist
+          manifest-path: holonomy-py/Cargo.toml
+          working-directory: holonomy-py
 
       - name: Upload sdist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: wheels-sdist
-          path: dist/*.tar.gz
+          name: sdist
+          path: holonomy-py/dist
 
   publish:
     name: Publish to PyPI
@@ -92,21 +99,26 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Verify release artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: sdist
+          path: dist
+
+      - name: Verify release artifacts before publish
         shell: bash
         run: |
+          set -euo pipefail
           ls -la dist/
-          python3 -c '
-          import glob, sys
-          all_whls = sorted(glob.glob("dist/*.whl"))
-          abi3_whls = sorted(glob.glob("dist/holonomy-*-cp310-abi3-*.whl"))
-          other_whls = [w for w in all_whls if w not in abi3_whls]
-          sdists = sorted(glob.glob("dist/holonomy-*.tar.gz"))
-          assert len(abi3_whls) == 5, f"Expected 5 cp310-abi3 wheels, got {abi3_whls}"
-          assert not other_whls, f"Unexpected non-abi3 wheels: {other_whls}"
-          assert len(sdists) == 1, f"Expected 1 sdist tarball, got {sdists}"
-          print("Verified 5 cp310-abi3 wheels and 1 sdist.")
-          '
+          whl_count=$(find dist -maxdepth 1 -name '*abi3*.whl' | wc -l)
+          sdist_count=$(find dist -maxdepth 1 -name '*.tar.gz' | wc -l)
+          test "$whl_count" -eq 5
+          test "$sdist_count" -eq 1
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            expected_ver="${GITHUB_REF#refs/tags/v}"
+            matching_whls=$(find dist -maxdepth 1 -name "holonomy-${expected_ver}-*abi3*.whl" | wc -l)
+            test "$matching_whls" -eq 5
+            find dist -maxdepth 1 -name "holonomy-${expected_ver}.tar.gz" | grep -q .
+          fi
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086

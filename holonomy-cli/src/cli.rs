@@ -36,12 +36,70 @@ pub struct Cli {
     command: Commands,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthFlowArg {
+    Auto,
+    Browser,
+    Device,
+}
+
 #[derive(Subcommand)]
 pub enum AuthCommands {
-    /// Authenticate via OIDC Device Authorization Flow and save credentials
-    Login,
-    /// Remove cached credentials
+    /// Authenticate via OIDC (browser PKCE or Device Flow) and save credentials
+    Login {
+        /// OIDC Issuer URL (e.g., https://sso.company.com/realms/data)
+        #[arg(long = "issuer")]
+        issuer: Option<String>,
+        /// OIDC Client ID (defaults to config or "holonomy-cli")
+        #[arg(long = "client-id")]
+        client_id: Option<String>,
+        /// Expected JWT audience
+        #[arg(long = "audience")]
+        audience: Option<String>,
+        /// Explicit JWKS URL (optional; auto-discovered from issuer when omitted)
+        #[arg(long = "jwks-url")]
+        jwks_url: Option<String>,
+        /// OAuth2 scope (defaults to "openid profile email offline_access" when supported)
+        #[arg(long = "scope")]
+        scope: Option<String>,
+        /// Authentication flow ('auto' uses browser locally, device flow when headless)
+        #[arg(long = "flow", value_enum, default_value_t = AuthFlowArg::Auto)]
+        flow: AuthFlowArg,
+        /// Do not automatically open a web browser
+        #[arg(long = "no-browser")]
+        no_browser: bool,
+        /// Loopback callback port for browser flow (0 picks an ephemeral port)
+        #[arg(long = "redirect-port", default_value_t = 0)]
+        redirect_port: u16,
+        /// Save non-secret [auth] settings to the user config file
+        #[arg(long = "save-config", conflicts_with = "no_save_config")]
+        save_config: bool,
+        /// Do not write onboarding flags to the user config file
+        #[arg(long = "no-save-config", conflicts_with = "save_config")]
+        no_save_config: bool,
+    },
+    /// Remove cached credentials and revoke active tokens
     Logout,
+    /// Show active OIDC configuration, credential source, principals, and live verification
+    Status,
+    /// Print a valid access token (refreshes cached credentials or uses client_credentials)
+    Token {
+        /// OIDC Issuer URL override
+        #[arg(long = "issuer")]
+        issuer: Option<String>,
+        /// OIDC Client ID override
+        #[arg(long = "client-id")]
+        client_id: Option<String>,
+        /// OAuth2 Client Secret override for headless client_credentials flow
+        #[arg(long = "client-secret")]
+        client_secret: Option<String>,
+        /// OAuth2 scope override
+        #[arg(long = "scope")]
+        scope: Option<String>,
+        /// Persist the fetched token to the local credentials file
+        #[arg(long = "save")]
+        save: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -154,8 +212,46 @@ where
 
     match cli.command {
         Commands::Auth { command } => match command {
-            AuthCommands::Login => {
-                if let Err(e) = crate::cmd_auth::perform_login().await {
+            AuthCommands::Login {
+                issuer,
+                client_id,
+                audience,
+                jwks_url,
+                scope,
+                flow,
+                no_browser,
+                redirect_port,
+                save_config,
+                no_save_config,
+            } => {
+                let should_save_config = if save_config {
+                    true
+                } else if no_save_config {
+                    false
+                } else {
+                    issuer.is_some()
+                        || client_id.is_some()
+                        || audience.is_some()
+                        || jwks_url.is_some()
+                };
+                let mapped_flow = match flow {
+                    AuthFlowArg::Auto => crate::cmd_auth::AuthFlow::Auto,
+                    AuthFlowArg::Browser => crate::cmd_auth::AuthFlow::Browser,
+                    AuthFlowArg::Device => crate::cmd_auth::AuthFlow::Device,
+                };
+                let options = crate::cmd_auth::LoginOptions {
+                    issuer,
+                    client_id,
+                    audience,
+                    jwks_url,
+                    scope,
+                    flow: mapped_flow,
+                    no_browser,
+                    redirect_port,
+                    save_config: should_save_config,
+                    config_path: None,
+                };
+                if let Err(e) = crate::cmd_auth::perform_login_with_options(options).await {
                     eprintln!("Auth Error: {}", e);
                     process::exit(1);
                 }
@@ -164,6 +260,34 @@ where
                 if let Err(e) = crate::cmd_auth::perform_logout().await {
                     eprintln!("Logout Error: {}", e);
                     process::exit(1);
+                }
+            }
+            AuthCommands::Status => {
+                if let Err(e) = crate::cmd_auth::perform_status().await {
+                    eprintln!("Status Error: {}", e);
+                    process::exit(1);
+                }
+            }
+            AuthCommands::Token {
+                issuer,
+                client_id,
+                client_secret,
+                scope,
+                save,
+            } => {
+                let options = crate::cmd_auth::TokenOptions {
+                    issuer,
+                    client_id,
+                    client_secret,
+                    scope,
+                    save,
+                };
+                match crate::cmd_auth::perform_token(options).await {
+                    Ok(token) => println!("{}", token),
+                    Err(e) => {
+                        eprintln!("Token Error: {}", e);
+                        process::exit(1);
+                    }
                 }
             }
         },

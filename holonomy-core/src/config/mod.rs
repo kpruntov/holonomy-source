@@ -62,6 +62,8 @@ pub struct AuthConfig {
     pub issuer: Option<String>,
     pub client_id: Option<String>,
     pub credential_file: Option<String>,
+    pub client_secret: Option<String>,
+    pub scope: Option<String>,
 }
 
 /// Telemetry configuration for the audit broadcaster.

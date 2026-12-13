@@ -21,7 +21,7 @@ use pyo3::prelude::*;
 
 /// Initialize the configuration engine with programmatic overrides.
 #[pyfunction]
-#[pyo3(signature = (kms_provider=None, kms_endpoint=None, kms_key_id=None, kms_region=None, kms_token_file_path=None, kms_credential=None, policy_bucket=None, cache_ttl_hours=None, hash_salt=None, public_key=None, identity_provider=None, jwks_url=None, audience=None, issuer=None, client_id=None, telemetry_endpoint=None, telemetry_token=None))]
+#[pyo3(signature = (kms_provider=None, kms_endpoint=None, kms_key_id=None, kms_region=None, kms_token_file_path=None, kms_credential=None, policy_bucket=None, cache_ttl_hours=None, hash_salt=None, public_key=None, identity_provider=None, jwks_url=None, audience=None, issuer=None, client_id=None, telemetry_endpoint=None, telemetry_token=None, client_secret=None, auth_scope=None))]
 #[allow(clippy::too_many_arguments)]
 fn init(
     kms_provider: Option<String>,
@@ -41,6 +41,8 @@ fn init(
     client_id: Option<String>,
     telemetry_endpoint: Option<String>,
     telemetry_token: Option<String>,
+    client_secret: Option<String>,
+    auth_scope: Option<String>,
 ) -> PyResult<()> {
     use holonomy_core::config::{AuthConfig, TelemetryConfig};
     let programmatic = Configuration {
@@ -82,6 +84,8 @@ fn init(
             || audience.is_some()
             || issuer.is_some()
             || client_id.is_some()
+            || client_secret.is_some()
+            || auth_scope.is_some()
         {
             Some(AuthConfig {
                 provider: identity_provider,
@@ -90,6 +94,8 @@ fn init(
                 issuer,
                 client_id,
                 credential_file: None,
+                client_secret,
+                scope: auth_scope,
             })
         } else {
             None
@@ -118,7 +124,7 @@ use std::sync::OnceLock;
 use tokio::runtime::Runtime;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-fn get_runtime() -> &'static Runtime {
+pub(crate) fn get_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| Runtime::new().expect("Failed to create Tokio runtime"))
 }
 
@@ -187,11 +193,11 @@ fn get_policy_manager(
     )))
 }
 
-struct EngineState {
-    audit_buffer: Arc<holonomy_core::audit::ring_buffer::AuditRingBuffer>,
-    crypto_manager: Arc<CryptoManager>,
-    policy_manager: Arc<PolicyManager>,
-    governance_manager: Arc<GovernanceManager>,
+pub(crate) struct EngineState {
+    pub(crate) audit_buffer: Arc<holonomy_core::audit::ring_buffer::AuditRingBuffer>,
+    pub(crate) crypto_manager: Arc<CryptoManager>,
+    pub(crate) policy_manager: Arc<PolicyManager>,
+    pub(crate) governance_manager: Arc<GovernanceManager>,
 }
 
 static ENGINE_STATE: OnceLock<EngineState> = OnceLock::new();
@@ -412,7 +418,7 @@ fn build_engine_state(
     })
 }
 
-fn get_engine_state() -> Result<&'static EngineState, String> {
+pub(crate) fn get_engine_state() -> Result<&'static EngineState, String> {
     if let Some(state) = ENGINE_STATE.get() {
         return Ok(state);
     }
@@ -424,32 +430,73 @@ fn get_engine_state() -> Result<&'static EngineState, String> {
     Ok(ENGINE_STATE.get().unwrap())
 }
 
+pub(crate) fn resolve_required_user_context_arg(
+    user_context: Option<String>,
+    config: &holonomy_core::config::resolver::ResolvedConfiguration,
+) -> PyResult<String> {
+    let provider =
+        holonomy_core::auth::cloud_iam::normalize_identity_provider(&config.auth.provider)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    if let Some(s) = user_context {
+        return Ok(s);
+    }
+    if matches!(provider, "mock" | "aws_iam" | "gcp_iam") {
+        return Ok(String::new());
+    }
+    Err(pyo3::exceptions::PyValueError::new_err(
+        "MissingIdentityError: user_context is required",
+    ))
+}
+
 // @trace TASK-133
 pub(crate) async fn parse_user_context(
     user_context_str: &str,
     config: &holonomy_core::config::resolver::ResolvedConfiguration,
 ) -> Result<holonomy_core::auth::jwt_validator::UserContext, String> {
-    // Local Dev bypass: if mock mode and not a JWT token, treat as literal principal
-    if config.auth.provider == "mock" && !user_context_str.starts_with("eyJ") {
-        return Ok(holonomy_core::auth::jwt_validator::UserContext {
-            sub: Some(user_context_str.to_string()),
-            client_id: None,
-            email: None,
-            principals: vec![user_context_str.to_string()],
-            extra: std::collections::HashMap::new(),
-        });
+    match holonomy_core::auth::cloud_iam::normalize_identity_provider(&config.auth.provider)? {
+        "mock" => {
+            let principal = if user_context_str.trim().is_empty() {
+                "mock-user".to_string()
+            } else {
+                user_context_str.to_string()
+            };
+            return Ok(holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some(principal.clone()),
+                client_id: None,
+                email: None,
+                principals: vec![principal],
+                extra: std::collections::HashMap::new(),
+            });
+        }
+        "aws_iam" | "gcp_iam" => {
+            return holonomy_core::auth::cloud_iam::resolve_cloud_iam_identity(
+                &config.auth.provider,
+                &config.kms,
+            )
+            .await;
+        }
+        _ => {}
     }
 
-    let jwks_url = config.auth.jwks_url.clone();
-    if jwks_url.is_empty() {
-        return Err("MissingIdentityConfigurationError: jwks_url configuration is required. You must explicitly configure this to point to your Identity Provider's public keys.".to_string());
-    }
-
-    let audience = config.auth.audience.clone();
     let issuer = config.auth.issuer.clone();
     if issuer.is_empty() {
         return Err("MissingIdentityConfigurationError: issuer configuration is required. You must explicitly configure this to match your Identity Provider's issuer claim.".to_string());
     }
+
+    let jwks_url = if config.auth.jwks_url.is_empty() {
+        holonomy_core::auth::oidc::discover_jwks_uri(&issuer)
+            .await
+            .map_err(|e| {
+                format!(
+                    "MissingIdentityConfigurationError: jwks_url was not configured and OIDC discovery failed for issuer '{}': {}",
+                    issuer, e
+                )
+            })?
+    } else {
+        config.auth.jwks_url.clone()
+    };
+
+    let audience = config.auth.audience.clone();
 
     let validator =
         holonomy_core::auth::jwt_validator::JwtValidator::new(jwks_url, audience, issuer);
@@ -468,9 +515,7 @@ fn read(
     contract_json: Option<String>,
     assumed_role: Option<String>,
 ) -> PyResult<PyArrowType<arrow::array::ArrayData>> {
-    let user_ctx_str = user_context.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("MissingIdentityError: user_context is required")
-    })?;
+    let user_ctx_str = resolve_required_user_context_arg(user_context, get_config())?;
     let _ = filters_json; // intentionally unused for read
     let column_to_read = match columns_to_read {
         Some(mut cols) if !cols.is_empty() => cols.remove(0),
@@ -572,11 +617,9 @@ fn scan(
         ));
     }
 
-    let user_ctx_str = user_context.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("MissingIdentityError: user_context is required")
-    })?;
-    // @trace TASK-052
     let _config = get_config();
+    let user_ctx_str = resolve_required_user_context_arg(user_context, _config)?;
+    // @trace TASK-052
 
     let rt = get_runtime();
     let state = get_engine_state().map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
@@ -646,7 +689,10 @@ use holonomy_core::manager::write_orchestrator::WriteOrchestrator;
 
 /// Writes data implicitly using the globally resolved configuration.
 /// Parses the target to extract bucket, key, and potential endpoint
-fn parse_target(target: &str, config_endpoint: Option<String>) -> (String, String, Option<String>) {
+pub(crate) fn parse_target(
+    target: &str,
+    config_endpoint: Option<String>,
+) -> (String, String, Option<String>) {
     if target.starts_with("http://") || target.starts_with("https://") {
         let parts: Vec<&str> = target.split('/').collect();
         if parts.len() >= 5 {
@@ -655,7 +701,10 @@ fn parse_target(target: &str, config_endpoint: Option<String>) -> (String, Strin
             let key = parts[4..].join("/");
             return (bucket, key, Some(endpoint));
         }
-    } else if target.starts_with("s3://") || target.starts_with("r2://") {
+    } else if target.starts_with("s3://")
+        || target.starts_with("s3a://")
+        || target.starts_with("r2://")
+    {
         let parts: Vec<&str> = target.split('/').collect();
         if parts.len() >= 4 {
             let bucket = parts[2].to_string();
@@ -700,7 +749,7 @@ fn write(
             Some(config.storage.region.clone())
         };
 
-        let (bucket, key, endpoint) = parse_target(&target, storage_endpoint);
+        let (bucket, _key, endpoint) = parse_target(&target, storage_endpoint);
         let uploader: Arc<dyn holonomy_core::crypto::pme_encrypt::StorageUploader> = if target
             .starts_with("file://")
         {
@@ -722,7 +771,7 @@ fn write(
         orchestrator
             .write(
                 &batch.0,
-                &key,
+                &target,
                 purpose.as_deref(),
                 &user_ctx_str,
                 contract_json.as_deref(),
@@ -764,6 +813,128 @@ fn _cli_main(args: Vec<String>) -> PyResult<()> {
     Ok(())
 }
 
+fn effective_auth_with_env_fallback(
+    base: &holonomy_core::config::resolver::ResolvedAuthConfig,
+) -> holonomy_core::config::resolver::ResolvedAuthConfig {
+    let mut auth = base.clone();
+    if auth.issuer.trim().is_empty()
+        && let Ok(v) = std::env::var("HOLONOMY_ISSUER")
+    {
+        auth.issuer = v;
+    }
+    if auth.client_id.trim().is_empty()
+        && let Ok(v) = std::env::var("HOLONOMY_CLIENT_ID")
+    {
+        auth.client_id = v;
+    }
+    if auth
+        .client_secret
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+        && let Ok(v) = std::env::var("HOLONOMY_CLIENT_SECRET")
+        && !v.trim().is_empty()
+    {
+        auth.client_secret = Some(v);
+    }
+    if auth
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+        && let Ok(v) = std::env::var("HOLONOMY_AUTH_SCOPE")
+        && !v.trim().is_empty()
+    {
+        auth.scope = Some(v);
+    }
+    auth
+}
+
+#[pyfunction]
+fn _active_identity_provider() -> PyResult<String> {
+    let provider = get_config().auth.provider.trim();
+    if !provider.is_empty() {
+        return holonomy_core::auth::cloud_iam::normalize_identity_provider(provider)
+            .map(str::to_string)
+            .map_err(pyo3::exceptions::PyValueError::new_err);
+    }
+    if let Ok(v) = std::env::var("HOLONOMY_IDENTITY_PROVIDER")
+        .or_else(|_| std::env::var("HOLONOMY_AUTH_PROVIDER"))
+    {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return holonomy_core::auth::cloud_iam::normalize_identity_provider(trimmed)
+                .map(str::to_string)
+                .map_err(pyo3::exceptions::PyValueError::new_err);
+        }
+    }
+    Ok("oidc".to_string())
+}
+
+#[pyfunction]
+fn _is_mock_identity() -> bool {
+    _active_identity_provider().is_ok_and(|p| p == "mock")
+}
+
+#[pyfunction]
+fn _resolve_cloud_iam_identity(py: Python<'_>) -> PyResult<String> {
+    let config = get_config();
+    let provider = _active_identity_provider()?;
+    let rt = get_runtime();
+    let ctx = py
+        .detach(|| {
+            rt.block_on(async {
+                holonomy_core::auth::cloud_iam::resolve_cloud_iam_identity(&provider, &config.kms)
+                    .await
+            })
+        })
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    if provider == "gcp_iam"
+        && let Some(email) = ctx.email.clone()
+    {
+        return Ok(email);
+    }
+    Ok(ctx.identity())
+}
+
+#[pyfunction]
+fn _refresh_credentials_file(path: String) -> PyResult<String> {
+    let rt = get_runtime();
+    let auth_cfg = effective_auth_with_env_fallback(&get_config().auth);
+    let refreshed = rt
+        .block_on(async {
+            holonomy_core::auth::oidc::refresh_credentials_file(
+                std::path::Path::new(&path),
+                &auth_cfg,
+            )
+            .await
+        })
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    Ok(refreshed.access_token.clone())
+}
+
+#[pyfunction]
+fn _fetch_client_credentials_token() -> PyResult<Option<String>> {
+    let auth_cfg = effective_auth_with_env_fallback(&get_config().auth);
+    let has_secret = auth_cfg
+        .client_secret
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_secret {
+        return Ok(None);
+    }
+
+    let rt = get_runtime();
+    let creds = rt
+        .block_on(async {
+            holonomy_core::auth::oidc::fetch_client_credentials_token(&auth_cfg).await
+        })
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    Ok(Some(creds.access_token.clone()))
+}
+
+pub mod iceberg;
 pub mod writer;
 
 /// A Python module implemented in Rust.
@@ -774,8 +945,15 @@ fn _holonomy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(scan, m)?)?;
     m.add_function(wrap_pyfunction!(write, m)?)?;
+    m.add_function(wrap_pyfunction!(iceberg::iceberg_scan_planned, m)?)?;
+    m.add_function(wrap_pyfunction!(iceberg::iceberg_write_data_file, m)?)?;
     m.add_function(wrap_pyfunction!(_get_active_config, m)?)?;
     m.add_function(wrap_pyfunction!(_cli_main, m)?)?;
+    m.add_function(wrap_pyfunction!(_active_identity_provider, m)?)?;
+    m.add_function(wrap_pyfunction!(_is_mock_identity, m)?)?;
+    m.add_function(wrap_pyfunction!(_resolve_cloud_iam_identity, m)?)?;
+    m.add_function(wrap_pyfunction!(_refresh_credentials_file, m)?)?;
+    m.add_function(wrap_pyfunction!(_fetch_client_credentials_token, m)?)?;
     Ok(())
 }
 
@@ -813,6 +991,8 @@ mod tests {
                 issuer: "".to_string(),
                 client_id: "".to_string(),
                 credential_file: None,
+                client_secret: None,
+                scope: None,
             },
             telemetry: ResolvedTelemetryConfig {
                 endpoint: "".to_string(),
@@ -863,6 +1043,8 @@ mod tests {
                 issuer: "http://localhost:8080/issuer".to_string(),
                 client_id: "".to_string(),
                 credential_file: None,
+                client_secret: None,
+                scope: None,
             },
             telemetry: holonomy_core::config::resolver::ResolvedTelemetryConfig {
                 endpoint: "".to_string(),

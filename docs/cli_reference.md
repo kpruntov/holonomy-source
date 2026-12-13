@@ -15,7 +15,7 @@ holonomy inspect r2://my-cloudflare-bucket/dataset-v1/
 ```
 
 ### AWS / R2 Authentication (SigV4)
-The `inspect` command utilizes the official `aws-sdk-s3` Rust crate, enabling full support for authenticated Range requests against private buckets.
+The `inspect` command uses the official `aws-sdk-s3` Rust crate, enabling full support for authenticated Range requests against private buckets.
 To authenticate, you must set standard AWS environment variables (or load them from an `.env` file):
 
 - `AWS_ACCESS_KEY_ID`: Your AWS or Cloudflare R2 Access Key
@@ -73,14 +73,45 @@ holonomy verify <path/to/policy.json> <public_key_hex> [--signature <signature_h
 If the policy file is a JSON `PolicyEnvelope` containing a `.signature` field, the `--signature` argument is entirely optional, drastically improving DX.
 
 ## Authentication (`holonomy auth`)
-To interact with centralized services or run commands that require identity (e.g., pulling policies), you can authenticate via the OIDC Device Authorization Flow:
+Inspect your resolved identity across **all four providers** (`mock`, `aws_iam`, `gcp_iam`, and `oidc`), or authenticate interactively and fetch tokens in `oidc` mode:
+
+### Checking Your Active Identity (`holonomy auth status`)
+Run `holonomy auth status` after configuring or switching `[auth] provider` / `HOLONOMY_IDENTITY_PROVIDER`:
+```bash
+holonomy auth status
+```
+
+- **`aws_iam` mode:** Invokes AWS STS `GetCallerIdentity` live and prints your verified caller ARN, email/session, and normalized `Policy Principals` (role name, IAM role ARN, full STS ARN, session email).
+- **`gcp_iam` mode:** Validates your active GCP Application Default Credentials (`gcloud auth application-default login` or `kms.credential`/`kms.token_file_path`) against Google `tokeninfo` and prints your verified email, `sub`, and `Policy Principals`.
+- **`oidc` mode *(default)*:** Inspects your active credential source, token expiry, refresh token status, decoded claims (`sub`, `email`, `iss`, `aud`), `Policy Principals`, and live JWKS verification.
+- **`mock` mode:** Confirms that OIDC and Cloud IAM checks are bypassed for local development (`"mock-user"` / explicit `user_context`).
+
+### OIDC Login, Token Renewal, and Logout (`oidc` Mode)
+*(In `aws_iam` mode use `aws sso login` or IAM roles; in `gcp_iam` mode use `gcloud auth application-default login` or ADC. The subcommands below apply to `oidc` mode using `{issuer}/.well-known/openid-configuration`:)*
 
 ```bash
-holonomy auth login
-```
-This authenticates your CLI session via your configured OIDC issuer and client ID and saves credentials locally (`~/.holonomy/credentials`).
+# First-time OIDC onboarding (discovers endpoints and saves [auth] to user config)
+holonomy auth login --issuer https://sso.company.com/realms/data --client-id holonomy-cli
 
-To clear cached local credentials (and revoke the token if supported by your IdP):
+# Subsequent logins using saved/project config
+holonomy auth login
+
+# Force device flow or skip auto-opening a browser (e.g., remote SSH sessions)
+holonomy auth login --flow device --no-browser
+```
+
+- **Local desktop flow:** Uses Authorization Code + PKCE over an ephemeral loopback listener (`http://127.0.0.1:<port>/callback`) and opens your browser automatically.
+- **Headless fallback:** Uses RFC 8628 Device Authorization Flow when running over SSH/CI or without a desktop display.
+- **Credential persistence:** Saves access and refresh tokens in `~/.holonomy/credentials` (`0600` permissions on Unix) for automatic silent renewal.
+- **Login flags:** `--issuer`, `--client-id`, `--audience`, `--jwks-url`, `--scope`, `--flow <auto|browser|device>`, `--no-browser`, `--redirect-port`, `--save-config`, `--no-save-config`.
+
+To print a fresh OIDC access token (silently refreshing cached credentials or exchanging `client_credentials` when `HOLONOMY_CLIENT_SECRET` / `--client-secret` is supplied):
+```bash
+holonomy auth token
+holonomy auth token --issuer https://sso.company.com/realms/data --client-id etl-job --client-secret "$SECRET"
+```
+
+To revoke cached OIDC access/refresh tokens via RFC 7009 and remove local credentials:
 ```bash
 holonomy auth logout
 ```
@@ -105,5 +136,9 @@ Push a local Data Contract JSON file to your remote schema registry bucket (`pol
 holonomy contract publish s3://data-lake/sales/dataset.parquet --file local_contract.json
 # Or override the registry bucket explicitly:
 holonomy contract publish s3://data-lake/sales/dataset.parquet -f local_contract.json -b r2://my-policy-bucket
+
+# For Apache Iceberg tables, publish by table storage location or table identifier:
+holonomy contract publish s3://warehouse/analytics/users --file users_contract.json
+holonomy contract publish analytics.users --file users_contract.json
 ```
-The CLI translates the target URI into the URL-safe Base64 key (`base64_url_safe(target_uri).json`) expected by `S3SchemaRegistryProvider`.
+The CLI translates the target URI (or Iceberg table identifier) into the URL-safe Base64 key (`base64_url_safe(target_uri).json`) expected by `S3SchemaRegistryProvider`. For Iceberg tables, `write_iceberg` checks `<table_location>`, `<table_location>/`, `<table_identifier>`, and `iceberg://<table_identifier>` in that order.

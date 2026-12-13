@@ -85,3 +85,10 @@ Errors include:
 *   `RangeViolation`: A numeric value fell outside the allowed `min` or `max`.
 *   `EnumViolation`: A string value was not in the column's `allowed_values` list.
 *   `TypeMismatch`: The underlying Arrow physical type could not be validated against the rule.
+
+## Contracts for Apache Iceberg Tables
+
+When writing to catalog-managed Iceberg tables via `holonomy.write_iceberg()`, `holonomy.iceberg.append()`, or `holonomy.iceberg.overwrite()`, `S3SchemaRegistryProvider` searches your central policy bucket by table location first (`s3://warehouse/analytics/users`, with or without trailing `/`) and then by table identifier (`analytics.users` or `iceberg://analytics.users`) before falling back to explicit `contract_json` or `.holonomy_contract.json`.
+
+- **Publish by location or identifier:** Register canonical table contracts with `holonomy contract publish s3://warehouse/analytics/users --file users_contract.json` (or `holonomy contract publish analytics.users --file users_contract.json`).
+- **Schema evolution compatibility:** When renaming an encrypted Iceberg column via `table.update_schema()`, update your contract so both legacy and renamed column names (or the active table schema's column names and `"tags"`) are mapped cleanly to the required semantic tags such as `["pii"]`. Mark evolved nullable/optional columns `"required": false` so appending batches with historical nulls or evolved schemas validates accurately. See [Cookbook: Apache Iceberg & Catalogs](cookbook_iceberg_catalogs.md) for a worked schema-evolution example.

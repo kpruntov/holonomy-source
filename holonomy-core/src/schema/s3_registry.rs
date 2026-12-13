@@ -1,5 +1,5 @@
 // @trace TASK-077
-use crate::manager::governance_manager::SchemaRegistryProvider;
+use crate::manager::governance_manager::{SchemaRegistryProvider, table_contract_candidates};
 use aws_sdk_s3::Client;
 
 pub struct S3SchemaRegistryProvider {
@@ -77,6 +77,20 @@ impl S3SchemaRegistryProvider {
             .map_err(|e| format!("Failed to upload contract to S3: {}", e))?;
 
         Ok(key)
+    }
+
+    /// Resolves an Iceberg table contract using canonical location and identifier candidate keys.
+    pub fn resolve_table_contract(
+        &self,
+        table_identifier: &str,
+        table_location: Option<&str>,
+    ) -> Option<String> {
+        for candidate in table_contract_candidates(table_identifier, table_location) {
+            if let Some(contract) = self.resolve_contract(&candidate) {
+                return Some(contract);
+            }
+        }
+        None
     }
 }
 

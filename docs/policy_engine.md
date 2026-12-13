@@ -35,6 +35,17 @@ Holonomy enforces strict edge-linting constraints for data writes by resolving D
 
 *For detailed schema definitions on creating these files, see the [Contract Authoring Guide](contract_authoring.md).*
 
+### Apache Iceberg Table Resolution
+For Apache Iceberg tables (`holonomy[iceberg]`), `S3SchemaRegistryProvider` and `PolicyManager` resolve canonical table artifacts deterministically across both storage location and catalog identifier:
+
+- **Table Data Contract Lookup (`resolve_table_contract`):** `S3SchemaRegistryProvider` queries `<policy_bucket>` in order for:
+  1. `<table_location>` (trimmed, without trailing `/`)
+  2. `<table_location>/`
+  3. `<table_identifier>` (e.g., `analytics.users`)
+  4. `iceberg://<table_identifier>`
+  If none is found in the registry, `write_iceberg` falls back to explicit `contract_json` and then local `.holonomy_contract.json`.
+- **Table-Scoped Policy Discovery (`resolve_table_scoped_policy`):** Discovers and verifies signed policy manifests under `<table_location>`, falling back to `<table_identifier>` only when `<table_location>` is empty, missing, or yields zero manifests. Signature, expiration, or parse failures fail closed immediately, and zero discovered manifests never fall back to an unsigned unencrypted mode. Tables with `encryption.required_tags` or `encryption.required_columns` enforce mandatory PME encryption (`Required`); verified signed policies intentionally omitting encryption rules classify as `ExplicitSoftMigration`.
+
 ## Centralized Policy Manifests
 
 Holonomy prevents local configuration tampering through centralized, cryptographically signed policy manifests. 
@@ -84,20 +95,18 @@ The Policy Manifest includes a `purpose_bindings` mapping that links a business 
 ### Cryptographic Signatures
 Policies must be signed by an authorized administrator (via `ed25519_dalek` elliptic curve signatures). If a malicious user attempts to modify their local copy of the policy to grant themselves access, the `PolicyManager::verify_signatures` routine will immediately reject the tampered policy and block all decryption attempts.
 
-### Role-Based Access Control (RBAC) via IdP Groups
-Policies map active roles (Principals) to data assets. The strings you define in your policy (like `"data_scientist"`) must exactly match the Groups or Roles returned in the user's JWT from your Enterprise IdP (e.g., Azure AD, Okta, Keycloak). When a user authenticates, Holonomy cross-references their IdP groups against this policy to dynamically enforce access.
+### Role-Based Access Control (RBAC) Across OIDC & Cloud IAM
+Policies map active roles or cloud identities (`principals`) to data assets. The keys in your policy's `principals` map must match at least one principal resolved by your active `[auth] provider` (run `holonomy auth status` in any environment to inspect the exact `Policy Principals` list):
 
-## Enterprise IdP Integration (JWT Validation)
-Holonomy supports native integration with Enterprise Identity Providers (IdPs) like Okta, Azure AD, or Ping Identity.
+- **OIDC / JWT (`provider = "oidc"`):** Extracts `sub`, `client_id`, `groups`, `roles`, and `realm_access.roles` from your Enterprise IdP (Azure Entra, Okta, Keycloak, Auth0).
+- **AWS IAM (`provider = "aws_iam"`):** Normalizes the AWS STS caller ARN into four keys—the short role/user name (e.g., `"DataScientistRole"`), canonical IAM role ARN (`"arn:aws:iam::123456789012:role/DataScientistRole"`), full STS caller ARN, and session email when present.
+- **GCP IAM (`provider = "gcp_iam"`):** Uses the verified Google email address (e.g., `"etl-worker@my-proj.iam.gserviceaccount.com"`) and numeric Google `sub`.
+- **Mock Mode (`provider = "mock"`):** Matches the literal `user_context` string passed by the caller (or `"mock-user"` when omitted).
 
-Instead of passing opaque user identifiers to the read/write APIs, clients pass standard OIDC/OAuth JSON Web Tokens (JWTs). 
+## Identity Provider Integration (Cloud IAM & JWT Validation)
+Holonomy enforces cryptographic identity resolution before evaluating policies or unwrapping keys:
 
-Holonomy cryptographically validates these JWTs by:
+- **Zero-OIDC Cloud IAM (`aws_iam` / `gcp_iam`):** Calls AWS STS `GetCallerIdentity` or Google OAuth2 `tokeninfo` live (with a 300-second volatile cache) using native AWS SDK credentials or GCP Application Default Credentials (`gcloud`), rejecting unverified or invalid callers fail-closed.
+- **OIDC / OAuth2 JWTs (`oidc`):** Fetches the IdP's JSON Web Key Set (JWKS) endpoint (via explicit `jwks_url` or automatic OIDC Discovery from `issuer`), matches the RSA signing key via `kid` (`RS256`, `RS384`, `RS512`), validates `iss`, `aud` (when configured), and `exp`, and extracts `sub`, `client_id`, `email`, `groups`, `roles`, and `realm_access.roles` into `UserContext`.
 
-1. Fetching the IdP's JSON Web Key Set (JWKS) endpoint.
-2. Locating the appropriate RSA public key via the `kid` header.
-3. Verifying the token's RSA signature (`RS256`, `RS384`, `RS512`).
-4. Checking the `aud` (Audience) and `exp` (Expiration) claims securely.
-5. Extracting `sub`, `email`, and `groups` claims to construct the `UserContext` for deterministic Role-Based Access Control.
-
-**Recommendation for Users:** Ensure your application always instantiates `JwtValidator` with the exact JWKS URI of your trusted IdP and your expected Audience string to prevent cross-service token replay attacks.
+**Recommendation for Users:** See [Authentication & Identity Providers](infrastructure.md#authentication--identity-providers) to compare `aws_iam`, `gcp_iam`, and `oidc`. When using `oidc`, configure your trusted `issuer` (and `audience` if enforced by your IdP) to prevent cross-service token replay attacks.

@@ -41,10 +41,106 @@ pub trait IngestionProvider: Send + Sync {
     ) -> Result<parquet::file::metadata::ParquetMetaData, IngestionError>;
 }
 
+/// Short-lived catalog-vended S3 STS credentials for table-scoped storage access.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VendedStorageCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+}
+
+impl std::fmt::Debug for VendedStorageCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VendedStorageCredentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .finish()
+    }
+}
+
+impl Drop for VendedStorageCredentials {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.secret_access_key.zeroize();
+        if let Some(ref mut token) = self.session_token {
+            token.zeroize();
+        }
+    }
+}
+
+/// Fail-closed fallback provider used when vended credentials handle I/O so no ambient
+/// AWS credential / IMDS probes can run.
+pub struct DisabledIngestionProvider;
+
+#[async_trait::async_trait]
+impl IngestionProvider for DisabledIngestionProvider {
+    async fn fetch_byte_range(
+        &self,
+        _url: &str,
+        _range: Range<usize>,
+    ) -> Result<Bytes, IngestionError> {
+        Err(IngestionError::ParseFailed(
+            "Ambient fallback S3 provider disabled when vended credentials are active".to_string(),
+        ))
+    }
+
+    async fn fetch_entire_file(&self, _url: &str) -> Result<Bytes, IngestionError> {
+        Err(IngestionError::ParseFailed(
+            "Ambient fallback S3 provider disabled when vended credentials are active".to_string(),
+        ))
+    }
+
+    async fn fetch_multiple_ranges(
+        &self,
+        _url: &str,
+        _ranges: Vec<Range<usize>>,
+    ) -> Result<Vec<Bytes>, IngestionError> {
+        Err(IngestionError::ParseFailed(
+            "Ambient fallback S3 provider disabled when vended credentials are active".to_string(),
+        ))
+    }
+
+    async fn fetch_parquet_metadata(
+        &self,
+        _url: &str,
+        _decryption_props: Option<parquet::encryption::decrypt::FileDecryptionProperties>,
+    ) -> Result<parquet::file::metadata::ParquetMetaData, IngestionError> {
+        Err(IngestionError::ParseFailed(
+            "Ambient fallback S3 provider disabled when vended credentials are active".to_string(),
+        ))
+    }
+}
+
+/// Validates that an S3/object-store endpoint URL uses `http://` or `https://` with a non-empty host.
+pub fn validate_http_endpoint_url(endpoint: &str) -> Result<String, String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err("Empty S3 endpoint URL".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid S3 endpoint URL '{}': {}", trimmed, e))?;
+    if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none() {
+        return Err(format!(
+            "S3 endpoint URL '{}' must use http:// or https:// with a valid host",
+            trimmed
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// S3/HTTP client for targeted byte-range requests.
 pub struct S3Client {
     client: Client,
     pub sdk_config: Option<aws_config::SdkConfig>,
+    isolated_vended: bool,
 }
 
 #[derive(Debug)]
@@ -90,7 +186,45 @@ impl S3Client {
             .build()
             .unwrap_or_else(|_| Client::new());
 
-        Self { client, sdk_config }
+        Self {
+            client,
+            sdk_config,
+            isolated_vended: false,
+        }
+    }
+
+    /// Constructs an `S3Client` configured with explicit catalog-vended credentials,
+    /// without inheriting ambient host AWS credentials or endpoint environment variables.
+    pub fn from_vended_credentials(vended: &VendedStorageCredentials) -> Self {
+        let creds = aws_credential_types::Credentials::new(
+            vended.access_key_id.clone(),
+            vended.secret_access_key.clone(),
+            vended.session_token.clone(),
+            None,
+            "vended",
+        );
+        let region_name = vended
+            .region
+            .clone()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| "us-east-1".to_string());
+
+        let mut builder = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .credentials_provider(
+                aws_credential_types::provider::SharedCredentialsProvider::new(creds),
+            )
+            .region(aws_config::Region::new(region_name));
+
+        if let Some(ep) = &vended.endpoint
+            && !ep.trim().is_empty()
+        {
+            builder = builder.endpoint_url(ep.clone());
+        }
+
+        let mut s3 = Self::new(Some(builder.build()));
+        s3.isolated_vended = true;
+        s3
     }
 
     pub fn parse_url(&self, url: &str) -> Result<ParsedS3Url, IngestionError> {
@@ -105,56 +239,62 @@ impl S3Client {
             .as_ref()
             .and_then(|c| c.endpoint_url().map(|s| s.to_string()))
             .or_else(|| {
-                std::env::var("AWS_ENDPOINT_URL_S3")
-                    .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
-                    .ok()
+                if self.isolated_vended {
+                    None
+                } else {
+                    std::env::var("AWS_ENDPOINT_URL_S3")
+                        .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
+                        .ok()
+                }
             });
 
-        let (bucket, key) = if url.starts_with("s3://") || url.starts_with("r2://") {
-            let without_scheme = url
-                .strip_prefix("s3://")
-                .or_else(|| url.strip_prefix("r2://"))
-                .unwrap_or(url);
+        let (bucket, key) =
+            if url.starts_with("s3://") || url.starts_with("s3a://") || url.starts_with("r2://") {
+                let without_scheme = url
+                    .strip_prefix("s3://")
+                    .or_else(|| url.strip_prefix("s3a://"))
+                    .or_else(|| url.strip_prefix("r2://"))
+                    .unwrap_or(url);
 
-            let slash_idx = without_scheme.find('/').ok_or_else(|| {
-                IngestionError::ParseFailed("Missing key in S3/R2 URL".to_string())
-            })?;
+                let slash_idx = without_scheme.find('/').ok_or_else(|| {
+                    IngestionError::ParseFailed("Missing key in S3/R2 URL".to_string())
+                })?;
 
-            let bucket = &without_scheme[..slash_idx];
-            let key = &without_scheme[slash_idx + 1..];
-            (bucket.to_string(), key.to_string())
-        } else if url.starts_with("http://") || url.starts_with("https://") {
-            let without_scheme = url
-                .strip_prefix("http://")
-                .or_else(|| url.strip_prefix("https://"))
-                .unwrap_or(url);
+                let bucket = &without_scheme[..slash_idx];
+                let key = &without_scheme[slash_idx + 1..];
+                (bucket.to_string(), key.to_string())
+            } else if url.starts_with("http://") || url.starts_with("https://") {
+                let without_scheme = url
+                    .strip_prefix("http://")
+                    .or_else(|| url.strip_prefix("https://"))
+                    .unwrap_or(url);
 
-            let slash_idx = without_scheme.find('/').unwrap_or(without_scheme.len());
-            let domain = &without_scheme[..slash_idx];
-            let path = if slash_idx < without_scheme.len() {
-                &without_scheme[slash_idx + 1..]
-            } else {
-                ""
-            };
-
-            if domain.contains(".s3.") {
-                let bucket = domain.split('.').next().unwrap_or("").to_string();
-                (bucket, path.to_string())
-            } else {
-                let bucket_slash = path.find('/').unwrap_or(path.len());
-                let bucket = &path[..bucket_slash];
-                let key = if bucket_slash < path.len() {
-                    &path[bucket_slash + 1..]
+                let slash_idx = without_scheme.find('/').unwrap_or(without_scheme.len());
+                let domain = &without_scheme[..slash_idx];
+                let path = if slash_idx < without_scheme.len() {
+                    &without_scheme[slash_idx + 1..]
                 } else {
                     ""
                 };
-                (bucket.to_string(), key.to_string())
-            }
-        } else {
-            return Err(IngestionError::ParseFailed(
-                "Unsupported URL scheme".to_string(),
-            ));
-        };
+
+                if domain.contains(".s3.") {
+                    let bucket = domain.split('.').next().unwrap_or("").to_string();
+                    (bucket, path.to_string())
+                } else {
+                    let bucket_slash = path.find('/').unwrap_or(path.len());
+                    let bucket = &path[..bucket_slash];
+                    let key = if bucket_slash < path.len() {
+                        &path[bucket_slash + 1..]
+                    } else {
+                        ""
+                    };
+                    (bucket.to_string(), key.to_string())
+                }
+            } else {
+                return Err(IngestionError::ParseFailed(
+                    "Unsupported URL scheme".to_string(),
+                ));
+            };
 
         let http_url = if url.starts_with("http://") || url.starts_with("https://") {
             url.to_string()
@@ -162,8 +302,11 @@ impl S3Client {
             let ep = ep.trim_end_matches('/');
             format!("{}/{}/{}", ep, bucket, key)
         } else if url.starts_with("r2://") {
-            let account_id =
-                std::env::var("CF_ACCOUNT_ID").unwrap_or_else(|_| "unknown_account".to_string());
+            let account_id = if self.isolated_vended {
+                "unknown_account".to_string()
+            } else {
+                std::env::var("CF_ACCOUNT_ID").unwrap_or_else(|_| "unknown_account".to_string())
+            };
             format!(
                 "https://{}.r2.cloudflarestorage.com/{}/{}",
                 account_id, bucket, key
@@ -283,6 +426,9 @@ impl IngestionProvider for S3Client {
         url: &str,
         range: Range<usize>,
     ) -> Result<Bytes, IngestionError> {
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
         let parsed = self.parse_url(url)?;
         let range_header = format!("bytes={}-{}", range.start, range.end - 1);
         let mut request = self
@@ -412,13 +558,13 @@ use parquet::file::statistics::Statistics;
 use serde::{Deserialize, Serialize};
 
 // @trace TASK-053
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PredicateValue {
     Int64(i64),
     String(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum Predicate {
     Eq {
@@ -442,40 +588,86 @@ pub enum Predicate {
 impl Predicate {
     pub fn parse_filter(filter_str: &str) -> Option<Self> {
         let operators = ["==", "!=", "=", ">", "<"];
-        for op in operators {
-            if let Some(idx) = filter_str.find(op) {
-                let col = filter_str[..idx].trim().to_string();
-                let val_str = filter_str[idx + op.len()..].trim();
-                let val = if val_str.starts_with('\'') && val_str.ends_with('\'') {
-                    PredicateValue::String(val_str[1..val_str.len() - 1].to_string())
-                } else if let Ok(num) = val_str.parse::<i64>() {
-                    PredicateValue::Int64(num)
-                } else {
-                    PredicateValue::String(val_str.to_string())
-                };
+        let mut found: Option<(usize, &str)> = None;
+        let mut in_single_quote = false;
+        let mut escaped = false;
 
-                return match op {
-                    "==" | "=" => Some(Predicate::Eq {
-                        column: col,
-                        value: val,
-                    }),
-                    "!=" => Some(Predicate::Neq {
-                        column: col,
-                        value: val,
-                    }),
-                    ">" => Some(Predicate::Gt {
-                        column: col,
-                        value: val,
-                    }),
-                    "<" => Some(Predicate::Lt {
-                        column: col,
-                        value: val,
-                    }),
-                    _ => None,
-                };
+        for (byte_idx, ch) in filter_str.char_indices() {
+            if in_single_quote {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == '\'' {
+                    in_single_quote = false;
+                }
+                continue;
+            }
+            if ch == '\'' {
+                in_single_quote = true;
+                continue;
+            }
+
+            let rest = &filter_str[byte_idx..];
+            for op in operators {
+                if rest.starts_with(op) {
+                    found = Some((byte_idx, op));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
             }
         }
-        None
+
+        let (idx, op) = found?;
+        let col = filter_str[..idx].trim().to_string();
+        if col.is_empty() {
+            return None;
+        }
+        let val_str = filter_str[idx + op.len()..].trim();
+        let val = if val_str.starts_with('\'') && val_str.ends_with('\'') && val_str.len() >= 2 {
+            let inner = &val_str[1..val_str.len() - 1];
+            let mut unescaped = String::with_capacity(inner.len());
+            let mut chars = inner.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\\' && chars.peek() == Some(&'\'') {
+                    unescaped.push('\'');
+                    chars.next();
+                } else {
+                    unescaped.push(c);
+                }
+            }
+            PredicateValue::String(unescaped)
+        } else if let Ok(num) = val_str.parse::<i64>() {
+            PredicateValue::Int64(num)
+        } else {
+            PredicateValue::String(val_str.to_string())
+        };
+
+        match op {
+            "==" | "=" => Some(Predicate::Eq {
+                column: col,
+                value: val,
+            }),
+            "!=" => Some(Predicate::Neq {
+                column: col,
+                value: val,
+            }),
+            ">" => Some(Predicate::Gt {
+                column: col,
+                value: val,
+            }),
+            "<" => Some(Predicate::Lt {
+                column: col,
+                value: val,
+            }),
+            _ => None,
+        }
     }
 
     pub fn column(&self) -> &str {
@@ -484,6 +676,27 @@ impl Predicate {
             Predicate::Neq { column, .. } => column,
             Predicate::Gt { column, .. } => column,
             Predicate::Lt { column, .. } => column,
+        }
+    }
+
+    pub fn with_column(&self, new_column: String) -> Self {
+        match self {
+            Predicate::Eq { value, .. } => Predicate::Eq {
+                column: new_column,
+                value: value.clone(),
+            },
+            Predicate::Neq { value, .. } => Predicate::Neq {
+                column: new_column,
+                value: value.clone(),
+            },
+            Predicate::Gt { value, .. } => Predicate::Gt {
+                column: new_column,
+                value: value.clone(),
+            },
+            Predicate::Lt { value, .. } => Predicate::Lt {
+                column: new_column,
+                value: value.clone(),
+            },
         }
     }
 
@@ -573,7 +786,7 @@ impl Predicate {
                     value: PredicateValue::String(v),
                     ..
                 },
-                _,
+                Statistics::ByteArray(_),
             ) => {
                 if let (Some(min_bytes), Some(max_bytes)) =
                     (stats.min_bytes_opt(), stats.max_bytes_opt())
@@ -614,6 +827,16 @@ impl S3Client {
         result
     }
 
+    fn find_primitive_leaf_index(
+        schema_descr: &parquet::schema::types::SchemaDescriptor,
+        column_name: &str,
+    ) -> Option<usize> {
+        schema_descr
+            .columns()
+            .iter()
+            .position(|c| c.path().parts().len() == 1 && c.path().parts()[0] == column_name)
+    }
+
     /// Evaluates predicates against Parquet row group stats to prune blocks before I/O (LF-033).
     pub fn get_pruned_column_byte_ranges(
         metadata: &parquet::file::metadata::ParquetMetaData,
@@ -622,26 +845,15 @@ impl S3Client {
     ) -> Vec<Range<usize>> {
         let mut ranges = Vec::new();
 
-        let file_metadata = metadata.file_metadata();
-        let schema = file_metadata.schema();
-        let col_idx = schema
-            .get_fields()
-            .iter()
-            .position(|c| c.name() == column_name);
+        let schema_descr = metadata.file_metadata().schema_descr();
+        let col_idx = Self::find_primitive_leaf_index(schema_descr, column_name);
 
         if let Some(idx) = col_idx {
             for row_group in metadata.row_groups() {
                 let mut keep = true;
                 for predicate in predicates {
-                    let pred_col_idx = schema.get_fields().iter().position(|c| {
-                        c.name()
-                            == match predicate {
-                                Predicate::Eq { column, .. } => column,
-                                Predicate::Neq { column, .. } => column,
-                                Predicate::Gt { column, .. } => column,
-                                Predicate::Lt { column, .. } => column,
-                            }
-                    });
+                    let pred_col_idx =
+                        Self::find_primitive_leaf_index(schema_descr, predicate.column());
 
                     if let Some(p_idx) = pred_col_idx
                         && let Some(col_chunk) = row_group.columns().get(p_idx)
@@ -671,26 +883,15 @@ impl S3Client {
     ) -> Vec<usize> {
         let mut row_groups = Vec::new();
 
-        let file_metadata = metadata.file_metadata();
-        let schema = file_metadata.schema();
-        let col_idx = schema
-            .get_fields()
-            .iter()
-            .position(|c| c.name() == column_name);
+        let schema_descr = metadata.file_metadata().schema_descr();
+        let col_idx = Self::find_primitive_leaf_index(schema_descr, column_name);
 
         if col_idx.is_some() {
             for (i, row_group) in metadata.row_groups().iter().enumerate() {
                 let mut keep = true;
                 for predicate in predicates {
-                    let pred_col_idx = schema.get_fields().iter().position(|c| {
-                        c.name()
-                            == match predicate {
-                                Predicate::Eq { column, .. } => column,
-                                Predicate::Neq { column, .. } => column,
-                                Predicate::Gt { column, .. } => column,
-                                Predicate::Lt { column, .. } => column,
-                            }
-                    });
+                    let pred_col_idx =
+                        Self::find_primitive_leaf_index(schema_descr, predicate.column());
 
                     if let Some(p_idx) = pred_col_idx
                         && let Some(col_chunk) = row_group.columns().get(p_idx)
@@ -787,5 +988,47 @@ impl parquet::arrow::async_reader::AsyncFileReader for S3AsyncFileReader {
                 .map(std::sync::Arc::new)
                 .map_err(|e| parquet::errors::ParquetError::General(format!("{:?}", e)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vended_creds_debug_redacts_secrets() {
+        let creds = VendedStorageCredentials {
+            access_key_id: "AKIAEXAMPLE".to_string(),
+            secret_access_key: "super-secret-key".to_string(),
+            session_token: Some("super-secret-token".to_string()),
+            endpoint: Some("https://s3.example.com".to_string()),
+            region: Some("us-east-1".to_string()),
+        };
+        let dbg = format!("{:?}", creds);
+        assert!(dbg.contains("AKIAEXAMPLE"));
+        assert!(!dbg.contains("super-secret-key"));
+        assert!(!dbg.contains("super-secret-token"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_parse_filter_respects_quotes_and_escapes() {
+        let p = Predicate::parse_filter("tag != 'a==b'").unwrap();
+        match p {
+            Predicate::Neq { column, value } => {
+                assert_eq!(column, "tag");
+                assert!(matches!(value, PredicateValue::String(s) if s == "a==b"));
+            }
+            _ => panic!("Expected Neq"),
+        }
+
+        let p2 = Predicate::parse_filter("name == 'O\\'Brien'").unwrap();
+        match p2 {
+            Predicate::Eq { column, value } => {
+                assert_eq!(column, "name");
+                assert!(matches!(value, PredicateValue::String(s) if s == "O'Brien"));
+            }
+            _ => panic!("Expected Eq"),
+        }
     }
 }

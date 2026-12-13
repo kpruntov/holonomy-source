@@ -1,7 +1,7 @@
 # Introduction & Core Concepts
 
 ## What is Holonomy?
-Holonomy is a library for reading and writing encrypted Parquet files with per-role, per-purpose visibility rules. Instead of duplicating tables for every team or routing queries through a proxy, each Python process fetches only the columns KMS allows and masks or filters the rest in memory.
+Holonomy is a library for reading and writing encrypted Parquet files and catalog-managed Apache Iceberg tables (`holonomy[iceberg]`) with per-role, per-purpose visibility rules. Instead of duplicating tables for every team or routing queries through a proxy, each Python process fetches only the columns KMS allows and masks or filters the rest in memory.
 
 KMS is the hard security boundary; in-process masking and telemetry are pragmatic guardrails for trusted teams, not adversarial isolation against a compromised local machine.
 
@@ -16,7 +16,7 @@ Holonomy is fundamentally built to decouple raw storage from analytical computat
 ### Hybrid Layer Design
 Holonomy uses a three-tier hybrid architecture:
 
-1. **Python DX Wrapper**: A streamlined API (`holonomy.read()`, `holonomy.scan()`, `holonomy.write()`, `holonomy.writer()`) designed for seamless integration into standard Jupyter or Python workflows.
+1. **Python DX Wrapper**: A streamlined API (`holonomy.read()`, `holonomy.scan()`, `holonomy.write()`, `holonomy.Writer()`), plus an optional Apache Iceberg Gateway (`holonomy.scan_iceberg()`, `holonomy.read_iceberg()`, `holonomy.write_iceberg()` over `pyiceberg` catalogs), designed for seamless integration into standard Jupyter or Python workflows.
 2. **Rust Core**: A hyper-optimized systems backend built on `tokio` (for asynchronous I/O and S3 integration) and `arrow-rs` (for memory structures). This layer guarantees memory safety and enables aggressive concurrency when streaming massive datasets.
 3. **Apache Arrow Memory Bridge**: By exposing `PyArrowType<arrow::array::ArrayData>`, Holonomy hands direct memory pointers back to Python, allowing instantaneous integration with C++/Rust based engines like Polars.
 

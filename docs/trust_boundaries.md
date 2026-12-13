@@ -68,4 +68,11 @@ Once the data is legitimately decrypted into the analyst's memory space, technic
 | Data Masking | Soft Control | Requires local root/memory debugging |
 | Audit Telemetry | Soft Control | Requires local network tampering |
 
+## Apache Iceberg Trust Boundaries (`holonomy[iceberg]`)
+
+- **Vended Credential Sourcing (`table.io.properties` Only):** Holonomy reads catalog-vended S3 STS credentials, region, and `http(s)://` endpoints strictly from runtime `table.io.properties` and ignores persistent Iceberg `table.properties` to prevent untrusted table DDL metadata from hijacking S3 endpoints or exfiltrating STS tokens.
+- **No Plaintext Bounds on Encrypted Columns:** Manifest `lower_bounds` / `upper_bounds` are emitted solely for unencrypted columns. Protected columns never publish value statistics into catalog Avro manifests.
+- **Caller Filter Oracle Prevention:** Caller-supplied Iceberg `row_filter` or `filters` expressions execute pre-masking only on columns where the caller's resolved role has `PLAINTEXT` access (or on unencrypted columns); filtering against a protected/non-`PLAINTEXT` column fails closed with `Access Denied` both in a pre-flight check across all planned/residual filter columns (including empty or manifest-pruned task lists) and per-file against physical Parquet encryption and KV tags. Policy-defined RLS rules and equality deletes continue to execute pre-masking as trusted controls. Note that `pyiceberg`'s local `plan_files()` metadata pruning runs in Python before Rust if unencrypted manifest stats or partition values exist, and Holonomy never writes plaintext `lower_bounds`/`upper_bounds` for encrypted columns.
+- **No Mixed Local/Remote URIs:** Rust scan and write bridges reject mixing `file://` and `s3://`/`s3a://`/`r2://` URIs, validate `..` traversal containment for local writes, and skip ambient AWS SDK discovery when vended credentials are active.
+
 Use Holonomy to enable secure, lightweight local processing for trusted teams, while relying on your central KMS for absolute access revocation.
