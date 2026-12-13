@@ -21,7 +21,6 @@ use holonomy_core::policy::s3_provider::S3PolicyProvider;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::file::metadata::ParquetMetaDataReader;
-use rand_core::OsRng;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -588,8 +587,8 @@ async fn test_vended_sts_credentials_sign_security_token() {
         .await;
 
     let vended = VendedStorageCredentials {
-        access_key_id: "ASIAIOSFODNN7EXAMPLE".to_string(),
-        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        access_key_id: "test-vended-access-key".to_string(),
+        secret_access_key: "test-vended-secret-key".to_string(),
         session_token: Some("vended-sts-token-123".to_string()),
         endpoint: Some(server.url()),
         region: Some("us-east-1".to_string()),
@@ -647,8 +646,7 @@ fn test_table_scoped_policy_and_contract_resolution() {
     );
 
     // 2. Signed policy resolution & fail-closed vs explicit soft-migration classification
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let verifying_key = signing_key.verifying_key();
 
     let required_env = sign_policy_envelope(
@@ -666,7 +664,7 @@ fn test_table_scoped_policy_and_contract_resolution() {
             "roles": {}
         }),
     );
-    let forged_key = SigningKey::generate(&mut csprng);
+    let forged_key = SigningKey::from_bytes(&rand::random());
     let forged_env = sign_policy_envelope(
         &forged_key,
         json!({
@@ -772,7 +770,7 @@ fn test_vended_credentials_isolate_ambient_endpoint_env() {
     }
 
     let vended = VendedStorageCredentials {
-        access_key_id: "ASIAIOSFODNN7EXAMPLE".to_string(),
+        access_key_id: "test-vended-access-key".to_string(),
         secret_access_key: "secret".to_string(),
         session_token: Some("tok".to_string()),
         endpoint: None,

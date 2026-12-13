@@ -1,7 +1,6 @@
 // @trace TASK-068
 // @trace FR-018
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -18,8 +17,7 @@ impl PolicyProvider for MockPolicyProvider {
 
 #[test]
 fn test_verify_signatures_valid() {
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let verifying_key = signing_key.verifying_key();
 
     let manifest = json!({
@@ -49,10 +47,9 @@ fn test_verify_signatures_valid() {
 
 #[test]
 fn test_verify_signatures_invalid() {
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
 
-    let another_signing_key = SigningKey::generate(&mut csprng);
+    let another_signing_key = SigningKey::from_bytes(&rand::random());
     let wrong_verifying_key = another_signing_key.verifying_key();
 
     let manifest = json!({
@@ -84,8 +81,7 @@ fn test_verify_signatures_invalid() {
 
 #[test]
 fn test_verify_signatures_tampered() {
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let verifying_key = signing_key.verifying_key();
 
     let manifest = json!({
@@ -118,8 +114,7 @@ fn test_verify_signatures_tampered() {
 
 #[test]
 fn test_verify_signatures_pretty_printed() {
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let verifying_key = signing_key.verifying_key();
 
     // Use a pretty-printed literal

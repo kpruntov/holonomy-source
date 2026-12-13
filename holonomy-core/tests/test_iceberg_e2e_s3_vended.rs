@@ -24,7 +24,6 @@ use holonomy_core::table::scan_task::{
 };
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterVersion;
-use rand_core::OsRng;
 use roaring::RoaringTreemap;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -518,7 +517,7 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
     })
     .to_string();
 
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let pub_key_bytes = signing_key.verifying_key().to_bytes();
     let policy_manifest = json!({
         "version": "1.0",

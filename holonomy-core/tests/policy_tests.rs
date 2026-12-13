@@ -2,7 +2,6 @@
 use ed25519_dalek::SigningKey;
 use holonomy_core::manager::policy_manager::PolicyProvider;
 use holonomy_core::policy::local_provider::LocalPolicyProvider;
-use rand_core::OsRng;
 use std::fs;
 use tempfile::tempdir;
 
@@ -16,8 +15,7 @@ principals: {}
 "#;
     fs::write(&file_path, raw_manifest).unwrap();
 
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let private_key = signing_key.to_bytes();
 
     let provider = LocalPolicyProvider::new(dir.path().to_string_lossy().to_string(), private_key);

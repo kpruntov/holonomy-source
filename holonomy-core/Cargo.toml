@@ -39,7 +39,7 @@ aws-sdk-s3 = { version = "1.137.0", default-features = false, features = ["rt-to
 secrecy = "0.10.3"
 aws-credential-types = "1.2.14"
 aws-smithy-types = "1.5.0"
-ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+ed25519-dalek = "3.0.0"
 aws-sdk-kms = { version = "1.111.0", default-features = false, features = ["rt-tokio"] }
 aws-sdk-sts = { version = "1.119.0", default-features = false, features = ["rt-tokio"] }
 # azure dependencies removed
@@ -56,11 +56,10 @@ roaring = "0.11"
 crc32fast = "1"
 
 [dev-dependencies]
-rand_core = "0.6"
 mockito = "1.7.0"
 tempfile = "3.27.0"
-testcontainers = "0.27.3"
-testcontainers-modules = { version = "0.15.0", features = ["localstack"] }
+testcontainers = "0.29.2"
+testcontainers-modules = { version = "0.16.0", features = ["localstack"] }
 serial_test = "4.0.1"
 
 [[test]]

@@ -122,10 +122,8 @@ fn sign_test_envelope(payload: &str, signing_key: &ed25519_dalek::SigningKey) ->
 fn test_signed_expired_policy_rejected_against_rollback() {
     use ed25519_dalek::SigningKey;
     use holonomy_core::manager::policy_manager::PolicyError;
-    use rand_core::OsRng;
 
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let pub_key = signing_key.verifying_key().to_bytes();
 
     let manager = PolicyManager::with_public_key(std::sync::Arc::new(MockPolicyProvider), pub_key);
@@ -178,10 +176,8 @@ async fn test_s3_multi_layer_policy_discovery_and_composition() {
     use ed25519_dalek::SigningKey;
     use holonomy_core::manager::policy_manager::PolicyProvider;
     use holonomy_core::policy::s3_provider::S3PolicyProvider;
-    use rand_core::OsRng;
 
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let pub_key = signing_key.verifying_key().to_bytes();
 
     let global_env = sign_test_envelope(

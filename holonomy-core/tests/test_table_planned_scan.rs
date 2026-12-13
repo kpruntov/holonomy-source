@@ -23,7 +23,6 @@ use holonomy_core::table::scan_task::{
 };
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterVersion;
-use rand_core::OsRng;
 use roaring::RoaringTreemap;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -209,8 +208,7 @@ async fn test_iceberg_planned_scan_pruned_rg_positional_deletes_masking_and_samp
     let s3_client: Arc<dyn IngestionProvider> = Arc::new(MemoryStorage { files });
 
     // Signed policy requiring PII encryption, REDACT mask for analyst, and sampling_cap=1
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let manifest_json = json!({
         "version": "1.0",
         "principals": {
@@ -384,8 +382,7 @@ async fn test_iceberg_scan_rbac_contract_precedence_and_hidden_dlp_fail_closed()
     files.insert(data_uri.to_string(), Bytes::from(parquet_buf));
     let s3_client: Arc<dyn IngestionProvider> = Arc::new(MemoryStorage { files });
 
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let soft_location = "s3://lake/warehouse/analytics/soft_tbl";
     let unparseable_location = "s3://lake/warehouse/analytics/bad_filter_tbl";
 
