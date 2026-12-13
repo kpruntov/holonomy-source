@@ -18,7 +18,7 @@ use holonomy_core::manager::scan_orchestrator::ScanOrchestrator;
 use holonomy_core::manager::write_orchestrator::WriteOrchestrator;
 use holonomy_core::policy::manifest::{PolicyEnvelope, PolicyLevel};
 use holonomy_core::table::field_mapping::PARQUET_FIELD_ID_META_KEY;
-use holonomy_core::table::puffin_dv::encode_puffin_file_with_dv;
+use holonomy_core::table::puffin_dv::{encode_deletion_vector_blob, encode_puffin_file_with_dv};
 use holonomy_core::table::scan_task::{
     DeleteFileKind, IcebergDeleteFile, IcebergScanPlan, IcebergScanTask, IcebergTableWriteRequest,
 };
@@ -28,10 +28,13 @@ use rand_core::OsRng;
 use roaring::RoaringTreemap;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
+
+static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 type MultipartUploads = Arc<Mutex<HashMap<String, BTreeMap<u32, Vec<u8>>>>>;
 
@@ -47,7 +50,15 @@ struct MockS3Server {
     endpoint: String,
     objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     requests: Arc<Mutex<Vec<RecordedHttpRequest>>>,
-    shutdown_tx: tokio::sync::oneshot::Sender<()>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for MockS3Server {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 impl MockS3Server {
@@ -85,7 +96,7 @@ impl MockS3Server {
             endpoint,
             objects,
             requests,
-            shutdown_tx,
+            shutdown_tx: Some(shutdown_tx),
         }
     }
 
@@ -96,8 +107,10 @@ impl MockS3Server {
             .insert(format!("{}/{}", bucket, key), data);
     }
 
-    fn shutdown(self) {
-        let _ = self.shutdown_tx.send(());
+    fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
     }
 }
 
@@ -222,7 +235,9 @@ async fn handle_s3_conn(
             .as_str()
         {
             "POST" if query_params.contains_key("uploads") => {
-                let upload_id = "upload-e2e-1".to_string();
+                let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                let upload_id = format!("upload-e2e-{}", seq);
+                let (bucket, obj_key) = object_path.split_once('/').unwrap_or((&object_path, ""));
                 uploads
                     .lock()
                     .unwrap()
@@ -230,9 +245,9 @@ async fn handle_s3_conn(
                 let xml = format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
                     <InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
-                    <Bucket>iceberg-e2e</Bucket><Key>{}</Key><UploadId>{}</UploadId>\
+                    <Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId>\
                     </InitiateMultipartUploadResult>",
-                    object_path, upload_id
+                    bucket, obj_key, upload_id
                 );
                 (
                     "200 OK",
@@ -304,11 +319,20 @@ async fn handle_s3_conn(
                             && let Some(spec) = range_hdr.strip_prefix("bytes=")
                             && let Some((s_str, e_str)) = spec.split_once('-')
                         {
-                            let start: usize = s_str.parse().unwrap_or(0);
-                            let end: usize = e_str
-                                .parse::<usize>()
-                                .unwrap_or(data.len().saturating_sub(1))
-                                .min(data.len().saturating_sub(1));
+                            let (start, end) = if s_str.is_empty() {
+                                let suffix: usize = e_str.parse().unwrap_or(0);
+                                (
+                                    data.len().saturating_sub(suffix),
+                                    data.len().saturating_sub(1),
+                                )
+                            } else {
+                                let s: usize = s_str.parse().unwrap_or(0);
+                                let e: usize = e_str
+                                    .parse::<usize>()
+                                    .unwrap_or(data.len().saturating_sub(1))
+                                    .min(data.len().saturating_sub(1));
+                                (s, e)
+                            };
                             let slice = if start <= end && start < data.len() {
                                 data[start..=end].to_vec()
                             } else {
@@ -332,13 +356,19 @@ async fn handle_s3_conn(
             _ => ("400 Bad Request", vec![], Vec::new()),
         };
 
+        let explicit_cl = resp_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+            .map(|(_, v)| v.clone());
         let mut head = format!(
             "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
             status,
-            resp_body.len()
+            explicit_cl.unwrap_or_else(|| resp_body.len().to_string())
         );
         for (k, v) in resp_headers {
-            head.push_str(&format!("{}: {}\r\n", k, v));
+            if !k.eq_ignore_ascii_case("Content-Length") {
+                head.push_str(&format!("{}: {}\r\n", k, v));
+            }
         }
         head.push_str("\r\n");
 
@@ -364,26 +394,73 @@ impl StorageUploader for FailClosedUploader {
     }
 }
 
-struct EchoKms;
+struct StrictPkmt1Kms {
+    expected_key_id: String,
+    denied_key_id: String,
+}
 
 #[async_trait]
-impl KmsProvider for EchoKms {
+impl KmsProvider for StrictPkmt1Kms {
     async fn decrypt_dek(
         &self,
         wrapped_dek_ciphertext: &[u8],
-        _context: Option<&BTreeMap<String, String>>,
+        context: Option<&BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, CryptoError> {
-        Ok(wrapped_dek_ciphertext
-            .strip_prefix(b"wrapped:")
-            .unwrap_or(wrapped_dek_ciphertext)
-            .to_vec())
+        self.decrypt_dek_with_key_id(wrapped_dek_ciphertext, context, None)
+            .await
     }
 
     async fn wrap_key(
         &self,
         key: &[u8],
-        _context: Option<&BTreeMap<String, String>>,
+        context: Option<&BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, CryptoError> {
+        self.wrap_key_with_key_id(key, context, None).await
+    }
+
+    async fn decrypt_dek_with_key_id(
+        &self,
+        wrapped_dek_ciphertext: &[u8],
+        context: Option<&BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        if context.is_some() {
+            return Err(CryptoError::KmsFailed(
+                "PKMT1 must not pass Holonomy AAD context".to_string(),
+            ));
+        }
+        if master_key_id == Some(self.denied_key_id.as_str()) {
+            return Err(CryptoError::DecryptionFailed);
+        }
+        if master_key_id != Some(self.expected_key_id.as_str()) {
+            return Err(CryptoError::KmsFailed(format!(
+                "masterKeyID mismatch: expected {:?}, got {:?}",
+                self.expected_key_id, master_key_id
+            )));
+        }
+        wrapped_dek_ciphertext
+            .strip_prefix(b"wrapped:")
+            .map(|s| s.to_vec())
+            .ok_or(CryptoError::DecryptionFailed)
+    }
+
+    async fn wrap_key_with_key_id(
+        &self,
+        key: &[u8],
+        context: Option<&BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        if context.is_some() {
+            return Err(CryptoError::KmsFailed(
+                "PKMT1 wrap must not receive Holonomy AAD context".to_string(),
+            ));
+        }
+        if master_key_id != Some(self.expected_key_id.as_str()) {
+            return Err(CryptoError::KmsFailed(format!(
+                "wrap masterKeyID mismatch: expected {:?}, got {:?}",
+                self.expected_key_id, master_key_id
+            )));
+        }
         let mut out = b"wrapped:".to_vec();
         out.extend_from_slice(key);
         Ok(out)
@@ -474,7 +551,10 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
     let audit_buffer = Arc::new(AuditRingBuffer::new(128));
     let crypto_manager = Arc::new(CryptoManager::new(
         Arc::new(DekCache::default()),
-        Arc::new(EchoKms),
+        Arc::new(StrictPkmt1Kms {
+            expected_key_id: "arn:aws:kms:us-east-1:123456789012:key/e2e-key".to_string(),
+            denied_key_id: "arn:aws:kms:us-east-1:123456789012:key/eq-denied-key".to_string(),
+        }),
     ));
     let policy_manager = Arc::new(PolicyManager::with_public_key(
         Arc::new(StaticPolicyProvider(policies)),
@@ -568,9 +648,10 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
         pos_buf,
     );
 
-    // 2b: Puffin v3 deletion vector (drops row 1 -> id=2)
+    // 2b: Puffin v3 deletion vector (drops row 1 -> id=2) with byte-range slice coords
     let mut dv_bitmap = RoaringTreemap::new();
     dv_bitmap.insert(1);
+    let dv_blob_len = encode_deletion_vector_blob(&dv_bitmap).unwrap().len() as u64;
     let puffin_bytes = encode_puffin_file_with_dv(data_uri, &dv_bitmap).unwrap();
     server.insert_object(
         "iceberg-e2e",
@@ -579,6 +660,7 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
     );
 
     // 2c: Encrypted equality delete on field_id=2 ("carol@e2e.com", drops row 2 -> id=3)
+    // Plus a second equality delete wrapped with a denied key for UnreadableEncryptedDeleteColumn E2E
     let eq_schema = Arc::new(Schema::new(vec![field_with_id(
         "email",
         DataType::Utf8,
@@ -597,12 +679,13 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
     col_deks.insert("email".to_string(), Zeroizing::new(dek.clone()));
     let mut wrapped_cols = HashMap::new();
     wrapped_cols.insert("email".to_string(), wrapped.clone());
+
     let eq_props = PmeEncryptor::new(
         "analytics.customers".to_string(),
-        Zeroizing::new(dek),
-        wrapped,
-        col_deks,
-        wrapped_cols,
+        Zeroizing::new(dek.clone()),
+        wrapped.clone(),
+        col_deks.clone(),
+        wrapped_cols.clone(),
     )
     .with_pkmt1_master_key_id("arn:aws:kms:us-east-1:123456789012:key/e2e-key")
     .get_writer_properties_builder()
@@ -610,11 +693,35 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
     .build();
     let mut eq_buf = Vec::new();
     {
-        let mut ew = ArrowWriter::try_new(&mut eq_buf, eq_schema, Some(eq_props)).unwrap();
+        let mut ew = ArrowWriter::try_new(&mut eq_buf, eq_schema.clone(), Some(eq_props)).unwrap();
         ew.write(&eq_batch).unwrap();
         ew.close().unwrap();
     }
     server.insert_object("iceberg-e2e", "analytics/customers/del/eq.parquet", eq_buf);
+
+    let eq_denied_props = PmeEncryptor::new(
+        "analytics.customers".to_string(),
+        Zeroizing::new(dek),
+        wrapped,
+        col_deks,
+        wrapped_cols,
+    )
+    .with_pkmt1_master_key_id("arn:aws:kms:us-east-1:123456789012:key/eq-denied-key")
+    .get_writer_properties_builder()
+    .set_writer_version(WriterVersion::PARQUET_2_0)
+    .build();
+    let mut eq_denied_buf = Vec::new();
+    {
+        let mut ewd =
+            ArrowWriter::try_new(&mut eq_denied_buf, eq_schema, Some(eq_denied_props)).unwrap();
+        ewd.write(&eq_batch).unwrap();
+        ewd.close().unwrap();
+    }
+    server.insert_object(
+        "iceberg-e2e",
+        "analytics/customers/del/eq-denied.parquet",
+        eq_denied_buf,
+    );
 
     // 3. Evolved table schema (renamed cust_email -> email keeping field_id=2, added optional tier=3)
     let table_schema = Arc::new(Schema::new(vec![
@@ -651,8 +758,8 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
                     path: "s3://iceberg-e2e/analytics/customers/del/dv.puffin".to_string(),
                     kind: DeleteFileKind::DeletionVector,
                     equality_field_ids: vec![],
-                    content_offset: None,
-                    content_size_in_bytes: None,
+                    content_offset: Some(4),
+                    content_size_in_bytes: Some(dv_blob_len),
                     referenced_data_file: Some(data_uri.to_string()),
                 },
                 IcebergDeleteFile {
@@ -670,6 +777,7 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
         vended_credentials: Some(vended.clone()),
         projected_columns: None,
         predicates: preds,
+        caller_filter_columns: vec![],
     };
 
     // 3a: Analyst receives surviving rows [4, 5], masked email, null-filled evolved tier
@@ -753,12 +861,12 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
         .collect();
     assert_eq!(admin_emails, vec!["dave@e2e.com", "eve@e2e.com"]);
 
-    // 3c: Caller oracle filter on redacted column fails closed with Access Denied
+    // 3c: Caller oracle filter on redacted column fails closed synchronously (M2 + C3), including empty tasks!
     let oracle_plan = make_plan(vec![Predicate::Eq {
         column: "email".to_string(),
         value: PredicateValue::String("dave@e2e.com".to_string()),
     }]);
-    let oracle_reader = scan_orchestrator
+    let oracle_err = scan_orchestrator
         .scan_iceberg_table(
             oracle_plan,
             Some("reporting"),
@@ -768,24 +876,89 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
             None,
         )
         .await
-        .unwrap();
-    let oracle_res: Result<Vec<RecordBatch>, _> =
-        tokio::task::spawn_blocking(move || oracle_reader.collect())
-            .await
-            .unwrap();
-    let oracle_err = oracle_res.unwrap_err().to_string();
+        .err()
+        .expect("Expected synchronous Access Denied for caller filter on redacted column")
+        .to_string();
     assert!(
         oracle_err.contains("Access Denied"),
         "Expected Access Denied oracle block, got: {}",
         oracle_err
     );
 
-    // 4. Verify 100% of S3 HTTP requests carried vended SigV4 access key & STS session token
+    let mut empty_tasks_oracle = make_plan(vec![]);
+    empty_tasks_oracle.tasks.clear();
+    empty_tasks_oracle.caller_filter_columns = vec!["email".to_string()];
+    let empty_oracle_err = scan_orchestrator
+        .scan_iceberg_table(
+            empty_tasks_oracle,
+            Some("reporting"),
+            &analyst_ctx,
+            None,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("Empty/pruned task plan with redacted caller_filter_columns must fail closed")
+        .to_string();
+    assert!(empty_oracle_err.contains("Access Denied"));
+
+    let mut residual_oracle = make_plan(vec![]);
+    residual_oracle.tasks[0].residual_predicates = vec![Predicate::Eq {
+        column: "email".to_string(),
+        value: PredicateValue::String("dave@e2e.com".to_string()),
+    }];
+    let residual_oracle_err = scan_orchestrator
+        .scan_iceberg_table(
+            residual_oracle,
+            Some("reporting"),
+            &analyst_ctx,
+            None,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("Task residual_predicates oracle on redacted column must fail closed")
+        .to_string();
+    assert!(residual_oracle_err.contains("Access Denied"));
+
+    // 3d: Denied KMS on encrypted equality delete must fail closed (UnreadableEncryptedDeleteColumn)
+    let mut denied_eq_plan = make_plan(vec![]);
+    denied_eq_plan.tasks[0].delete_files = vec![IcebergDeleteFile {
+        path: "s3://iceberg-e2e/analytics/customers/del/eq-denied.parquet".to_string(),
+        kind: DeleteFileKind::Equality,
+        equality_field_ids: vec![2],
+        content_offset: None,
+        content_size_in_bytes: None,
+        referenced_data_file: None,
+    }];
+    let eq_reader = scan_orchestrator
+        .scan_iceberg_table(denied_eq_plan, Some("audit"), &admin_ctx, None, None, None)
+        .await
+        .unwrap();
+    let eq_err = tokio::task::spawn_blocking(move || eq_reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        eq_err.contains("unreadable equality delete column"),
+        "Expected fail-closed unreadable equality delete column error, got: {}",
+        eq_err
+    );
+
+    // 4. Verify 100% of S3 HTTP requests carried valid vended SigV4 headers & both writes and reads occurred
     let recorded = server.requests.lock().unwrap().clone();
     assert!(
-        recorded.len() >= 4,
-        "Expected multipart upload + S3 metadata/range reads, got {} requests",
-        recorded.len()
+        recorded
+            .iter()
+            .any(|r| r.method == "POST" || r.method == "PUT"),
+        "Expected S3 write requests"
+    );
+    assert!(
+        recorded.iter().any(|r| r.method == "GET"),
+        "Expected S3 read requests"
     );
     for req in &recorded {
         let auth = req
@@ -793,8 +966,22 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
             .as_deref()
             .expect("Missing Authorization header on S3 request");
         assert!(
-            auth.contains("ASIAVENDEDE2E"),
-            "Expected vended access_key_id in {} {}, got {}",
+            auth.starts_with("AWS4-HMAC-SHA256 "),
+            "Expected SigV4 prefix on {} {}, got {}",
+            req.method,
+            req.target,
+            auth
+        );
+        assert!(
+            auth.contains("ASIAVENDEDE2E/") && auth.contains("/us-east-1/s3/aws4_request"),
+            "Expected scoped SigV4 credential on {} {}, got {}",
+            req.method,
+            req.target,
+            auth
+        );
+        assert!(
+            auth.contains("SignedHeaders=") && auth.contains("x-amz-security-token"),
+            "Expected x-amz-security-token in SignedHeaders on {} {}, got {}",
             req.method,
             req.target,
             auth

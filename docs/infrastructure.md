@@ -21,22 +21,145 @@ Holonomy uses **Envelope Encryption**. This means Holonomy generates a random AE
 * **HashiCorp Vault:** When creating a key in the Transit engine (e.g., `vault write -f transit/keys/my-key`), the default type (`aes256-gcm96`) works perfectly. Do not use types like `rsa-2048` or `ecdsa-p256`.
 * **Hardware Security Modules (HSM):** HSM-backed symmetric keys are fully supported across all providers (e.g., AWS CloudHSM backend) as long as the KMS exposes them as standard symmetric endpoints.
 
-## Enterprise Cloud Authentication & OIDC
+## Authentication & Identity Providers
 
-Holonomy implements strict cryptographic OpenID Connect (OIDC) identity validation directly at the FFI boundary, ensuring absolute confidence in caller identity before any policies are evaluated.
+Holonomy resolves caller identity cryptographically at the FFI boundary before evaluating any access policy. Instead of forcing every team into a single Identity Provider (IdP) setup, Holonomy supports **four explicit identity modes** via `[auth] provider` (or `HOLONOMY_IDENTITY_PROVIDER` / `holonomy.init(identity_provider=...)`):
 
-### How to Configure Holonomy Authentication in Production
+### Authentication Mode Decision Matrix
 
-To make Holonomy work securely across your organization, follow these five clear steps:
+| Mode (`[auth] provider`) | Best For | External IdP Setup Needed | How Identity Is Verified | Policy `principals` Keys | Credential Setup / Login |
+|---|---|---|---|---|---|
+| `mock` | Local dev, unit tests, offline prototypes | None | Literal `user_context` string (defaults to `"mock-user"`) | Exact `user_context` string | None |
+| `aws_iam` | AWS-native teams (EC2, ECS, EKS IRSA, AWS SSO laptops) | None (uses AWS IAM / STS) | Live AWS STS `GetCallerIdentity` call (300s volatile cache; fail-closed) | Role/user name (`DataScientistRole`), canonical IAM role ARN, full STS caller ARN, session email | `aws sso login`, `AWS_PROFILE`, IAM instance/task role |
+| `gcp_iam` | GCP-native teams (GKE, GCE, Cloud Run, `gcloud` laptops) | None (uses GCP IAM) | Live Google OAuth2 `tokeninfo` check requiring verified email (300s volatile cache; fail-closed) | Verified GCP `email` (`etl@proj.iam.gserviceaccount.com`), numeric `sub` | `gcloud auth application-default login` (ADC), SA JSON, or token file |
+| `oidc` *(default)* | Multi-cloud SSO, Keycloak, Okta, Azure Entra ID, Auth0 | One shared Public OIDC client | Offline JWKS RSA signature + `iss` / `aud` / `exp` claim checks | JWT `sub`, `client_id`, `groups`, `roles`, `realm_access.roles` | `holonomy auth login`, `HOLONOMY_CLIENT_SECRET`, or K8s/JWT cascade |
+
+### Zero-OIDC Cloud IAM Authentication (`aws_iam` and `gcp_iam`)
+
+If your analysts and compute jobs already authenticate with AWS IAM or GCP IAM, you do not need to deploy Keycloak or register OIDC applications. Setting `provider = "aws_iam"` or `provider = "gcp_iam"` resolves the active caller identity directly against the cloud provider, ignores `~/.holonomy/credentials`, `HOLONOMY_JWT`, and OIDC `issuer`/`jwks_url` settings, and fails closed if credentials are missing, expired, or rejected.
+
+#### AWS IAM (`provider = "aws_iam"`)
+
+Configure AWS IAM identity via `.holonomy.toml`, environment variables, or Python:
+
+```toml
+# .holonomy.toml
+[auth]
+provider = "aws_iam"
+```
+
+```bash
+export HOLONOMY_IDENTITY_PROVIDER="aws_iam"
+```
+
+```python
+import holonomy
+
+holonomy.init(
+    kms_provider="aws",
+    kms_key_id="arn:aws:kms:us-east-1:123456789012:key/...",
+    policy_bucket="s3://my-policy-bucket",
+    public_key="<64-hex-char-ed25519-public-key>",
+    identity_provider="aws_iam",
+)
+
+# Omit user_context: Holonomy verifies AWS STS GetCallerIdentity automatically
+stream = holonomy.scan("s3://data-lake/users.parquet", purpose="analytics")
+```
+
+- **Credential Discovery:** Uses the standard AWS SDK credential chain (`AWS_PROFILE` / `aws sso login`, EKS IRSA, ECS task roles, EC2 IMDSv2, or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`). Set `HOLONOMY_STS_ENDPOINT` only when routing through a custom VPC or test STS endpoint.
+- **Principal Normalization:** For a caller ARN such as `arn:aws:sts::123456789012:assumed-role/DataScientistRole/alice@company.com`, Holonomy extracts all of the following principals:
+  - `DataScientistRole` (role or IAM user short name)
+  - `arn:aws:iam::123456789012:role/DataScientistRole` (canonical IAM role ARN)
+  - `arn:aws:sts::123456789012:assumed-role/DataScientistRole/alice@company.com` (exact caller ARN)
+  - `alice@company.com` (assumed-role session name, also populated as `email` when it contains `@`)
+- **Matching Policy Example:**
+
+```json
+{
+  "version": "1.0",
+  "principals": {
+    "DataScientistRole": {
+      "column_masks": { "email": "REDACT" }
+    },
+    "arn:aws:iam::123456789012:role/DataAdminRole": {
+      "column_masks": { "email": "PLAINTEXT" }
+    }
+  }
+}
+```
+
+#### GCP IAM (`provider = "gcp_iam"`)
+
+Configure GCP IAM identity via `.holonomy.toml`, environment variables, or Python:
+
+```toml
+# .holonomy.toml
+[auth]
+provider = "gcp_iam"
+```
+
+```bash
+export HOLONOMY_IDENTITY_PROVIDER="gcp_iam"
+```
+
+```python
+import holonomy
+
+holonomy.init(
+    kms_provider="gcp",
+    kms_key_id="projects/<project>/locations/<loc>/keyRings/<ring>/cryptoKeys/<key>",
+    policy_bucket="s3://my-policy-bucket",
+    public_key="<64-hex-char-ed25519-public-key>",
+    identity_provider="gcp_iam",
+)
+
+# Omit user_context: Holonomy verifies ADC / Service Account identity via Google tokeninfo
+stream = holonomy.scan("s3://data-lake/users.parquet", purpose="analytics")
+```
+
+- **Credential Discovery:** Resolves an OAuth2 access token from explicit `kms.credential` (raw token or JSON file path), `kms.token_file_path` (service account JSON key or token file), or GCP Application Default Credentials (`gcloud auth application-default login`, GKE Workload Identity, or GCE metadata server). Set `HOLONOMY_GCP_TOKENINFO_URL` only to point at a custom/mock `tokeninfo` endpoint.
+- **Verified Email Requirement:** Holonomy rejects unverified GCP accounts fail-closed and emits both the verified email address (e.g., `etl-worker@my-proj.iam.gserviceaccount.com`) and the numeric Google `sub` as policy principals:
+
+```json
+{
+  "version": "1.0",
+  "principals": {
+    "etl-worker@my-proj.iam.gserviceaccount.com": {
+      "column_masks": { "email": "HASH" }
+    }
+  }
+}
+```
+
+### Switching Between Authentication Modes Safely
+
+1. **Resolution Precedence (6-Tier Cascade):** `holonomy.init(identity_provider=...)` overrides `HOLONOMY_IDENTITY_PROVIDER` (or legacy `HOLONOMY_AUTH_PROVIDER`), which overrides `.holonomy.toml` (`[auth] provider`), `~/.config/holonomy/config.toml`, `/etc/holonomy/config.toml`, and finally the default `"oidc"` mode.
+2. **Quick Switch:** Export an override in your shell or update `[auth] provider` in `.holonomy.toml`:
+   ```bash
+   export HOLONOMY_IDENTITY_PROVIDER=aws_iam   # or gcp_iam | oidc | mock
+   ```
+3. **Automatic Credential Isolation:** When you switch to `mock`, `aws_iam`, or `gcp_iam`, Holonomy never reads `~/.holonomy/credentials` or `HOLONOMY_JWT`—you do not need to log out or delete OIDC token files just to test locally or switch to Cloud IAM.
+4. **Always Verify After Switching:** Run `holonomy auth status` before running pipelines to confirm the active `Identity Provider`, live verification result, and exact `Policy Principals` strings:
+   ```bash
+   holonomy auth status
+   ```
+5. **KMS Key Encryption Key Boundary:** `identity_provider` (who you are) is independent of `kms_provider` (how data keys are wrapped), **but** files encrypted with `kms_provider = "mock"` cannot be unwrapped by AWS, GCP, or Vault KMS (and vice versa). Always re-encrypt Parquet/Iceberg datasets when moving from Mock KMS to production Cloud KMS.
+
+### Enterprise OIDC Authentication (`oidc` — Default)
+
+Holonomy implements strict cryptographic OpenID Connect (OIDC) JWT validation directly at the FFI boundary whenever `provider` is `"oidc"` or unset.
 
 #### Step 1: Infrastructure Team Configures the IdP
-Your infrastructure or security team must first configure your Identity Provider (e.g., Keycloak, Azure Entra, Auth0, Okta) to support both human analysts and machine workloads:
+Your infrastructure or security team must first configure your Identity Provider (Keycloak, Azure Entra, Auth0, Okta) to support both human analysts and machine workloads:
 
-1. **Create an OIDC Client:** Create a new client application for Holonomy in your IdP (e.g. `Client ID: holonomy-cli`).
-2. **Set as a Public Client:** Configure the client to be a **Public Client** (e.g., Client Authentication = Off). The Holonomy CLI is a native terminal application and cannot securely store a `client_secret`.
-3. **Enable Device Authorization Grant:** You **must explicitly enable** the OAuth 2.0 Device Authorization Grant (RFC 8628). This allows developers to authenticate via their browser on any device and have the token beamed back to their CLI.
-4. **Define Audience (Optional but Recommended):** Define a custom audience (e.g., `api://holonomy-prod`) to prevent token reuse attacks.
-5. **Require PKCE (Optional but Supported):** The Holonomy CLI natively implements PKCE (Proof Key for Code Exchange). You can safely leave "Require PKCE" enabled for this public client; the CLI will automatically generate and send the `code_challenge` and `code_verifier` during the device flow.
+1. **Create a Single Organization-Wide Public OIDC Client:** Create **one** client application for your organization in your IdP (e.g., `Client ID: holonomy-cli`) — you do **not** register individual analyst laptops or workstations.
+2. **Set as a Public Client:** Configure the client to be a **Public Client** (Client Authentication = Off). Holonomy supports PKCE natively so it never requires a `client_secret` on analyst machines.
+3. **Configure Local Browser Redirect & Device Flow:**
+   - **Browser PKCE (default on desktop):** Add `http://127.0.0.1/*` (RFC 8252 loopback redirect URI with wildcard port, or `http://localhost/*`) to the client's Valid Redirect URIs.
+   - **Device Authorization Grant (headless / SSH fallback):** Enable the OAuth 2.0 Device Authorization Grant (RFC 8628) so analysts on remote SSH/Jupyter terminals can approve login from another device.
+4. **Enable Refresh Tokens (`offline_access`):** Allow `offline_access` / refresh tokens on the client so Holonomy can silently renew short-lived access tokens without prompting analysts to log in again.
+5. **Define Audience (Optional but Recommended):** Define a custom audience (e.g., `api://holonomy-prod`) to prevent token reuse attacks.
 
 #### Step 1b: Granting Access & Writing Policies (Principal Mapping)
 Once the IdP is configured, the Security/Access team grants the user the appropriate groups or roles in the IdP, and the Data Owner writes a Policy Manifest (`holonomy_master_policy.json`) matching those principals.
@@ -45,8 +168,8 @@ Holonomy evaluates access by extracting strings from the JWT and flattening them
 
 *   `sub` (The unique User ID)
 *   `client_id` (The Machine/Service Account ID)
-*   `groups` (Standard groups used by Okta, Azure Entra Groups, etc.)
-*   `roles` (Standard roles used by Azure Entra App Roles, Okta custom claims, etc.)
+*   `groups` (Standard groups used by Okta and Azure Entra Groups)
+*   `roles` (Standard roles used by Azure Entra App Roles and Okta custom claims)
 *   `realm_access.roles` (The default role structure used by **Keycloak**)
 
 **How it works in practice:**
@@ -78,9 +201,15 @@ Holonomy evaluates access by extracting strings from the JWT and flattening them
 If the user's JWT contains `"data-scientist"` in *any* of the supported claims, Holonomy matches it to the `"data-scientist"` block in the policy and applies those visibility rules.
 
 #### Step 1c: Providing IdP Coordinates to Holonomy
-Holonomy needs to know where your IdP is located so it can fetch the public keys to validate the JWT's signature (`jwks_url`) and initiate the CLI Device Login (`issuer`, `client_id`). 
+Holonomy only requires your `issuer` URL (and `client_id` if different from `holonomy-cli`). Via standard OpenID Connect Discovery (`{issuer}/.well-known/openid-configuration`), Holonomy automatically resolves `jwks_uri`, authorization/device endpoints, token endpoints, and revocation endpoints—making manual `jwks_url` configuration optional across Keycloak, Okta, Entra ID, and Auth0.
 
-Holonomy uses a powerful hierarchical configuration resolver. You can provide these settings in any of the following locations (highest priority first):
+You can onboard a machine in one command:
+```bash
+holonomy auth login --issuer https://sso.company.com/realms/data --client-id holonomy-cli
+```
+This automatically discovers your IdP endpoints, logs you in, and persists the non-secret `[auth]` block to your user config (`~/.config/holonomy/config.toml` on Linux).
+
+Alternatively, platform teams can distribute settings via any tier of the hierarchical configuration resolver (highest priority first):
 
 1. **Environment Variables** (Ideal for CI/CD and Docker containers)
 2. **Project-level TOML** (`.holonomy.toml` in your project root or any parent directory)
@@ -88,15 +217,16 @@ Holonomy uses a powerful hierarchical configuration resolver. You can provide th
 4. **System-level TOML** (`/etc/holonomy/config.toml`)
 
 **Example TOML Configuration:**
-If you are using a `.holonomy.toml` file, configure the `[auth]` block like this:
+If you are using a `.holonomy.toml` or `/etc/holonomy/config.toml` file, configure the `[auth]` block like this:
 ```toml
 [auth]
-# Required for CLI login and cryptographically verifying the JWT
+# Required for CLI login and automatic OIDC Discovery
 issuer = "http://localhost:8080/realms/master"
-jwks_url = "http://localhost:8080/realms/master/protocol/openid-connect/certs"
 
-# This must exactly match the Client ID you created in Step 1!
-# If you named it "holonomy-app" in Keycloak/Okta, change this to "holonomy-app"
+# Optional: Explicit JWKS URL (auto-discovered from issuer when omitted)
+# jwks_url = "http://localhost:8080/realms/master/protocol/openid-connect/certs"
+
+# Must match the Public Client ID you created in Step 1 (defaults to "holonomy-cli")
 client_id = "holonomy-cli"
 
 # Optional: Enforce a strict Audience to prevent token reuse
@@ -106,38 +236,50 @@ client_id = "holonomy-cli"
 **Example Environment Variables (.env or export):**
 ```bash
 export HOLONOMY_ISSUER="http://localhost:8080/realms/master"
-export HOLONOMY_JWKS_URL="http://localhost:8080/realms/master/protocol/openid-connect/certs"
 export HOLONOMY_CLIENT_ID="holonomy-cli"
+# Optional overrides:
+# export HOLONOMY_JWKS_URL="http://localhost:8080/realms/master/protocol/openid-connect/certs"
 # export HOLONOMY_AUDIENCE="api://holonomy-prod"
 ```
 
 #### Step 2a: Human Analysts Authenticate via CLI
 Data Scientists and Analysts do not need to manage tokens manually. They simply use the Holonomy CLI:
 
-1. The analyst runs `holonomy auth login` in their terminal.
-2. The CLI initiates the Device Authorization Grant and opens their web browser.
-3. The analyst logs in via the IdP (supporting SSO, MFA, etc.).
-4. The CLI automatically receives the JWT and securely stores it in `~/.holonomy/credentials`.
-5. When the analyst runs their Python/DuckDB scripts, the Holonomy SDK automatically detects and uses this cached token!
+1. The analyst runs `holonomy auth login` in their terminal (or `holonomy auth login --issuer <URL>` on first run).
+2. Locally, Holonomy opens the browser directly for OIDC Authorization Code + PKCE on an ephemeral loopback port (`127.0.0.1`). In SSH/CI/headless environments, it automatically falls back to the OIDC Device Authorization Flow.
+3. The analyst completes SSO/MFA in the browser.
+4. The CLI stores the access token and refresh token in `~/.holonomy/credentials` with strict `0600` file permissions.
+5. When the analyst runs Python/DuckDB/Polars scripts, the Holonomy SDK automatically reads `~/.holonomy/credentials` and **silently refreshes** expiring access tokens before they lapse.
 
-#### Step 2b: CI/CD & Servers Authenticate via Environment
-For headless environments (Kubernetes, Airflow, GitHub Actions), Holonomy operates as an "Identity Consumer". It natively ingests enterprise JWTs without custom auth libraries:
+#### Step 2b: CI/CD & Servers Authenticate via Environment or Client Credentials
+For headless environments (Kubernetes, Airflow, GitHub Actions), Holonomy operates as an "Identity Consumer" and also supports native OAuth2 `client_credentials` exchange:
 
 1. **Service Accounts (Dynamic Rotation):** For long-running pipelines in Kubernetes or Cloud Run, set the `HOLONOMY_CREDENTIAL_FILE` environment variable to point to your dynamically mounted Identity Token (e.g., `/var/run/secrets/kubernetes.io/serviceaccount/token`). Holonomy natively re-reads this file on every operation, seamlessly handling automatic infrastructure token rotations with zero downtime.
-2. **Edge Devices & Static Environments:** For simpler setups, you can directly pass the raw token string via the `HOLONOMY_JWT` environment variable.
+2. **Native OAuth2 Client Credentials:** For non-Kubernetes jobs (cron, Airflow, VMs) using an IdP service account, set `HOLONOMY_ISSUER`, `HOLONOMY_CLIENT_ID`, and `HOLONOMY_CLIENT_SECRET` (plus optional `HOLONOMY_AUTH_SCOPE`). The SDK and `holonomy auth token` natively fetch, cache, and renew tokens on demand without external scripts.
+3. **Static Token Injection:** For simpler setups, pass the raw token string via `HOLONOMY_JWT`.
 
 *Note: Holonomy automatically checks standard Cloud/Kubernetes paths before giving up. The exact resolution order is:*
 
 1. `HOLONOMY_CREDENTIAL_FILE` (Explicit override)
 2. `HOLONOMY_JWT` (Explicit override)
-3. `AWS_WEB_IDENTITY_TOKEN_FILE` (AWS EKS / IAM)
-4. `AZURE_FEDERATED_TOKEN_FILE` (Azure AKS / Workload Identity)
-5. `/var/run/secrets/kubernetes.io/serviceaccount/token` (Kubernetes)
-6. `~/.holonomy/credentials` (CLI Auth Login)
+3. `HOLONOMY_CLIENT_SECRET` (Native OAuth2 `client_credentials` exchange)
+4. `AWS_WEB_IDENTITY_TOKEN_FILE` (AWS EKS / IAM)
+5. `AZURE_FEDERATED_TOKEN_FILE` (Azure AKS / Workload Identity)
+6. `/var/run/secrets/kubernetes.io/serviceaccount/token` (Kubernetes)
+7. `~/.holonomy/credentials` (CLI Auth Login with silent refresh)
 
 
 ### Audience Enforcement (`aud`)
 If your Infra team configured an Audience in Step 1, enforce it by setting `HOLONOMY_AUDIENCE=api://holonomy-prod`. Holonomy will strictly validate the `aud` claim. For internal tools where this is too restrictive, you can safely leave `HOLONOMY_AUDIENCE` unset; Holonomy will still cryptographically verify the RSA signature and Issuer.
+
+## Apache Iceberg Catalogs & Vended Storage Credentials
+Holonomy integrates with any `pyiceberg`-compatible catalog (`pip install "holonomy[iceberg]"`), including REST catalogs (Apache Polaris, Tabular, Lakekeeper, Databricks Unity REST, Cloudflare R2 Data Catalog), AWS Glue, PostgreSQL/SQLite SQL catalogs, Hive Metastore, and Nessie:
+
+- **Catalog Metadata Plane vs. Encrypted Data Plane:** `pyiceberg` handles catalog authentication, snapshot/manifest planning, and vended credential retrieval, while Holonomy's Rust core owns storage I/O (`s3://`, `s3a://`, `r2://`, `file://`), envelope encryption (`PKMT1` / Holonomy), Merge-on-Read delete reconciliation, and RBAC masking.
+- **Vended S3 STS Credential Isolation:** When a catalog supplies short-lived S3 credentials via `table.io.properties` (`s3.access-key-id`, `s3.secret-access-key`, `s3.session-token`, `s3.endpoint`, and `s3.region` / `client.region`), Holonomy pins those credentials exclusively to an isolated S3 client and multipart uploader. Persistent Iceberg `table.properties` are ignored for S3 credentials/endpoints, ambient host AWS SDK / IMDS discovery is skipped while vended tokens are active, and `s3.endpoint` must be a valid `http://` or `https://` URL.
+- **Separation of Storage and KMS Boundaries:** Vended STS credentials only authorize object reads/writes in storage. Unwrapping encrypted column DEKs still requires independent KMS access (AWS IAM `kms:Decrypt`, GCP ADC/token, or Vault transit token) for the target KEK.
+
+See [Cookbook: Apache Iceberg & Catalogs](cookbook_iceberg_catalogs.md) for catalog configuration recipes and production checklists.
 
 ## Audit Trails & Telemetry
 Every cryptographic action (e.g., DEK unwrap request, Policy rejection, Successful decryption) generates a security event.

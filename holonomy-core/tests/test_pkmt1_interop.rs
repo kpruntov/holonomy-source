@@ -7,7 +7,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use holonomy_core::crypto::dek_cache::DekCache;
 use holonomy_core::crypto::pkmt1::{
     KeyMaterialError, KeyMaterialFormat, emit_holonomy_key_material, emit_pkmt1_key_material,
-    parse_key_material,
+    emit_pkmt1_key_material_with_encoding, parse_key_material,
 };
 use holonomy_core::crypto::pme_encrypt::PmeEncryptor;
 use holonomy_core::ingestion::s3_client::{IngestionProvider, S3Client, VendedStorageCredentials};
@@ -233,11 +233,193 @@ fn test_pkmt1_parse_and_emit_variants() {
         Err(KeyMaterialError::InvalidJson(_))
     ));
 
+    // 3b. Reject conflicting dual storage keys, missing storage keys, keyReference, bad/missing masterKeyID, wrappedKEK
+    for bad_json in [
+        json!({
+            "keyMaterialType": "PKMT1",
+            "internalStorage": true,
+            "keyMaterialInternalStorage": false,
+            "doubleWrapping": false,
+            "masterKeyID": "kek-1",
+            "wrappedDEK": b64_wrapped
+        }),
+        json!({
+            "keyMaterialType": "PKMT1",
+            "doubleWrapping": false,
+            "masterKeyID": "kek-1",
+            "wrappedDEK": b64_wrapped
+        }),
+        json!({
+            "keyMaterialType": "PKMT1",
+            "internalStorage": true,
+            "doubleWrapping": false,
+            "masterKeyID": "   ",
+            "wrappedDEK": b64_wrapped
+        }),
+        json!({
+            "keyMaterialType": "PKMT1",
+            "internalStorage": true,
+            "doubleWrapping": false,
+            "wrappedDEK": b64_wrapped
+        }),
+        json!({
+            "keyMaterialType": "PKMT1",
+            "internalStorage": true,
+            "isFooterKey": "yes",
+            "doubleWrapping": false,
+            "masterKeyID": "kek-1",
+            "wrappedDEK": b64_wrapped
+        }),
+        json!({
+            "keyMaterialType": "PKMT1",
+            "internalStorage": true,
+            "doubleWrapping": false,
+            "wrappedKEK": "abc",
+            "masterKeyID": "kek-1",
+            "wrappedDEK": b64_wrapped
+        }),
+    ] {
+        assert!(
+            parse_key_material(bad_json.to_string().as_bytes()).is_err(),
+            "Expected fail-closed rejection for {:?}",
+            bad_json
+        );
+    }
+
     // 4. Legacy raw base64 fallback
     let parsed_legacy = parse_key_material(b64_wrapped.as_bytes()).unwrap();
     assert_eq!(parsed_legacy.format, KeyMaterialFormat::Holonomy);
     assert_eq!(parsed_legacy.wrapped_dek_b64, b64_wrapped);
     assert!(parsed_legacy.aad.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pkmt1_gcp_and_vault_single_wire_encoding() {
+    use holonomy_core::adapters::gcp::GcpAdapter;
+    use holonomy_core::adapters::vault::VaultAdapter;
+
+    struct DummyGcpToken;
+    #[async_trait::async_trait]
+    impl gcp_auth::TokenProvider for DummyGcpToken {
+        async fn token(
+            &self,
+            _scopes: &[&str],
+        ) -> Result<std::sync::Arc<gcp_auth::Token>, gcp_auth::Error> {
+            let tok: gcp_auth::Token =
+                serde_json::from_str(r#"{"access_token":"dummy","expires_in":3600}"#).unwrap();
+            Ok(std::sync::Arc::new(tok))
+        }
+        async fn project_id(&self) -> Result<std::sync::Arc<str>, gcp_auth::Error> {
+            Ok("proj".into())
+        }
+    }
+
+    let mut server = mockito::Server::new_async().await;
+    let gcp_key = "projects/p/locations/global/keyRings/r/cryptoKeys/k";
+    let gcp_ciphertext_b64 = "CiQAZ2NwLXNpbmdsZS1iYXNlNjQ=";
+    let raw_dek = vec![0x11u8; 16];
+
+    let _gcp_enc = server
+        .mock("POST", format!("/v1/{}:encrypt", gcp_key).as_str())
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(r#"{{"ciphertext":"{}"}}"#, gcp_ciphertext_b64))
+        .create_async()
+        .await;
+    let _gcp_dec = server
+        .mock("POST", format!("/v1/{}:decrypt", gcp_key).as_str())
+        .match_body(mockito::Matcher::Regex(format!(
+            r#""ciphertext"\s*:\s*"{}""#,
+            regex::escape(gcp_ciphertext_b64)
+        )))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(
+            r#"{{"plaintext":"{}"}}"#,
+            base64::engine::general_purpose::STANDARD.encode(&raw_dek)
+        ))
+        .create_async()
+        .await;
+
+    let gcp = Arc::new(GcpAdapter::new_with_provider(
+        gcp_key.to_string(),
+        server.url(),
+        Arc::new(DummyGcpToken),
+    ));
+    let gcp_mgr = CryptoManager::new(Arc::new(DekCache::default()), gcp);
+    assert!(gcp_mgr.wrapped_dek_is_utf8_wire_string());
+    let wrapped_gcp = gcp_mgr
+        .wrap_key_with_key_id(&raw_dek, None, Some(gcp_key))
+        .await
+        .unwrap();
+    let pkmt1_gcp = emit_pkmt1_key_material_with_encoding(&wrapped_gcp, gcp_key, false, true);
+    let pkmt1_gcp_json: serde_json::Value = serde_json::from_slice(&pkmt1_gcp).unwrap();
+    assert_eq!(
+        pkmt1_gcp_json["wrappedDEK"].as_str(),
+        Some(gcp_ciphertext_b64)
+    );
+    let parsed_gcp = parse_key_material(&pkmt1_gcp).unwrap();
+    let dec_gcp = gcp_mgr
+        .unwrap_key_for_format(
+            KeyMaterialFormat::Pkmt1,
+            &parsed_gcp.wrapped_dek_b64,
+            None,
+            None,
+            parsed_gcp.master_key_id.as_deref(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec_gcp.as_slice(), raw_dek.as_slice());
+
+    // Vault Transit single-string PKMT1 (`vault:v1:...` untouched in wrappedDEK)
+    let vault_ct = "vault:v1:singleWireCiphertext";
+    let _vault_enc = server
+        .mock("POST", "/v1/transit/encrypt/vk")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(r#"{{"data":{{"ciphertext":"{}"}}}}"#, vault_ct))
+        .create_async()
+        .await;
+    let _vault_dec = server
+        .mock("POST", "/v1/transit/decrypt/vk")
+        .match_body(mockito::Matcher::Regex(format!(
+            r#""ciphertext"\s*:\s*"{}""#,
+            regex::escape(vault_ct)
+        )))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(
+            r#"{{"data":{{"plaintext":"{}"}}}}"#,
+            base64::engine::general_purpose::STANDARD.encode(&raw_dek)
+        ))
+        .create_async()
+        .await;
+
+    let vault = Arc::new(VaultAdapter::new(
+        server.url(),
+        "vtok".to_string(),
+        "vk".to_string(),
+    ));
+    let vault_mgr = CryptoManager::new(Arc::new(DekCache::default()), vault);
+    let wrapped_vault = vault_mgr
+        .wrap_key_with_key_id(&raw_dek, None, Some("vk"))
+        .await
+        .unwrap();
+    let pkmt1_vault = emit_pkmt1_key_material_with_encoding(&wrapped_vault, "vk", false, true);
+    let pkmt1_vault_json: serde_json::Value = serde_json::from_slice(&pkmt1_vault).unwrap();
+    assert_eq!(pkmt1_vault_json["wrappedDEK"].as_str(), Some(vault_ct));
+    let parsed_vault = parse_key_material(&pkmt1_vault).unwrap();
+    let dec_vault = vault_mgr
+        .unwrap_key_for_format(
+            KeyMaterialFormat::Pkmt1,
+            &parsed_vault.wrapped_dek_b64,
+            None,
+            None,
+            parsed_vault.master_key_id.as_deref(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec_vault.as_slice(), raw_dek.as_slice());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -2,7 +2,8 @@
 // @trace FR-009
 // @trace TASK-097
 
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, errors::ErrorKind};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -91,6 +92,31 @@ impl UserContext {
     }
 }
 
+/// Trims surrounding whitespace and strips any leading `Bearer ` prefix.
+pub fn clean_bearer_token(token: &str) -> &str {
+    let trimmed = token.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    }
+}
+
+/// Decodes the JSON payload of a 3-segment JWT without verifying its signature.
+pub fn decode_unverified_claims(token: &str) -> Option<serde_json::Value> {
+    let cleaned = clean_bearer_token(token);
+    let mut parts = cleaned.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let decoded = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    serde_json::from_slice(&decoded).ok()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Jwks {
     pub keys: Vec<Jwk>,
@@ -171,7 +197,28 @@ impl JwtValidator {
     }
 
     pub async fn validate_token(&self, token: &str) -> Result<UserContext, String> {
-        let header = decode_header(token).map_err(|e| format!("Invalid JWT header: {}", e))?;
+        let cleaned = clean_bearer_token(token);
+        if cleaned.is_empty() {
+            return Err(
+                "Invalid JWT: received empty token. Run 'holonomy auth login', set HOLONOMY_JWT, or configure HOLONOMY_CLIENT_SECRET."
+                    .to_string(),
+            );
+        }
+        if cleaned.starts_with('{') {
+            return Err(
+                "Invalid JWT: received a JSON object instead of a raw JWT string. Omit user_context so Holonomy reads ~/.holonomy/credentials automatically (or upgrade holonomy to >=0.1.7)."
+                    .to_string(),
+            );
+        }
+        let segment_count = cleaned.split('.').count();
+        if segment_count != 3 {
+            return Err(format!(
+                "Invalid JWT: expected 3 dot-separated segments (header.payload.signature), got {} segment(s). If you passed a literal role name (e.g. user_context='data-sci-role'), omit user_context to use your logged-in OIDC token (use assumed_role=... to pick a role), or set identity_provider='mock' for local dev.",
+                segment_count
+            ));
+        }
+
+        let header = decode_header(cleaned).map_err(|e| format!("Invalid JWT header: {}", e))?;
         let kid = header
             .kid
             .ok_or_else(|| "JWT header missing 'kid'".to_string())?;
@@ -220,10 +267,41 @@ impl JwtValidator {
         } else {
             validation.validate_aud = false;
         }
-        validation.set_issuer(&[&self.issuer]);
+        let issuer_trimmed = self.issuer.trim().trim_end_matches('/');
+        let issuer_with_slash = format!("{}/", issuer_trimmed);
+        validation.set_issuer(&[issuer_trimmed, issuer_with_slash.as_str()]);
 
-        let token_data = decode::<UserContext>(token, &decoding_key, &validation)
-            .map_err(|err| format!("JWT validation failed: {}", err))?;
+        let token_data = decode::<UserContext>(cleaned, &decoding_key, &validation).map_err(|err| {
+            let unverified = decode_unverified_claims(cleaned);
+            match err.kind() {
+                ErrorKind::InvalidIssuer => {
+                    let actual_iss = unverified
+                        .as_ref()
+                        .and_then(|c| c.get("iss"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<missing>");
+                    format!(
+                        "JWT validation failed: issuer mismatch (expected '{}', got '{}')",
+                        issuer_trimmed, actual_iss
+                    )
+                }
+                ErrorKind::InvalidAudience => {
+                    let actual_aud = unverified
+                        .as_ref()
+                        .and_then(|c| c.get("aud"))
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "<missing>".to_string());
+                    format!(
+                        "JWT validation failed: audience mismatch (expected '{}', got {})",
+                        self.audience, actual_aud
+                    )
+                }
+                ErrorKind::ExpiredSignature => {
+                    "JWT validation failed: access token has expired. Run 'holonomy auth login' or enable refresh tokens (offline_access) for silent renewal.".to_string()
+                }
+                _ => format!("JWT validation failed: {}", err),
+            }
+        })?;
 
         Ok(token_data.claims)
     }

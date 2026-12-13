@@ -10,6 +10,7 @@ def _run_py_isolated(script: str, cwd: Path):
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        timeout=120,
         check=False,
     )
     assert proc.returncode == 0, (
@@ -65,6 +66,7 @@ import holonomy
 LOCK = threading.Lock()
 OBJECTS = {{}}
 MULTIPARTS = {{}}
+UPLOAD_SEQ = 0
 RECORDED_REQS = []
 
 
@@ -115,12 +117,13 @@ class MockS3Handler(BaseHTTPRequestHandler):
         return
 
     def _record(self):
-        RECORDED_REQS.append((
-            self.command,
-            self.path,
-            self.headers.get("Authorization"),
-            self.headers.get("x-amz-security-token"),
-        ))
+        with LOCK:
+            RECORDED_REQS.append((
+                self.command,
+                self.path,
+                self.headers.get("Authorization"),
+                self.headers.get("x-amz-security-token"),
+            ))
 
     def _send(self, code, body=b"", headers=None):
         hdrs = dict(headers or {{}})
@@ -186,9 +189,14 @@ class MockS3Handler(BaseHTTPRequestHandler):
         rng = self.headers.get("Range")
         if rng and rng.startswith("bytes="):
             s_str, e_str = rng[6:].split("-", 1)
-            start = int(s_str) if s_str else 0
-            end = min(int(e_str), len(data) - 1) if e_str else len(data) - 1
-            chunk = data[start : end + 1]
+            if not s_str:
+                suffix = int(e_str)
+                start = max(0, len(data) - suffix)
+                end = max(0, len(data) - 1)
+            else:
+                start = int(s_str)
+                end = min(int(e_str), len(data) - 1) if e_str else len(data) - 1
+            chunk = data[start : end + 1] if start <= end and start < len(data) else b""
             self._send(
                 206,
                 chunk,
@@ -202,8 +210,10 @@ class MockS3Handler(BaseHTTPRequestHandler):
         bucket, key, qs = self._parse_bucket_key()
         _body = _read_body(self)
         if "uploads" in qs:
-            uid = "py-mp-1"
+            global UPLOAD_SEQ
             with LOCK:
+                UPLOAD_SEQ += 1
+                uid = f"py-mp-{{UPLOAD_SEQ}}"
                 MULTIPARTS[uid] = {{}}
             xml = (
                 f'<?xml version="1.0" encoding="UTF-8"?>'
@@ -299,12 +309,15 @@ try:
     data_s3_uri = res1["files"][0]["file_uri"]
     assert data_s3_uri.startswith("s3://iceberg-e2e-bucket/warehouse/")
 
-    # Check manifest bounds: plaintext id (1) present, encrypted cust_email (2) omitted
+    # Check manifest bounds: plaintext id (1) present, encrypted cust_email (2) omitted everywhere
     snap = table.current_snapshot()
     entries = [e for m in snap.manifests(table.io) for e in m.fetch_manifest_entry(table.io, discard_deleted=True)]
     assert from_bytes(LongType(), entries[0].data_file.lower_bounds[1]) == 10
     assert from_bytes(LongType(), entries[0].data_file.upper_bounds[1]) == 30
     assert 2 not in (entries[0].data_file.lower_bounds or {{}})
+    assert 2 not in (entries[0].data_file.upper_bounds or {{}})
+    assert 2 not in (entries[0].data_file.value_counts or {{}})
+    assert 2 not in (entries[0].data_file.null_value_counts or {{}})
 
     # 2. Schema evolution + vended S3 CoW scans (analyst & admin)
     with table.update_schema() as upd:
@@ -358,6 +371,45 @@ try:
     assert tbl_mor.column("id").to_pylist() == [10, 30]
     assert tbl_mor.column("email").to_pylist() == ["a@s3.com", "c@s3.com"]
 
+    # 3b. MoR equality delete over S3 (deletes id=30 via EQUALITY_DELETES on field_id=1)
+    eq_buf = pa.BufferOutputStream()
+    eq_schema = pa.schema([pa.field("id", pa.int64(), nullable=False, metadata={{"PARQUET:field_id": "1"}})])
+    pq.write_table(pa.table({{"id": [30]}}, schema=eq_schema), eq_buf)
+    eq_key = "warehouse/analytics/s3_orders/del/eq-1.parquet"
+    with LOCK:
+        OBJECTS[f"iceberg-e2e-bucket/{{eq_key}}"] = eq_buf.getvalue().to_pybytes()
+    eq_uri = f"s3://iceberg-e2e-bucket/{{eq_key}}"
+    def eq_mor_scan(**kwargs):
+        tasks = list(orig_scan(**kwargs).plan_files())
+        eq_desc = SimpleNamespace(file_path=eq_uri, file_format=FileFormat.PARQUET, content=DataFileContent.EQUALITY_DELETES, equality_ids=[1])
+        return SimpleNamespace(plan_files=lambda: [SimpleNamespace(file=t.file, delete_files=[del_desc, eq_desc], residual=AlwaysTrue()) for t in tasks])
+    del_desc = SimpleNamespace(file_path=del_uri, file_format=FileFormat.PARQUET, content=DataFileContent.POSITION_DELETES, equality_ids=[])
+    eq_mor_tbl = SimpleNamespace(name=table.name, location=table.location, schema=table.schema, properties=table.properties, io=table.io, scan=eq_mor_scan)
+    tbl_eq = holonomy.read_iceberg(eq_mor_tbl, purpose="audit", user_context="admin", contract_json=contract_str)
+    assert tbl_eq.column("id").to_pylist() == [10]
+
+    # 3c. M2: caller row_filter on protected column must fail closed even when tasks=[] (manifest/empty pruned)
+    empty_pruned_tbl = SimpleNamespace(
+        name=table.name,
+        location=table.location,
+        schema=table.schema,
+        properties=table.properties,
+        io=table.io,
+        scan=lambda **kwargs: SimpleNamespace(row_filter=kwargs.get("row_filter", AlwaysTrue()), plan_files=lambda: []),
+    )
+    try:
+        holonomy.iceberg.scan(
+            empty_pruned_tbl,
+            columns=["id"],
+            row_filter=EqualTo("email", "a@s3.com"),
+            purpose="reporting",
+            user_context="analyst",
+            contract_json=contract_str,
+        )
+        raise AssertionError("Expected RuntimeError on empty/pruned oracle filter")
+    except RuntimeError as exc:
+        assert "Access Denied" in str(exc)
+
     # 4. Single-snapshot atomic overwrite over S3
     batch2 = pa.record_batch({{"id": [99], "email": ["overwritten@s3.com"], "region": ["eu-central-1"]}})
     res2 = holonomy.write_iceberg(table, batch2, mode="overwrite", purpose="etl", user_context="admin", contract_json=contract_str)
@@ -367,11 +419,17 @@ try:
     assert tbl_over.column("email").to_pylist() == ["overwritten@s3.com"]
     assert tbl_over.column("region").to_pylist() == ["eu-central-1"]
 
-    # Verify Holonomy Rust requests carried vended SigV4 access key & STS token
-    parquet_reqs = [r for r in RECORDED_REQS if ".parquet" in r[1]]
-    assert len(parquet_reqs) >= 4
-    vended_reqs = [r for r in parquet_reqs if r[2] and "ASIAE2EPY" in r[2] and r[3] == "sts-py-wave4"]
-    assert len(vended_reqs) == len(parquet_reqs), f"Missing vended auth/token on S3 requests: {{parquet_reqs}}"
+    # Verify Holonomy Rust requests carried valid vended SigV4 headers & both writes and GETs ran
+    with LOCK:
+        parquet_reqs = [r for r in RECORDED_REQS if ".parquet" in r[1]]
+    assert any(r[0] in ("POST", "PUT") for r in parquet_reqs), "Expected S3 write requests"
+    assert any(r[0] == "GET" for r in parquet_reqs), "Expected S3 GET read requests"
+    for r in parquet_reqs:
+        auth = r[2] or ""
+        assert auth.startswith("AWS4-HMAC-SHA256 "), f"Expected SigV4 auth, got: {{auth}}"
+        assert "ASIAE2EPY/" in auth and "/us-east-1/s3/aws4_request" in auth, f"Unexpected credential scope: {{auth}}"
+        assert "SignedHeaders=" in auth and "x-amz-security-token" in auth, f"Missing security token in SignedHeaders: {{auth}}"
+        assert r[3] == "sts-py-wave4", f"Missing STS token header on {{r}}"
 finally:
     server.shutdown()
     server.server_close()
@@ -427,6 +485,9 @@ class MockParquetKmsClient(pe.KmsClient):
         return base64.b64encode(b"kms_wrapped:" + key_bytes).decode("ascii")
 
     def unwrap_key(self, wrapped_key: str, master_key_identifier: str) -> bytes:
+        assert master_key_identifier == master_key_id, (
+            f"Expected master_key_identifier={{master_key_id!r}}, got {{master_key_identifier!r}}"
+        )
         raw = base64.b64decode(wrapped_key.encode("ascii"))
         if not raw.startswith(b"kms_wrapped:"):
             raise ValueError("Invalid mock KMS ciphertext prefix")
@@ -475,7 +536,17 @@ holonomy_file_path = Path(unquote(urlparse(res_a["files"][0]["file_uri"]).path))
 raw_bytes = holonomy_file_path.read_bytes()
 assert raw_bytes[:4] == b"PAR1" and raw_bytes[-4:] == b"PAR1"
 assert b'"keyMaterialType":"PKMT1"' in raw_bytes
+assert b'"internalStorage":true' in raw_bytes
 assert master_key_id.encode() in raw_bytes
+# Verify PII is ciphertext at rest: plaintext emails absent and key-free read fails while footer metadata is readable
+assert b"holonomy1@x.com" not in raw_bytes
+assert b"holonomy2@x.com" not in raw_bytes
+assert pq.read_metadata(holonomy_file_path).num_rows == 2
+try:
+    pq.read_table(holonomy_file_path)
+    raise AssertionError("Reading PKMT1 encrypted columns without KMS keys must fail")
+except Exception:
+    pass
 
 dec_props = crypto_factory.file_decryption_properties(kms_conn)
 pyarrow_read_a = pq.read_table(holonomy_file_path, decryption_properties=dec_props)
@@ -532,5 +603,36 @@ assert pairs_admin == [
     (3, "spark@x.com"),
     (4, "trino@x.com"),
 ]
+
+# Negative test: External PyArrow double_wrapping=True file must fail closed on Holonomy read
+dw_path = ext_dir / "external-double-wrapped.parquet"
+dw_cfg = pe.EncryptionConfiguration(
+    footer_key=master_key_id,
+    column_keys={{master_key_id: ["email"]}},
+    plaintext_footer=True,
+    double_wrapping=True,
+    internal_key_material=True,
+)
+pq.write_table(ext_table, dw_path, encryption_properties=crypto_factory.file_encryption_properties(kms_conn, dw_cfg))
+dw_table = catalog.create_table("analytics.pkmt1_double_wrapped", schema=schema)
+with dw_table.transaction() as tx:
+    with tx.update_snapshot().fast_append() as fast_append:
+        fast_append.append_data_file(
+            DataFile.from_args(
+                _table_format_version=dw_table.metadata.format_version,
+                content=DataFileContent.DATA,
+                file_path=dw_path.resolve().as_uri(),
+                file_format=FileFormat.PARQUET,
+                partition=Record(),
+                record_count=2,
+                file_size_in_bytes=dw_path.stat().st_size,
+                spec_id=dw_table.metadata.default_spec_id,
+            )
+        )
+try:
+    holonomy.read_iceberg(dw_table, purpose="audit", user_context="admin", contract_json=contract_str)
+    raise AssertionError("Expected failure on doubleWrapping=true external PKMT1 file")
+except Exception as exc:
+    assert "doubleWrapping" in str(exc) or "Invalid key metadata" in str(exc)
 """
     _run_py_isolated(script, cwd=tmp_path)

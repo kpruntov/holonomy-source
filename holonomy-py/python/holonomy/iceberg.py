@@ -268,6 +268,43 @@ def plan_iceberg_scan_tasks(
     return table_identifier, table_location, table_schema, serialized_tasks
 
 
+def _extract_expr_referenced_columns(expr) -> list[str]:
+    if expr is None:
+        return []
+    cols: list[str] = []
+    cls_name = type(expr).__name__
+    if cls_name in ("AlwaysTrue", "AlwaysFalse"):
+        return cols
+    if cls_name in ("And", "Or"):
+        cols.extend(_extract_expr_referenced_columns(getattr(expr, "left", None)))
+        cols.extend(_extract_expr_referenced_columns(getattr(expr, "right", None)))
+        return cols
+    if cls_name == "Not":
+        return _extract_expr_referenced_columns(getattr(expr, "child", None))
+    term = getattr(expr, "term", None)
+    if term is not None:
+        name = getattr(term, "name", None)
+        if not name and callable(getattr(term, "ref", None)):
+            name = getattr(term.ref(), "name", None)
+        if name:
+            cols.append(str(name))
+    return cols
+
+
+def _extract_scan_filter_columns(table, row_filter) -> list[str]:
+    if row_filter is None:
+        return []
+    try:
+        expr = table.scan(row_filter=row_filter).row_filter
+    except Exception:
+        expr = row_filter
+    seen: list[str] = []
+    for col in _extract_expr_referenced_columns(expr):
+        if col not in seen:
+            seen.append(col)
+    return seen
+
+
 def scan(
     table,
     columns: list[str] | None = None,
@@ -290,6 +327,7 @@ def scan(
         row_filter=row_filter,
         snapshot_id=snapshot_id,
     )
+    caller_filter_columns = _extract_scan_filter_columns(table, row_filter)
     vended_creds = extract_vended_s3_config(table)
     storage_endpoint, storage_region = (
         (None, None) if vended_creds is not None else _extract_io_s3_hints(table)
@@ -310,6 +348,7 @@ def scan(
         vended_credentials_json=json.dumps(vended_creds) if vended_creds is not None else None,
         storage_endpoint=storage_endpoint,
         storage_region=storage_region,
+        caller_filter_columns=caller_filter_columns or None,
     )
 
 

@@ -304,6 +304,7 @@ async fn test_iceberg_planned_scan_pruned_rg_positional_deletes_masking_and_samp
             column: "id".to_string(),
             value: PredicateValue::Int64(5),
         }],
+        caller_filter_columns: vec![],
     };
 
     let user_ctx = UserContext {
@@ -482,6 +483,7 @@ async fn test_iceberg_scan_rbac_contract_precedence_and_hidden_dlp_fail_closed()
         vended_credentials: None,
         projected_columns: Some(vec!["id".to_string()]), // notice secret_col is NOT projected
         predicates: vec![],
+        caller_filter_columns: vec![],
     };
 
     // 1. Unauthorized role (no match) on ExplicitSoftMigration plaintext table MUST fail closed

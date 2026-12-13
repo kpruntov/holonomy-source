@@ -82,13 +82,13 @@ df = pl.from_arrow(stream)
 Because Holonomy operates using the zero-copy Arrow memory model, it is fully agnostic to the downstream execution engine. 
 
 ### Integration with Polars
-Polars natively understands Arrow structures. Passing the result of `holonomy.read()` into Polars takes `O(1)` time—there is no memory copying or iteration.
+Polars natively understands Arrow structures. Passing the result of `holonomy.read()` into Polars takes `O(1)` time—there is no memory copying or iteration. Omit `user_context` so Holonomy resolves your identity automatically (`aws_iam` via AWS STS, `gcp_iam` via Google `tokeninfo`, or `oidc` via `~/.holonomy/credentials` / workload identity); use `assumed_role="analyst-role"` to scope to a specific role, or pass `user_context="..."` only in `identity_provider="mock"` mode.
 ```python
 import polars as pl
 
 # 1. Decrypt directly into C-contiguous memory
 # We provide 'purpose' to ensure the GovernanceManager evaluates our request against the Master Policy.
-arrow_array = holonomy.read("s3://bucket/data", user_context="analyst-role", columns_to_read=["secret_column"], purpose="data-science-analytics")
+arrow_array = holonomy.read("s3://bucket/data", columns_to_read=["secret_column"], purpose="data-science-analytics")
 
 # 2. Wrap the memory in a Polars DataFrame instantly
 df = pl.from_arrow(arrow_array)
@@ -97,7 +97,7 @@ df = pl.from_arrow(arrow_array)
 For large datasets, use `holonomy.scan()`, which returns a `pyarrow.RecordBatchReader` backed by the Arrow C Stream Interface (`FFI_ArrowArrayStream`). This streams batches incrementally and supports row-group pruning and column projection:
 ```python
 # Returns a pyarrow.RecordBatchReader
-stream = holonomy.scan("s3://bucket/data", user_context="analyst-role", columns_to_read=["user_id", "email"])
+stream = holonomy.scan("s3://bucket/data", columns_to_read=["user_id", "email"])
 
 # Polars can consume this Arrow stream directly
 df = pl.from_arrow(stream)
@@ -109,7 +109,7 @@ Similarly, DuckDB can execute relational SQL directly over active Arrow memory p
 import duckdb
 import pyarrow as pa
 
-arrow_array = holonomy.read("s3://bucket/data", user_context="analyst-role", columns_to_read=["secret_column"], purpose="data-science-analytics")
+arrow_array = holonomy.read("s3://bucket/data", columns_to_read=["secret_column"], purpose="data-science-analytics")
 my_arrow_table = pa.Table.from_arrays([arrow_array], names=["secret_column"])
 
 # Use from_arrow to robustly query the table without relying on Python scope resolution
@@ -118,7 +118,7 @@ res = duckdb.from_arrow(my_arrow_table).query("my_table", "SELECT secret_column 
 
 DuckDB can also query the lazy stream directly, processing chunks as they are decrypted without loading the entire dataset into memory:
 ```python
-stream = holonomy.scan("s3://bucket/data", user_context="analyst-role", columns_to_read=["user_id", "email"], purpose="data-science-analytics")
+stream = holonomy.scan("s3://bucket/data", columns_to_read=["user_id", "email"], purpose="data-science-analytics")
 
 # Explicitly bind the stream to a DuckDB relation for safe execution in ETL environments
 res = duckdb.from_arrow(stream).query("stream_tbl", "SELECT * FROM stream_tbl").df()
@@ -184,3 +184,5 @@ stream = holonomy.scan_iceberg(
 - **Catalog Planning + Rust MoR Execution:** `pyiceberg`'s `scan().plan_files()` handles snapshot/manifest resolution and vended S3 credentials (`table.io.properties`), while Rust `ScanOrchestrator` decrypts and applies v2 positional deletes, v3 Puffin deletion vectors (`deletion-vector-v1` + CRC32), and equality deletes before masking.
 - **Schema Evolution via `PARQUET:field_id`:** Renames and added optional columns resolve by Iceberg field ID across historical Parquet files (null-filling evolved missing columns safely). Passing `snapshot_id` resolves the historical snapshot's schema automatically.
 - **Plaintext Oracle Protection:** Caller-supplied `row_filter` / `filters` targeting an encrypted column fail closed with `Access Denied` unless the caller's resolved role holds `PLAINTEXT` permission for that column.
+
+For REST/Polaris/Glue/SQL catalog setups, time travel (`snapshot_id`), and runnable end-to-end recipes, see [Cookbook: Apache Iceberg & Catalogs](cookbook_iceberg_catalogs.md).

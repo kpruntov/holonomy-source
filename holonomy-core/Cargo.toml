@@ -2,8 +2,10 @@
 # @trace TASK-091
 [package]
 name = "holonomy-core"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2024"
+description = "Core Parquet Modular Encryption, policy governance, and cloud IAM/OIDC engine for Holonomy"
+license-file = "../LICENSE"
 
 [dependencies]
 arrow = "59.0.0"
@@ -39,6 +41,7 @@ aws-credential-types = "1.2.14"
 aws-smithy-types = "1.5.0"
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 aws-sdk-kms = { version = "1.111.0", default-features = false, features = ["rt-tokio"] }
+aws-sdk-sts = { version = "1.119.0", default-features = false, features = ["rt-tokio"] }
 # azure dependencies removed
 iana-time-zone = "0.1.65"
 async-trait = "0.1.89"
@@ -71,6 +74,10 @@ path = "tests/crypto/test_dek_cache.rs"
 [[test]]
 name = "test_jwt"
 path = "tests/auth/test_jwt.rs"
+
+[[test]]
+name = "test_cloud_iam"
+path = "tests/auth/test_cloud_iam.rs"
 
 [[test]]
 name = "test_semantic_tags"

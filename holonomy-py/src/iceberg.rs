@@ -223,7 +223,8 @@ impl StorageUploader for LocalAtomicFileUploader {
     assumed_role=None,
     vended_credentials_json=None,
     storage_endpoint=None,
-    storage_region=None
+    storage_region=None,
+    caller_filter_columns=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn iceberg_scan_planned(
@@ -241,10 +242,10 @@ pub fn iceberg_scan_planned(
     vended_credentials_json: Option<String>,
     storage_endpoint: Option<String>,
     storage_region: Option<String>,
+    caller_filter_columns: Option<Vec<String>>,
 ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
-    let user_ctx_str = user_context.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("MissingIdentityError: user_context is required")
-    })?;
+    let config = holonomy_core::config::resolver::get_config();
+    let user_ctx_str = crate::resolve_required_user_context_arg(user_context, config)?;
 
     let tasks: Vec<IcebergScanTask> = serde_json::from_str(&tasks_json).map_err(|e| {
         pyo3::exceptions::PyValueError::new_err(format!("Invalid tasks_json: {}", e))
@@ -292,7 +293,6 @@ pub fn iceberg_scan_planned(
         ));
     }
 
-    let config = holonomy_core::config::resolver::get_config();
     let rt = crate::get_runtime();
     let state = crate::get_engine_state().map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
@@ -304,6 +304,7 @@ pub fn iceberg_scan_planned(
         vended_credentials,
         projected_columns: columns_to_read,
         predicates,
+        caller_filter_columns: caller_filter_columns.unwrap_or_default(),
     };
 
     let has_vended = plan.vended_credentials.is_some();
@@ -403,6 +404,7 @@ pub fn iceberg_write_data_file(
     storage_endpoint: Option<String>,
     storage_region: Option<String>,
 ) -> PyResult<String> {
+    let config = holonomy_core::config::resolver::get_config();
     let user_ctx_str = user_context.ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err("MissingIdentityError: user_context is required")
     })?;
@@ -439,7 +441,6 @@ pub fn iceberg_write_data_file(
         ));
     }
 
-    let config = holonomy_core::config::resolver::get_config();
     let effective_master_key_id = master_key_id
         .as_deref()
         .map(str::trim)

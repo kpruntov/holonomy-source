@@ -1824,13 +1824,59 @@ impl ScanOrchestrator {
             }
         }
 
+        // Pre-flight caller-filter oracle enforcement across plan predicates, caller_filter_columns,
+        // and task residuals so empty or manifest-pruned task lists also fail closed synchronously.
+        let mut preflight_caller_cols: Vec<String> = Vec::new();
+        let mut push_caller_col = |col: &str| {
+            if !col.is_empty() && !preflight_caller_cols.iter().any(|c| c == col) {
+                preflight_caller_cols.push(col.to_string());
+            }
+        };
         for pred in &plan.predicates {
-            if plan.table_schema.field_with_name(pred.column()).is_err() {
+            push_caller_col(pred.column());
+        }
+        for col in &plan.caller_filter_columns {
+            push_caller_col(col);
+        }
+        for task in &plan.tasks {
+            for pred in &task.residual_predicates {
+                push_caller_col(pred.column());
+            }
+            if task.residual_predicates.is_empty()
+                && let Some(ref rf) = task.residual_filter
+                && !rf.trim().is_empty()
+            {
+                let pred = Predicate::parse_filter(rf).ok_or_else(|| {
+                    format!("Unparseable Iceberg task residual_filter '{}'", rf)
+                })?;
+                push_caller_col(pred.column());
+            }
+        }
+        for col in &preflight_caller_cols {
+            if plan.table_schema.field_with_name(col).is_err() {
                 return Err(format!(
                     "Requested filter column '{}' does not exist in table schema",
-                    pred.column()
+                    col
                 ));
             }
+            let empty_tags = Vec::new();
+            let tags = contract_tags_by_col.get(col).unwrap_or(&empty_tags);
+            let is_policy_enc =
+                crate::manager::policy_manager::PolicyManager::is_column_policy_encrypted(
+                    &merged_policy,
+                    col,
+                    tags,
+                );
+            GovernanceManager::ensure_column_filter_allowed(
+                user_ctx,
+                &merged_policy,
+                col,
+                assumed_role,
+                Some(&valid_purpose),
+                is_policy_enc,
+                tags,
+            )
+            .map_err(|e| e.to_string())?;
         }
 
         let requested_cols: Vec<String> = if let Some(ref cols) = plan.projected_columns {

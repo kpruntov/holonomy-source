@@ -529,7 +529,11 @@ impl WriteOrchestrator {
                             "PKMT1 key material requires a non-empty master_key_id".to_string(),
                         )
                     })?;
-                encryptor = encryptor.with_pkmt1_master_key_id(master_key_id);
+                encryptor = encryptor
+                    .with_pkmt1_master_key_id(master_key_id)
+                    .with_pkmt1_utf8_wire_dek(
+                        self.crypto_manager.wrapped_dek_is_utf8_wire_string(),
+                    );
             }
             encryptor.get_writer_properties_builder()
         } else {

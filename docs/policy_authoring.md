@@ -22,7 +22,12 @@ The root object describes the access rules for a specific domain or the global e
 
 ## The `PrincipalPolicy` Object
 
-Defines the exact permissions for a specific Principal (IdP Group, Role, or User Hash). When a user's JWT contains this Principal string in their `sub`, `groups`, or `roles` claim, these rules are applied.
+Defines the exact permissions for a specific Principal:
+- **OIDC (`oidc`):** Any string from `sub`, `client_id`, `groups`, `roles`, or `realm_access.roles`.
+- **AWS IAM (`aws_iam`):** Short role/user name (`"DataScientistRole"`), canonical IAM role ARN (`"arn:aws:iam::123456789012:role/DataScientistRole"`), full STS caller ARN, or assumed-role session name/email.
+- **GCP IAM (`gcp_iam`):** Verified service account or user email (`"etl-worker@my-proj.iam.gserviceaccount.com"`) or numeric `sub`.
+
+Run `holonomy auth status` to verify the exact `Policy Principals` strings resolved for your active environment (see [Authentication & Identity Providers](infrastructure.md#authentication--identity-providers)).
 
 | Field | Type | Description |
 |---|---|---|

@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "holonomy-cli"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "aws-config",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "holonomy-core"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "arrow",
@@ -2216,6 +2216,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sdk-kms",
  "aws-sdk-s3",
+ "aws-sdk-sts",
  "aws-sigv4",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -2260,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "holonomy-py"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "async-trait",

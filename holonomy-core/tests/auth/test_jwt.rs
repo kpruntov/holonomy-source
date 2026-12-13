@@ -172,3 +172,111 @@ async fn test_jwt_validator_wrong_audience() {
     assert!(res.is_err());
     assert!(res.unwrap_err().contains("JWT validation failed"));
 }
+
+#[tokio::test]
+async fn test_jwt_validator_bearer_prefix_trailing_slash_and_actionable_errors() {
+    let mut server = mockito::Server::new_async().await;
+
+    let jwks_response = serde_json::json!({
+        "keys": [
+            {
+                "kty": "RSA",
+                "alg": "RS256",
+                "kid": KID,
+                "n": JWK_N,
+                "e": JWK_E,
+            }
+        ]
+    });
+
+    server
+        .mock("GET", "/keys")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(jwks_response.to_string())
+        .create_async()
+        .await;
+
+    let jwks_url = format!("{}/keys", server.url());
+    // Trailing slash on configured issuer should match token without trailing slash.
+    let validator = JwtValidator::new(
+        jwks_url.clone(),
+        "holonomy".to_string(),
+        "https://myidp.com/".to_string(),
+    );
+
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(KID.to_string());
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as usize
+        + 3600;
+
+    let claims = TestClaims {
+        sub: "user_123".to_string(),
+        iss: "https://myidp.com".to_string(),
+        aud: "holonomy".to_string(),
+        exp,
+        email: "alice@example.com".to_string(),
+        groups: vec!["analyst".to_string()],
+    };
+
+    let encoding_key = EncodingKey::from_rsa_pem(PRIVATE_KEY_PEM.as_bytes()).unwrap();
+    let token = encode(&header, &claims, &encoding_key).unwrap();
+
+    // 1. Bearer prefix + trailing slash issuer should succeed.
+    let ctx = validator
+        .validate_token(&format!("Bearer {}", token))
+        .await
+        .expect("Bearer-prefixed token should validate");
+    assert_eq!(ctx.sub.as_deref(), Some("user_123"));
+
+    // 2. Literal role name gives actionable user_context/assumed_role error.
+    let err_literal = validator.validate_token("data-sci-role").await.unwrap_err();
+    assert!(err_literal.contains("omit user_context"));
+    assert!(err_literal.contains("assumed_role"));
+
+    // 3. JSON credential blob gives actionable JSON error.
+    let err_json = validator
+        .validate_token(r#"{"access_token": "x"}"#)
+        .await
+        .unwrap_err();
+    assert!(err_json.contains("JSON object"));
+
+    // 4. Audience mismatch shows expected vs actual.
+    let wrong_aud_claims = TestClaims {
+        sub: "user_123".to_string(),
+        iss: "https://myidp.com".to_string(),
+        aud: "other-app".to_string(),
+        exp,
+        email: "alice@example.com".to_string(),
+        groups: vec![],
+    };
+    let wrong_aud_token = encode(&header, &wrong_aud_claims, &encoding_key).unwrap();
+    let err_aud = validator
+        .validate_token(&wrong_aud_token)
+        .await
+        .unwrap_err();
+    assert!(err_aud.contains("JWT validation failed"));
+    assert!(err_aud.contains("holonomy"));
+    assert!(err_aud.contains("other-app"));
+
+    // 5. Issuer mismatch shows expected vs actual.
+    let wrong_iss_claims = TestClaims {
+        sub: "user_123".to_string(),
+        iss: "https://wrong-idp.com".to_string(),
+        aud: "holonomy".to_string(),
+        exp,
+        email: "alice@example.com".to_string(),
+        groups: vec![],
+    };
+    let wrong_iss_token = encode(&header, &wrong_iss_claims, &encoding_key).unwrap();
+    let err_iss = validator
+        .validate_token(&wrong_iss_token)
+        .await
+        .unwrap_err();
+    assert!(err_iss.contains("JWT validation failed"));
+    assert!(err_iss.contains("https://myidp.com"));
+    assert!(err_iss.contains("https://wrong-idp.com"));
+}

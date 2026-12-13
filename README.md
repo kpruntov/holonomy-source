@@ -90,6 +90,7 @@ Comprehensive documentation is available in the [`docs/`](https://github.com/kpr
 - [Producer Path: Secure Data Ingestion](https://github.com/kpruntov/holonomy-source/blob/main/docs/producer_path.md)
 - [Consumer Path: High Performance Analytics](https://github.com/kpruntov/holonomy-source/blob/main/docs/consumer_path.md)
 - [Advanced Features & Edge Case Handling](https://github.com/kpruntov/holonomy-source/blob/main/docs/advanced_features.md)
+- [Cookbook: Apache Iceberg & Catalogs](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_iceberg_catalogs.md)
 - [Infrastructure & Security Integrations](https://github.com/kpruntov/holonomy-source/blob/main/docs/infrastructure.md)
 - [Troubleshooting, Safety & Best Practices](https://github.com/kpruntov/holonomy-source/blob/main/docs/troubleshooting.md)
 - [Frequently Asked Questions](https://github.com/kpruntov/holonomy-source/blob/main/docs/faq.md)

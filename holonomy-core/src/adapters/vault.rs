@@ -63,6 +63,10 @@ impl crate::manager::crypto_manager::KmsProvider for VaultAdapter {
         context: Option<&std::collections::BTreeMap<String, String>>,
         master_key_id: Option<&str>,
     ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
+        crate::manager::crypto_manager::check_not_mock_kms_ciphertext(
+            wrapped_dek_ciphertext,
+            "Vault KMS",
+        )?;
         let target_key = master_key_id.unwrap_or(&self.key_name);
         let url = format!("{}/v1/transit/decrypt/{}", self.endpoint, target_key);
 
@@ -164,5 +168,31 @@ impl crate::manager::crypto_manager::KmsProvider for VaultAdapter {
     ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
         self.decrypt_dek_with_key_id(wrapped_dek_ciphertext, context, None)
             .await
+    }
+
+    fn wrapped_dek_is_utf8_wire_string(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::crypto_manager::{CryptoError, KmsProvider};
+
+    #[tokio::test]
+    async fn test_vault_adapter_rejects_mock_kms_ciphertext_with_clear_error() {
+        let adapter = VaultAdapter::new(
+            "http://127.0.0.1:1".to_string(),
+            "vault-token".to_string(),
+            "my-key".to_string(),
+        );
+        let err = adapter
+            .decrypt_dek(b"kms_wrapped:123456", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CryptoError::KmsFailed(ref msg) if msg.contains("encrypted with Mock KMS") && msg.contains("Vault KMS"))
+        );
     }
 }

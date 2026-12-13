@@ -51,6 +51,7 @@ pub struct PmeEncryptor {
     pub key_material_format: KeyMaterialFormat,
     pub master_key_id: Option<String>,
     pub max_row_group_row_count: Option<usize>,
+    pub pkmt1_utf8_wire_dek: bool,
 }
 
 impl PmeEncryptor {
@@ -70,6 +71,7 @@ impl PmeEncryptor {
             key_material_format: KeyMaterialFormat::Holonomy,
             master_key_id: None,
             max_row_group_row_count: Some(100),
+            pkmt1_utf8_wire_dek: false,
         }
     }
 
@@ -77,6 +79,12 @@ impl PmeEncryptor {
     pub fn with_pkmt1_master_key_id(mut self, master_key_id: impl Into<String>) -> Self {
         self.key_material_format = KeyMaterialFormat::Pkmt1;
         self.master_key_id = Some(master_key_id.into());
+        self
+    }
+
+    /// Preserves already-encoded UTF-8 wire DEK strings (GCP Base64 / Vault `vault:v1:...`) in `PKMT1`.
+    pub fn with_pkmt1_utf8_wire_dek(mut self, utf8_wire: bool) -> Self {
+        self.pkmt1_utf8_wire_dek = utf8_wire;
         self
     }
 
@@ -98,7 +106,12 @@ impl PmeEncryptor {
             }
             KeyMaterialFormat::Pkmt1 => {
                 let master_key_id = self.master_key_id.as_deref().unwrap_or("default");
-                pkmt1::emit_pkmt1_key_material(wrapped_dek, master_key_id, is_footer)
+                pkmt1::emit_pkmt1_key_material_with_encoding(
+                    wrapped_dek,
+                    master_key_id,
+                    is_footer,
+                    self.pkmt1_utf8_wire_dek,
+                )
             }
         }
     }
@@ -447,6 +460,30 @@ impl S3MultipartUploader {
     }
 }
 
+pub(crate) fn normalize_s3_object_key(raw_key: &str) -> &str {
+    let trimmed = raw_key.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        if let Some((_, after_host)) = rest.split_once('/')
+            && let Some((_, obj_key)) = after_host.split_once('/')
+            && !obj_key.is_empty()
+        {
+            return obj_key;
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("s3://")
+        .or_else(|| trimmed.strip_prefix("s3a://"))
+        .or_else(|| trimmed.strip_prefix("r2://"))
+        && let Some((_, obj_key)) = rest.split_once('/')
+        && !obj_key.is_empty()
+    {
+        return obj_key;
+    }
+    trimmed
+}
+
 #[async_trait::async_trait]
 impl StorageUploader for S3MultipartUploader {
     // @trace TASK-098
@@ -456,6 +493,7 @@ impl StorageUploader for S3MultipartUploader {
         key: &str,
         mut rx: tokio::sync::mpsc::Receiver<StreamItem>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let key = normalize_s3_object_key(key);
         let create_res = self
             .client
             .create_multipart_upload()
@@ -611,5 +649,30 @@ impl StorageUploader for S3MultipartUploader {
 
         guard.completed = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_s3_object_key;
+
+    #[test]
+    fn test_normalize_s3_object_key() {
+        assert_eq!(
+            normalize_s3_object_key("s3://bucket/dir/file.parquet"),
+            "dir/file.parquet"
+        );
+        assert_eq!(
+            normalize_s3_object_key("r2://bucket/users.parquet"),
+            "users.parquet"
+        );
+        assert_eq!(
+            normalize_s3_object_key("https://account.r2.cloudflarestorage.com/bucket/a/b.parquet"),
+            "a/b.parquet"
+        );
+        assert_eq!(
+            normalize_s3_object_key("dir/file.parquet"),
+            "dir/file.parquet"
+        );
     }
 }

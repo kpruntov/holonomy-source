@@ -138,6 +138,10 @@ impl crate::manager::crypto_manager::KmsProvider for AwsAdapter {
         wrapped_dek_ciphertext: &[u8],
         context: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
+        crate::manager::crypto_manager::check_not_mock_kms_ciphertext(
+            wrapped_dek_ciphertext,
+            "AWS KMS",
+        )?;
         let decrypted = self
             .decrypt(wrapped_dek_ciphertext, context)
             .await
@@ -159,6 +163,10 @@ impl crate::manager::crypto_manager::KmsProvider for AwsAdapter {
         context: Option<&std::collections::BTreeMap<String, String>>,
         master_key_id: Option<&str>,
     ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
+        crate::manager::crypto_manager::check_not_mock_kms_ciphertext(
+            wrapped_dek_ciphertext,
+            "AWS KMS",
+        )?;
         let decrypted = self
             .decrypt_with_key_id(wrapped_dek_ciphertext, context, master_key_id)
             .await

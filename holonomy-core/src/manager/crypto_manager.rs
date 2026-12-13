@@ -17,6 +17,20 @@ pub enum CryptoError {
     DecryptionFailed,
 }
 
+/// Fails fast with a clear message when a Mock-KMS-wrapped DEK reaches a real cloud KMS adapter.
+pub(crate) fn check_not_mock_kms_ciphertext(
+    wrapped_dek_ciphertext: &[u8],
+    active_provider: &str,
+) -> Result<(), CryptoError> {
+    if wrapped_dek_ciphertext.starts_with(b"kms_wrapped:") {
+        return Err(CryptoError::KmsFailed(format!(
+            "Dataset was encrypted with Mock KMS ('kms_wrapped:...'), but active KMS provider is {}. Re-encrypt with {} or initialize with kms_provider='mock'.",
+            active_provider, active_provider
+        )));
+    }
+    Ok(())
+}
+
 // @trace TASK-144
 #[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
@@ -51,6 +65,12 @@ pub trait KmsProvider: Send + Sync {
     ) -> Result<Vec<u8>, CryptoError> {
         self.wrap_key(key, context).await
     }
+
+    /// Returns true if `wrap_key`/`decrypt_dek` natively exchange UTF-8 wire strings
+    /// (e.g. GCP base64 ciphertext or Vault `vault:v1:...`) rather than raw binary bytes.
+    fn wrapped_dek_is_utf8_wire_string(&self) -> bool {
+        false
+    }
 }
 
 pub struct CryptoManager {
@@ -66,6 +86,10 @@ impl CryptoManager {
             kms_provider,
             write_dek_cache: Arc::new(WriteDekCache::new(900)),
         }
+    }
+
+    pub fn wrapped_dek_is_utf8_wire_string(&self) -> bool {
+        self.kms_provider.wrapped_dek_is_utf8_wire_string()
     }
 
     // @trace TASK-031
@@ -133,8 +157,30 @@ impl CryptoManager {
         user_ctx: Option<&str>,
         master_key_id: Option<&str>,
     ) -> Result<Arc<PlaintextKey>, CryptoError> {
+        self.unwrap_key_for_format(
+            crate::crypto::pkmt1::KeyMaterialFormat::Holonomy,
+            ciphertext_b64,
+            context,
+            user_ctx,
+            master_key_id,
+        )
+        .await
+    }
+
+    pub async fn unwrap_key_for_format(
+        &self,
+        format: crate::crypto::pkmt1::KeyMaterialFormat,
+        wrapped_dek_str: &str,
+        context: Option<&std::collections::BTreeMap<String, String>>,
+        user_ctx: Option<&str>,
+        master_key_id: Option<&str>,
+    ) -> Result<Arc<PlaintextKey>, CryptoError> {
         let mut hasher = Sha256::new();
-        hasher.update(ciphertext_b64.as_bytes());
+        hasher.update(wrapped_dek_str.as_bytes());
+        hasher.update(match format {
+            crate::crypto::pkmt1::KeyMaterialFormat::Pkmt1 => b"\0fmt=pkmt1" as &[u8],
+            crate::crypto::pkmt1::KeyMaterialFormat::Holonomy => b"\0fmt=holonomy" as &[u8],
+        });
         hasher.update(b"\0user=");
         if let Some(ctx) = user_ctx {
             hasher.update(ctx.as_bytes());
@@ -149,10 +195,16 @@ impl CryptoManager {
             return Ok(key.clone());
         }
 
-        let ciphertext_bytes = {
+        let ciphertext_bytes = if format == crate::crypto::pkmt1::KeyMaterialFormat::Pkmt1
+            && self.kms_provider.wrapped_dek_is_utf8_wire_string()
+        {
+            // PKMT1 embeds single-encoded wrappedDEK directly; UTF-8 wire providers (GCP/Vault)
+            // consume the wire string as-is without a redundant Base64 decode layer.
+            wrapped_dek_str.as_bytes().to_vec()
+        } else {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD
-                .decode(ciphertext_b64)
+                .decode(wrapped_dek_str)
                 .map_err(|_| CryptoError::DecryptionFailed)?
         };
 
@@ -262,7 +314,8 @@ impl KeyRetriever for ParquetKmsBridge {
         let plaintext = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 self.crypto_manager
-                    .unwrap_key_with_key_id(
+                    .unwrap_key_for_format(
+                        parsed.format,
                         &ciphertext_b64,
                         effective_context,
                         self.user_ctx.as_deref(),

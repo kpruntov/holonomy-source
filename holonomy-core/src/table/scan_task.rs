@@ -52,6 +52,7 @@ pub struct IcebergScanPlan {
     pub vended_credentials: Option<VendedStorageCredentials>,
     pub projected_columns: Option<Vec<String>>,
     pub predicates: Vec<Predicate>,
+    pub caller_filter_columns: Vec<String>,
 }
 
 /// Request parameters for writing a validated encrypted Parquet data file for an Iceberg table.

@@ -6,18 +6,36 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use std::ops::Range;
 use std::path::PathBuf;
 
-/// Converts a `file://` URI (handling percent-encoding and `localhost`) or bare local path into a `PathBuf`.
+/// Converts a `file://` URI (handling percent-encoding, `localhost`, and relative paths) or bare local path into a `PathBuf`.
 pub fn file_uri_to_local_path(uri: &str) -> Result<PathBuf, String> {
     let trimmed = uri.trim();
     if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        let parsed = reqwest::Url::parse(trimmed)
-            .map_err(|e| format!("Invalid file:// URI '{}': {}", trimmed, e))?;
-        return parsed.to_file_path().map_err(|()| {
-            format!(
-                "Cannot map file:// URI '{}' to local filesystem path",
+        let rest = &trimmed[7..];
+        if rest.is_empty() {
+            return Err(format!(
+                "Cannot map empty file:// URI '{}' to local filesystem path",
                 trimmed
-            )
-        });
+            ));
+        }
+        if rest.starts_with('/')
+            || (rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/"))
+        {
+            let parsed = reqwest::Url::parse(trimmed)
+                .map_err(|e| format!("Invalid file:// URI '{}': {}", trimmed, e))?;
+            return parsed.to_file_path().map_err(|()| {
+                format!(
+                    "Cannot map file:// URI '{}' to local filesystem path",
+                    trimmed
+                )
+            });
+        }
+        if !rest.contains("://") {
+            return Ok(PathBuf::from(rest));
+        }
+        return Err(format!(
+            "Cannot map file:// URI '{}' to local filesystem path",
+            trimmed
+        ));
     }
     if trimmed.contains("://") {
         return Err(format!("Unsupported local URI scheme in '{}'", trimmed));
@@ -121,6 +139,10 @@ mod tests {
             "file://localhost/tmp/a%20b.parquet",
             "file:///tmp/a%20b.parquet"
         ));
+        assert_eq!(
+            file_uri_to_local_path("file://users_encrypted.parquet").unwrap(),
+            PathBuf::from("users_encrypted.parquet")
+        );
         assert!(file_uri_to_local_path("s3://bucket/key.parquet").is_err());
     }
 }

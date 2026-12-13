@@ -72,16 +72,40 @@ pub fn parse_key_material(key_metadata: &[u8]) -> Result<ParsedKeyMaterial, KeyM
                 )));
             }
 
-            if let Some(internal_val) = obj
-                .get("internalStorage")
-                .or_else(|| obj.get("keyMaterialInternalStorage"))
-            {
-                let is_internal = internal_val.as_bool().ok_or_else(|| {
+            if obj.contains_key("keyReference") {
+                return Err(KeyMaterialError::UnsupportedExternalStorage);
+            }
+
+            let std_internal = match obj.get("internalStorage") {
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
                     KeyMaterialError::InvalidJson("internalStorage must be a boolean".to_string())
-                })?;
-                if !is_internal {
+                })?),
+                None => None,
+            };
+            let legacy_internal = match obj.get("keyMaterialInternalStorage") {
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
+                    KeyMaterialError::InvalidJson(
+                        "keyMaterialInternalStorage must be a boolean".to_string(),
+                    )
+                })?),
+                None => None,
+            };
+            match (std_internal, legacy_internal) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(KeyMaterialError::InvalidJson(
+                        "Conflicting internalStorage and keyMaterialInternalStorage values"
+                            .to_string(),
+                    ));
+                }
+                (None, None) => return Err(KeyMaterialError::MissingField("internalStorage")),
+                (Some(false), _) | (_, Some(false)) => {
                     return Err(KeyMaterialError::UnsupportedExternalStorage);
                 }
+                _ => {}
+            }
+
+            if obj.contains_key("wrappedKEK") || obj.contains_key("kekID") {
+                return Err(KeyMaterialError::UnsupportedDoubleWrapping);
             }
 
             if let Some(dw_val) = obj.get("doubleWrapping") {
@@ -93,6 +117,29 @@ pub fn parse_key_material(key_metadata: &[u8]) -> Result<ParsedKeyMaterial, KeyM
                 }
             }
 
+            let is_footer_key = match obj.get("isFooterKey") {
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
+                    KeyMaterialError::InvalidJson("isFooterKey must be a boolean".to_string())
+                })?),
+                None => None,
+            };
+
+            let master_key_id = match obj.get("masterKeyID") {
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            KeyMaterialError::InvalidJson(
+                                "masterKeyID must be a non-empty string".to_string(),
+                            )
+                        })?;
+                    Some(s.to_string())
+                }
+                None => return Err(KeyMaterialError::MissingField("masterKeyID")),
+            };
+
             let wrapped_dek_b64 = obj
                 .get("wrappedDEK")
                 .and_then(|v| v.as_str())
@@ -100,12 +147,6 @@ pub fn parse_key_material(key_metadata: &[u8]) -> Result<ParsedKeyMaterial, KeyM
                 .filter(|s| !s.is_empty())
                 .ok_or(KeyMaterialError::MissingField("wrappedDEK"))?
                 .to_string();
-
-            let master_key_id = obj
-                .get("masterKeyID")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let is_footer_key = obj.get("isFooterKey").and_then(|v| v.as_bool());
 
             return Ok(ParsedKeyMaterial {
                 format: KeyMaterialFormat::Pkmt1,
@@ -174,7 +215,26 @@ pub fn emit_pkmt1_key_material(
     master_key_id: &str,
     is_footer_key: bool,
 ) -> Vec<u8> {
-    let b64_wrapped = base64::engine::general_purpose::STANDARD.encode(wrapped_dek);
+    emit_pkmt1_key_material_with_encoding(wrapped_dek, master_key_id, is_footer_key, false)
+}
+
+/// Encodes `PKMT1` key metadata, preserving `wrapped_dek` verbatim when the KMS provider already
+/// returns a UTF-8 wire string (e.g. GCP base64 ciphertext or Vault `vault:v1:...` ciphertext)
+/// so `wrappedDEK` is never double-encoded.
+pub fn emit_pkmt1_key_material_with_encoding(
+    wrapped_dek: &[u8],
+    master_key_id: &str,
+    is_footer_key: bool,
+    already_utf8_wire_string: bool,
+) -> Vec<u8> {
+    let wrapped_dek_str = if already_utf8_wire_string {
+        match std::str::from_utf8(wrapped_dek) {
+            Ok(s) => s.to_string(),
+            Err(_) => base64::engine::general_purpose::STANDARD.encode(wrapped_dek),
+        }
+    } else {
+        base64::engine::general_purpose::STANDARD.encode(wrapped_dek)
+    };
     if is_footer_key {
         serde_json::json!({
             "keyMaterialType": "PKMT1",
@@ -184,7 +244,7 @@ pub fn emit_pkmt1_key_material(
             "kmsInstanceID": "DEFAULT",
             "kmsInstanceURL": "DEFAULT",
             "masterKeyID": master_key_id,
-            "wrappedDEK": b64_wrapped
+            "wrappedDEK": wrapped_dek_str
         })
         .to_string()
         .into_bytes()
@@ -195,7 +255,7 @@ pub fn emit_pkmt1_key_material(
             "isFooterKey": false,
             "doubleWrapping": false,
             "masterKeyID": master_key_id,
-            "wrappedDEK": b64_wrapped
+            "wrappedDEK": wrapped_dek_str
         })
         .to_string()
         .into_bytes()
