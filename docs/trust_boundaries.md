@@ -63,10 +63,33 @@ Once the data is legitimately decrypted into the analyst's memory space, technic
 
 | Feature | Boundary Type | Bypass Difficulty |
 |---------|---------------|-------------------|
-| Column-Level Access | Hard Guarantee | Impossible without KMS IAM compromise |
+| Column-Level Access (Cloud KMS) | Hard Guarantee | Impossible without KMS IAM compromise |
+| Column-Level Access (Self-Managed `keyfile` / `age`) | Shared-Secret / Key-Custody Boundary | Requires access to local `0600`/`0400` key file or `age` identity |
+| Guardrail-Only Mode (`kms = none` + `mode = "guardrail_only"`) | Soft Control | Data is plaintext on disk; guardrails apply only through Holonomy |
 | Row-Level Security | Soft Control | Requires local root/memory debugging |
 | Data Masking | Soft Control | Requires local root/memory debugging |
-| Audit Telemetry | Soft Control | Requires local network tampering |
+| Audit Telemetry (HTTP / JSONL) | Soft Control | Requires local network or file tampering |
+
+## Progressive Identity Trust Levels (`IdentityTrustLevel`)
+
+Every resolved caller context and every emitted audit record carries an explicit `trust_level` field:
+
+| `trust_level` | Provider | What It Proves | Limitations |
+|---|---|---|---|
+| `declared` | `declared` | Unverified self-asserted role/user (env or `.git/config`, no `git` subprocess) | Spoofable; for solo/local DX and audit attribution only |
+| `offline_signed` | `signed_token` | Ed25519 signature verified offline against dedicated `[auth] public_key` (`alg: "EdDSA"`, `typ: "holonomy-passport+jwt"`, `iat`/`exp` mandatory, 7d default, 90d ceiling, optional `allowed_purposes` and policy `max_credential_ttl_secs`) | No live revocation before `exp`; keep TTLs short |
+| `cloud_iam` | `aws_iam`, `gcp_iam` | Verified cloud workload/STS identity | Scoped to cloud session credentials |
+| `verified_idp` | `oidc` | RS256/RS384/RS512 JWT verified via IdP JWKS | Requires reachable IdP/JWKS (or local JWKS) |
+| `mock` | `mock` | Development/test stub only (always guarded: refuses non-localhost / non-`file:///` targets) | Never for production |
+
+**Key Separation Requirement:** `[auth] public_key` (for offline passports) MUST be distinct from `[policy] public_key` (for policy manifests). Runtime startup rejects identical keys so a passport-issuing key can never forge policies.
+
+## Self-Managed KMS & Envelope Metadata v2 Migration Notes
+
+- **External Key Custody:** Holonomy does not generate or distribute team keys (`openssl`, `age-keygen`, or cloud KMS stay outside Holonomy). Local secret key files must be owner-only (`0600` or `0400` on Unix).
+- **Write-Only Asymmetric Sealing (`age`):** Using `kms.provider = "age"`, producers hold only the recipient public key (`age1...`) and frame canonical AAD (`HLA1 || u32_be(aad_len) || aad || dek`) inside the `age` payload. Decryptors hold the private identity file offline/locally.
+- **Holonomy Envelope v2 (`master_key_id`) & Fallback Migration:** Holonomy key metadata v2 and sidecar entries include optional `master_key_id`. Read-only historical fallback adapters (`[kms] fallback_providers`) route decryption deterministically by canonical key-ID prefix (`local://`/`env://`, `age://`, `arn:aws:kms:`/`alias/`, `projects/`, `vault://`) and never wrap new DEKs or fall back to `mock`.
+- **Migrating Pre-v2 Unlabeled Files:** Legacy encrypted Parquet files written without `master_key_id` cannot be prefix-routed across multiple fallback KMS providers. They remain decryptable using the single active primary KMS matching their ciphertext; to adopt multi-provider rotation or migrate away from legacy `ExplicitSoftMigration` empty-block policies, re-write with explicit `encryption.mode = "guardrail_only"` (if intentionally unencrypted) or a configured primary KMS emitting v2 `master_key_id` metadata.
 
 ## Apache Iceberg Trust Boundaries (`holonomy[iceberg]`)
 

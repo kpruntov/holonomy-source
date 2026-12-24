@@ -91,7 +91,9 @@ async fn test_sidecar_read() {
         client_id: None,
         email: None,
         principals: vec!["role1".into()],
+        trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
         extra: std::collections::HashMap::new(),
+        ..Default::default()
     };
 
     // We expect this to fail eventually because the Parquet file doesn't actually exist in our mock,
@@ -183,6 +185,7 @@ async fn test_sidecar_warming_hits_dek_cache_without_extra_kms_calls() {
                 principals,
                 encryption: None,
                 purpose_bindings: None,
+                ..Default::default()
             };
             let env = PolicyEnvelope {
                 signature: "unsigned".to_string(),
@@ -227,8 +230,8 @@ async fn test_sidecar_warming_hits_dek_cache_without_extra_kms_calls() {
 
     let sidecar_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_key);
     let sidecar_json = format!(
-        r#"[{{"purpose":"mock_purpose","column":"id","wrapped_dek":"{}"}}]"#,
-        sidecar_b64
+        r#"[{{"purpose":"mock_purpose","column":"__footer__","wrapped_dek":"{k}","aad":{{"tool":"holonomy","dataset":"dataset","column":"__footer__"}}}},{{"purpose":"mock_purpose","column":"id","wrapped_dek":"{k}","aad":{{"tool":"holonomy","dataset":"dataset","column":"id"}}}}]"#,
+        k = sidecar_b64
     );
 
     struct SidecarMockIngestion {
@@ -316,7 +319,9 @@ async fn test_sidecar_warming_hits_dek_cache_without_extra_kms_calls() {
         client_id: None,
         email: None,
         principals: vec!["role1".into()],
+        trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
         extra: std::collections::HashMap::new(),
+        ..Default::default()
     };
 
     let reader = orchestrator
@@ -352,8 +357,8 @@ async fn test_sidecar_warming_hits_dek_cache_without_extra_kms_calls() {
     assert!(*fetched.lock().await, "Sidecar should be fetched");
     assert_eq!(
         decrypt_calls.load(Ordering::SeqCst),
-        1,
-        "KMS decrypt_dek should be called exactly once during sidecar warming and cached for all PME files"
+        2,
+        "KMS decrypt_dek should be called exactly twice (footer + id) during sidecar warming and cached for all PME files"
     );
 
     let event = audit_buffer.pop().expect("Audit event should be emitted");
@@ -401,6 +406,7 @@ async fn test_multi_target_scan_rejects_heterogeneous_policy_boundary() {
                 principals,
                 encryption: None,
                 purpose_bindings: None,
+                ..Default::default()
             };
             let env = PolicyEnvelope {
                 signature: "unsigned".to_string(),
@@ -436,6 +442,7 @@ async fn test_multi_target_scan_rejects_heterogeneous_policy_boundary() {
         email: None,
         principals: vec!["analyst".into()],
         extra: HashMap::new(),
+        ..Default::default()
     };
 
     let res = orchestrator
@@ -529,6 +536,7 @@ async fn test_scan_masks_non_nullable_numeric_column_without_arrow_error() {
                 principals,
                 encryption: None,
                 purpose_bindings: None,
+                ..Default::default()
             };
             let env = PolicyEnvelope {
                 signature: "unsigned".to_string(),
@@ -652,7 +660,9 @@ async fn test_scan_masks_non_nullable_numeric_column_without_arrow_error() {
         client_id: None,
         email: None,
         principals: vec!["role1".into()],
+        trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
         extra: HashMap::new(),
+        ..Default::default()
     };
 
     let reader = orchestrator

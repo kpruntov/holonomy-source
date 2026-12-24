@@ -2,6 +2,8 @@
 // @trace TASK-128
 // @trace TASK-130
 use super::Configuration;
+pub use crate::local_kms::expand_tilde as expand_tilde_path;
+use std::collections::HashMap;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -28,6 +30,33 @@ pub struct ResolvedLicenseConfig {
 
 #[derive(Clone, Zeroize, Default)]
 #[zeroize(drop)]
+pub struct ResolvedFallbackKmsConfig {
+    pub provider: String,
+    pub key_id: String,
+    pub key_file: String,
+    pub key_dir: String,
+    pub endpoint: String,
+    pub region: String,
+    pub token_file_path: String,
+    pub credential: String,
+}
+
+impl fmt::Debug for ResolvedFallbackKmsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedFallbackKmsConfig")
+            .field("provider", &self.provider)
+            .field("key_id", &"<REDACTED>")
+            .field("key_file", &"<REDACTED>")
+            .field("key_dir", &self.key_dir)
+            .field("endpoint", &"<REDACTED>")
+            .field("region", &self.region)
+            .field("token_file_path", &self.token_file_path)
+            .field("credential", &"<REDACTED>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ResolvedKmsConfig {
     pub provider: String,
     pub endpoint: String,
@@ -35,6 +64,31 @@ pub struct ResolvedKmsConfig {
     pub region: String,
     pub token_file_path: String,
     pub credential: String,
+    pub key_file: String,
+    pub key_dir: String,
+    pub key_aliases: HashMap<String, String>,
+    pub fallback_providers: Vec<ResolvedFallbackKmsConfig>,
+}
+
+impl Zeroize for ResolvedKmsConfig {
+    fn zeroize(&mut self) {
+        self.provider.zeroize();
+        self.endpoint.zeroize();
+        self.key_id.zeroize();
+        self.region.zeroize();
+        self.token_file_path.zeroize();
+        self.credential.zeroize();
+        self.key_file.zeroize();
+        self.key_dir.zeroize();
+        self.key_aliases.clear();
+        self.fallback_providers.zeroize();
+    }
+}
+
+impl Drop for ResolvedKmsConfig {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 // Manually implement Debug to redact sensitive fields if any
@@ -47,16 +101,33 @@ impl fmt::Debug for ResolvedKmsConfig {
             .field("region", &self.region)
             .field("token_file_path", &self.token_file_path)
             .field("credential", &"<REDACTED>")
+            .field("key_file", &"<REDACTED>")
+            .field("key_dir", &self.key_dir)
+            .field("key_aliases_count", &self.key_aliases.len())
+            .field("fallback_providers", &self.fallback_providers)
             .finish()
     }
 }
 
-#[derive(Debug, Clone, Zeroize, Default)]
+#[derive(Clone, Zeroize, Default)]
 pub struct ResolvedPolicyConfig {
     pub central_bucket: String,
     pub cache_ttl_hours: u32,
     pub hash_salt: String,
     pub public_key: String,
+    pub allow_unsigned_local: bool,
+}
+
+impl fmt::Debug for ResolvedPolicyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedPolicyConfig")
+            .field("central_bucket", &self.central_bucket)
+            .field("cache_ttl_hours", &self.cache_ttl_hours)
+            .field("hash_salt", &"<REDACTED>")
+            .field("public_key", &self.public_key)
+            .field("allow_unsigned_local", &self.allow_unsigned_local)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Zeroize, Default)]
@@ -76,6 +147,7 @@ pub struct ResolvedAuthConfig {
     pub credential_file: Option<String>,
     pub client_secret: Option<String>,
     pub scope: Option<String>,
+    pub public_key: String,
 }
 
 impl fmt::Debug for ResolvedAuthConfig {
@@ -96,6 +168,7 @@ impl fmt::Debug for ResolvedAuthConfig {
                 },
             )
             .field("scope", &self.scope)
+            .field("public_key", &self.public_key)
             .finish()
     }
 }
@@ -124,10 +197,22 @@ impl fmt::Debug for ResolvedTelemetryConfig {
 
 /// The global Singleton for the Configuration Engine.
 static CONFIG_RESOLVER: OnceLock<ResolvedConfiguration> = OnceLock::new();
+/// Winning-tier source tracking for each resolved configuration field.
+static CONFIG_SOURCES: OnceLock<HashMap<String, String>> = OnceLock::new();
 
 /// Exposes O(1) thread-safe access to the resolved configuration.
 pub fn get_config() -> &'static ResolvedConfiguration {
-    CONFIG_RESOLVER.get_or_init(|| resolve_configuration(None, None))
+    CONFIG_RESOLVER.get_or_init(|| {
+        let (resolved, sources) = resolve_configuration_with_sources(None, None, false);
+        let _ = CONFIG_SOURCES.set(sources);
+        resolved
+    })
+}
+
+/// Returns winning-tier source attribution recorded during configuration resolution.
+pub fn get_config_sources() -> &'static HashMap<String, String> {
+    let _ = get_config();
+    CONFIG_SOURCES.get_or_init(HashMap::new)
 }
 
 /// Error returned when the configuration singleton is initialized more than once.
@@ -144,30 +229,197 @@ impl std::error::Error for ConfigInitError {}
 
 /// Allows programmatic overrides to be fed into the resolver before the first read.
 pub fn init_overrides(programmatic: Configuration) -> Result<(), ConfigInitError> {
-    let resolved = resolve_configuration(Some(programmatic), None);
-    CONFIG_RESOLVER.set(resolved).map_err(|_| ConfigInitError)
+    init_overrides_with_options(programmatic, false)
+}
+
+/// Allows programmatic overrides and optional config-file suppression before the first read.
+pub fn init_overrides_with_options(
+    programmatic: Configuration,
+    ignore_config_files: bool,
+) -> Result<(), ConfigInitError> {
+    let (resolved, sources) =
+        resolve_configuration_with_sources(Some(programmatic), None, ignore_config_files);
+    CONFIG_RESOLVER.set(resolved).map_err(|_| ConfigInitError)?;
+    let _ = CONFIG_SOURCES.set(sources);
+    Ok(())
+}
+
+/// Serializes non-secret resolved configuration values and their winning tier sources as JSON.
+pub fn get_config_debug_json() -> String {
+    let cfg = get_config();
+    let sources = get_config_sources();
+    let redact_str = |s: &str| -> serde_json::Value {
+        if s.is_empty() {
+            serde_json::Value::String(String::new())
+        } else {
+            serde_json::Value::String("<REDACTED>".to_string())
+        }
+    };
+    let redact_opt = |o: &Option<String>| -> serde_json::Value {
+        match o {
+            Some(s) if !s.is_empty() => serde_json::Value::String("<REDACTED>".to_string()),
+            _ => serde_json::Value::Null,
+        }
+    };
+    let fallback_entries: Vec<serde_json::Value> = cfg
+        .kms
+        .fallback_providers
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "provider": f.provider,
+                "region": f.region,
+                "key_dir": f.key_dir,
+                "key_id": f.key_id,
+                "key_file": redact_str(&f.key_file),
+                "endpoint": f.endpoint,
+                "token_file_path": f.token_file_path,
+                "credential": redact_str(&f.credential),
+            })
+        })
+        .collect();
+    let source_for = |key: &str| -> String {
+        sources
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| "default".to_string())
+    };
+    let tracked_keys = [
+        "kms.provider",
+        "kms.endpoint",
+        "kms.key_id",
+        "kms.region",
+        "kms.token_file_path",
+        "kms.credential",
+        "kms.key_file",
+        "kms.key_dir",
+        "kms.key_aliases",
+        "kms.fallback_providers",
+        "policy.central_bucket",
+        "policy.cache_ttl_hours",
+        "policy.hash_salt",
+        "policy.public_key",
+        "policy.allow_unsigned_local",
+        "storage.endpoint",
+        "storage.region",
+        "auth.provider",
+        "auth.jwks_url",
+        "auth.audience",
+        "auth.issuer",
+        "auth.client_id",
+        "auth.credential_file",
+        "auth.client_secret",
+        "auth.scope",
+        "auth.public_key",
+        "telemetry.endpoint",
+        "telemetry.auth_token",
+        "license.key",
+    ];
+    let mut source_map = serde_json::Map::new();
+    for key in tracked_keys {
+        source_map.insert(key.to_string(), serde_json::Value::String(source_for(key)));
+    }
+    let payload = serde_json::json!({
+        "kms": {
+            "provider": cfg.kms.provider,
+            "endpoint": cfg.kms.endpoint,
+            "key_id": cfg.kms.key_id,
+            "region": cfg.kms.region,
+            "token_file_path": cfg.kms.token_file_path,
+            "credential": redact_str(&cfg.kms.credential),
+            "key_file": redact_str(&cfg.kms.key_file),
+            "key_dir": cfg.kms.key_dir,
+            "key_aliases_count": cfg.kms.key_aliases.len(),
+            "fallback_providers": fallback_entries,
+        },
+        "policy": {
+            "central_bucket": cfg.policy.central_bucket,
+            "cache_ttl_hours": cfg.policy.cache_ttl_hours,
+            "hash_salt": redact_str(&cfg.policy.hash_salt),
+            "public_key": cfg.policy.public_key,
+            "allow_unsigned_local": cfg.policy.allow_unsigned_local,
+        },
+        "storage": {
+            "endpoint": cfg.storage.endpoint,
+            "region": cfg.storage.region,
+        },
+        "auth": {
+            "provider": cfg.auth.provider,
+            "jwks_url": cfg.auth.jwks_url,
+            "audience": cfg.auth.audience,
+            "issuer": cfg.auth.issuer,
+            "client_id": cfg.auth.client_id,
+            "credential_file": cfg.auth.credential_file,
+            "client_secret": redact_opt(&cfg.auth.client_secret),
+            "scope": cfg.auth.scope,
+            "public_key": cfg.auth.public_key,
+        },
+        "telemetry": {
+            "endpoint": cfg.telemetry.endpoint,
+            "auth_token": redact_opt(&cfg.telemetry.auth_token),
+        },
+        "license": {
+            "key": redact_opt(&cfg.license.key),
+        },
+        "sources": source_map,
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 
 fn merge_config(base: &mut Configuration, over: Configuration) {
+    let mut ignored = HashMap::new();
+    merge_config_with_source(base, over, "unknown", &mut ignored);
+}
+
+fn merge_config_with_source(
+    base: &mut Configuration,
+    over: Configuration,
+    source: &str,
+    sources: &mut HashMap<String, String>,
+) {
     if let Some(k) = over.kms {
         let mut b = base.kms.take().unwrap_or_default();
         if k.provider.is_some() {
             b.provider = k.provider;
+            sources.insert("kms.provider".to_string(), source.to_string());
         }
         if k.endpoint.is_some() {
             b.endpoint = k.endpoint;
+            sources.insert("kms.endpoint".to_string(), source.to_string());
         }
         if k.key_id.is_some() {
             b.key_id = k.key_id;
+            sources.insert("kms.key_id".to_string(), source.to_string());
         }
         if k.region.is_some() {
             b.region = k.region;
+            sources.insert("kms.region".to_string(), source.to_string());
         }
         if k.token_file_path.is_some() {
             b.token_file_path = k.token_file_path;
+            sources.insert("kms.token_file_path".to_string(), source.to_string());
         }
         if k.credential.is_some() {
             b.credential = k.credential;
+            sources.insert("kms.credential".to_string(), source.to_string());
+        }
+        if k.key_file.is_some() {
+            b.key_file = k.key_file;
+            sources.insert("kms.key_file".to_string(), source.to_string());
+        }
+        if k.key_dir.is_some() {
+            b.key_dir = k.key_dir;
+            sources.insert("kms.key_dir".to_string(), source.to_string());
+        }
+        if let Some(aliases) = k.key_aliases {
+            let mut merged_aliases = b.key_aliases.take().unwrap_or_default();
+            merged_aliases.extend(aliases);
+            b.key_aliases = Some(merged_aliases);
+            sources.insert("kms.key_aliases".to_string(), source.to_string());
+        }
+        if k.fallback_providers.is_some() {
+            b.fallback_providers = k.fallback_providers;
+            sources.insert("kms.fallback_providers".to_string(), source.to_string());
         }
         base.kms = Some(b);
     }
@@ -175,15 +427,26 @@ fn merge_config(base: &mut Configuration, over: Configuration) {
         let mut b = base.policy.take().unwrap_or_default();
         if p.central_bucket.is_some() {
             b.central_bucket = p.central_bucket;
+            sources.insert("policy.central_bucket".to_string(), source.to_string());
         }
         if p.cache_ttl_hours.is_some() {
             b.cache_ttl_hours = p.cache_ttl_hours;
+            sources.insert("policy.cache_ttl_hours".to_string(), source.to_string());
         }
         if p.hash_salt.is_some() {
             b.hash_salt = p.hash_salt;
+            sources.insert("policy.hash_salt".to_string(), source.to_string());
         }
         if p.public_key.is_some() {
             b.public_key = p.public_key;
+            sources.insert("policy.public_key".to_string(), source.to_string());
+        }
+        if p.allow_unsigned_local.is_some() {
+            b.allow_unsigned_local = p.allow_unsigned_local;
+            sources.insert(
+                "policy.allow_unsigned_local".to_string(),
+                source.to_string(),
+            );
         }
         base.policy = Some(b);
     }
@@ -191,9 +454,11 @@ fn merge_config(base: &mut Configuration, over: Configuration) {
         let mut b = base.storage.take().unwrap_or_default();
         if s.endpoint.is_some() {
             b.endpoint = s.endpoint;
+            sources.insert("storage.endpoint".to_string(), source.to_string());
         }
         if s.region.is_some() {
             b.region = s.region;
+            sources.insert("storage.region".to_string(), source.to_string());
         }
         base.storage = Some(b);
     }
@@ -201,27 +466,46 @@ fn merge_config(base: &mut Configuration, over: Configuration) {
         let mut b = base.auth.take().unwrap_or_default();
         if a.provider.is_some() {
             b.provider = a.provider;
+            sources.insert("auth.provider".to_string(), source.to_string());
+        }
+        if a.issuer.is_some() {
+            let clears_jwks = a.issuer.as_deref().is_some_and(|s| !s.trim().is_empty())
+                && a.jwks_url.is_none()
+                && b.jwks_url.is_some();
+            b.issuer = a.issuer;
+            sources.insert("auth.issuer".to_string(), source.to_string());
+            if clears_jwks {
+                b.jwks_url = None;
+                sources.insert("auth.jwks_url".to_string(), format!("cleared_by:{source}"));
+            }
         }
         if a.jwks_url.is_some() {
             b.jwks_url = a.jwks_url;
+            sources.insert("auth.jwks_url".to_string(), source.to_string());
         }
         if a.audience.is_some() {
             b.audience = a.audience;
-        }
-        if a.issuer.is_some() {
-            b.issuer = a.issuer;
+            sources.insert("auth.audience".to_string(), source.to_string());
         }
         if a.client_id.is_some() {
             b.client_id = a.client_id;
+            sources.insert("auth.client_id".to_string(), source.to_string());
         }
         if a.credential_file.is_some() {
             b.credential_file = a.credential_file;
+            sources.insert("auth.credential_file".to_string(), source.to_string());
         }
         if a.client_secret.is_some() {
             b.client_secret = a.client_secret;
+            sources.insert("auth.client_secret".to_string(), source.to_string());
         }
         if a.scope.is_some() {
             b.scope = a.scope;
+            sources.insert("auth.scope".to_string(), source.to_string());
+        }
+        if a.public_key.is_some() {
+            b.public_key = a.public_key;
+            sources.insert("auth.public_key".to_string(), source.to_string());
         }
         base.auth = Some(b);
     }
@@ -229,9 +513,11 @@ fn merge_config(base: &mut Configuration, over: Configuration) {
         let mut b = base.telemetry.take().unwrap_or_default();
         if t.endpoint.is_some() {
             b.endpoint = t.endpoint;
+            sources.insert("telemetry.endpoint".to_string(), source.to_string());
         }
         if t.auth_token.is_some() {
             b.auth_token = t.auth_token;
+            sources.insert("telemetry.auth_token".to_string(), source.to_string());
         }
         base.telemetry = Some(b);
     }
@@ -239,14 +525,22 @@ fn merge_config(base: &mut Configuration, over: Configuration) {
         let mut b = base.license.take().unwrap_or_default();
         if l.key.is_some() {
             b.key = l.key;
+            sources.insert("license.key".to_string(), source.to_string());
         }
         base.license = Some(b);
     }
 }
 
 /// Normalizes an S3/R2 bucket name by stripping optional `s3://` or `r2://` scheme prefixes and slashes.
+/// Preserves `file://` URIs verbatim and keeps leading `/` on absolute local paths.
 pub fn normalize_bucket_name(bucket: &str) -> String {
     let trimmed = bucket.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        return trimmed.to_string();
+    }
+    if trimmed.starts_with('/') {
+        return trimmed.trim_end_matches('/').to_string();
+    }
     let without_scheme = trimmed
         .strip_prefix("s3://")
         .or_else(|| trimmed.strip_prefix("r2://"))
@@ -325,35 +619,63 @@ pub fn resolve_configuration(
     programmatic: Option<Configuration>,
     toml_override: Option<&str>, // For testing
 ) -> ResolvedConfiguration {
+    resolve_configuration_with_sources(programmatic, toml_override, false).0
+}
+
+/// Performs the hierarchical resolution loop (P1-P6), recording the winning tier per field.
+pub fn resolve_configuration_with_sources(
+    programmatic: Option<Configuration>,
+    toml_override: Option<&str>, // For testing
+    ignore_config_files: bool,
+) -> (ResolvedConfiguration, HashMap<String, String>) {
     let mut merged = Configuration::default();
+    let mut sources = HashMap::new();
 
-    // Layer 5: System TOML
-    if let Ok(content) = fs::read_to_string(default_system_config_path())
-        && let Ok(cfg) = Configuration::from_toml(&content)
-    {
-        merge_config(&mut merged, cfg);
-    }
+    if !ignore_config_files {
+        // Layer 5: System TOML
+        let sys_path = default_system_config_path();
+        if let Ok(content) = fs::read_to_string(&sys_path)
+            && let Ok(cfg) = Configuration::from_toml(&content)
+        {
+            merge_config_with_source(
+                &mut merged,
+                cfg,
+                &format!("system_toml:{}", sys_path.display()),
+                &mut sources,
+            );
+        }
 
-    // Layer 4: User TOML
-    if let Some(user_toml_path) = default_user_config_path()
-        && let Ok(content) = fs::read_to_string(user_toml_path)
-        && let Ok(cfg) = Configuration::from_toml(&content)
-    {
-        merge_config(&mut merged, cfg);
-    }
+        // Layer 4: User TOML
+        if let Some(user_toml_path) = default_user_config_path()
+            && let Ok(content) = fs::read_to_string(&user_toml_path)
+            && let Ok(cfg) = Configuration::from_toml(&content)
+        {
+            merge_config_with_source(
+                &mut merged,
+                cfg,
+                &format!("user_toml:{}", user_toml_path.display()),
+                &mut sources,
+            );
+        }
 
-    // Layer 3: Project TOML (Crawl upwards from current directory)
-    if let Ok(mut current_dir) = env::current_dir() {
-        loop {
-            let toml_path = current_dir.join(".holonomy.toml");
-            if let Ok(content) = fs::read_to_string(&toml_path) {
-                if let Ok(cfg) = Configuration::from_toml(&content) {
-                    merge_config(&mut merged, cfg);
+        // Layer 3: Project TOML (Crawl upwards from current directory)
+        if let Ok(mut current_dir) = env::current_dir() {
+            loop {
+                let toml_path = current_dir.join(".holonomy.toml");
+                if let Ok(content) = fs::read_to_string(&toml_path) {
+                    if let Ok(cfg) = Configuration::from_toml(&content) {
+                        merge_config_with_source(
+                            &mut merged,
+                            cfg,
+                            &format!("project_toml:{}", toml_path.display()),
+                            &mut sources,
+                        );
+                    }
+                    break; // Found the nearest project config, stop searching
                 }
-                break; // Found the nearest project config, stop searching
-            }
-            if !current_dir.pop() {
-                break; // Reached the root directory without finding the file
+                if !current_dir.pop() {
+                    break; // Reached the root directory without finding the file
+                }
             }
         }
     }
@@ -362,7 +684,7 @@ pub fn resolve_configuration(
     if let Some(content) = toml_override
         && let Ok(cfg) = Configuration::from_toml(content)
     {
-        merge_config(&mut merged, cfg);
+        merge_config_with_source(&mut merged, cfg, "toml_override", &mut sources);
     }
 
     // Layer 2: Environment Variables
@@ -378,11 +700,20 @@ pub fn resolve_configuration(
     if let Ok(v) = env::var("HOLONOMY_KMS_KEY_ID") {
         env_kms.key_id = Some(v);
     }
+    if let Ok(v) = env::var("HOLONOMY_KMS_REGION") {
+        env_kms.region = Some(v);
+    }
     if let Ok(v) = env::var("HOLONOMY_KMS_TOKEN_FILE_PATH") {
         env_kms.token_file_path = Some(v);
     }
     if let Ok(v) = env::var("HOLONOMY_KMS_CREDENTIAL") {
         env_kms.credential = Some(v);
+    }
+    if let Ok(v) = env::var("HOLONOMY_KMS_KEY_FILE") {
+        env_kms.key_file = Some(v);
+    }
+    if let Ok(v) = env::var("HOLONOMY_KMS_KEY_DIR") {
+        env_kms.key_dir = Some(v);
     }
     env_cfg.kms = Some(env_kms);
 
@@ -400,6 +731,14 @@ pub fn resolve_configuration(
     }
     if let Ok(v) = env::var("HOLONOMY_PUBLIC_KEY") {
         env_pol.public_key = Some(v);
+    }
+    if let Ok(v) = env::var("HOLONOMY_ALLOW_UNSIGNED_LOCAL") {
+        let trimmed = v.trim();
+        if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+            env_pol.allow_unsigned_local = Some(true);
+        } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+            env_pol.allow_unsigned_local = Some(false);
+        }
     }
     env_cfg.policy = Some(env_pol);
 
@@ -439,6 +778,9 @@ pub fn resolve_configuration(
     if let Ok(v) = env::var("HOLONOMY_AUTH_SCOPE") {
         env_auth.scope = Some(v);
     }
+    if let Ok(v) = env::var("HOLONOMY_AUTH_PUBLIC_KEY") {
+        env_auth.public_key = Some(v);
+    }
     env_cfg.auth = Some(env_auth);
 
     let mut env_tel = super::TelemetryConfig::default();
@@ -456,11 +798,11 @@ pub fn resolve_configuration(
     }
     env_cfg.license = Some(env_lic);
 
-    merge_config(&mut merged, env_cfg);
+    merge_config_with_source(&mut merged, env_cfg, "env", &mut sources);
 
     // Layer 1: Programmatic overrides
     if let Some(prog) = programmatic {
-        merge_config(&mut merged, prog);
+        merge_config_with_source(&mut merged, prog, "init()", &mut sources);
     }
 
     // Layer 6: Finalize with Defaults
@@ -475,111 +817,158 @@ pub fn resolve_configuration(
         central_bucket = stripped.to_string();
     }
 
-    ResolvedConfiguration {
-        kms: ResolvedKmsConfig {
-            provider: merged
-                .kms
-                .as_ref()
-                .and_then(|k| k.provider.clone())
-                .unwrap_or_default(),
-            endpoint: merged
-                .kms
-                .as_ref()
-                .and_then(|k| k.endpoint.clone())
-                .unwrap_or_default(),
-            key_id: merged
-                .kms
-                .as_ref()
-                .and_then(|k| k.key_id.clone())
-                .unwrap_or_default(),
-            region: merged
-                .kms
-                .as_ref()
-                .and_then(|k| k.region.clone())
-                .unwrap_or_default(),
-            token_file_path: merged
-                .kms
-                .as_ref()
-                .and_then(|k| k.token_file_path.clone())
-                .unwrap_or_default(),
-            credential: merged
-                .kms
-                .as_ref()
-                .and_then(|k| k.credential.clone())
-                .unwrap_or_default(),
+    let fallback_providers = merged
+        .kms
+        .as_ref()
+        .and_then(|k| k.fallback_providers.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| ResolvedFallbackKmsConfig {
+            provider: f.provider,
+            key_id: f.key_id.unwrap_or_default(),
+            key_file: f.key_file.unwrap_or_default(),
+            key_dir: f.key_dir.unwrap_or_default(),
+            endpoint: f.endpoint.unwrap_or_default(),
+            region: f.region.unwrap_or_default(),
+            token_file_path: f.token_file_path.unwrap_or_default(),
+            credential: f.credential.unwrap_or_default(),
+        })
+        .collect();
+
+    (
+        ResolvedConfiguration {
+            kms: ResolvedKmsConfig {
+                provider: merged
+                    .kms
+                    .as_ref()
+                    .and_then(|k| k.provider.clone())
+                    .unwrap_or_default(),
+                endpoint: merged
+                    .kms
+                    .as_ref()
+                    .and_then(|k| k.endpoint.clone())
+                    .unwrap_or_default(),
+                key_id: merged
+                    .kms
+                    .as_ref()
+                    .and_then(|k| k.key_id.clone())
+                    .unwrap_or_default(),
+                region: merged
+                    .kms
+                    .as_ref()
+                    .and_then(|k| k.region.clone())
+                    .unwrap_or_default(),
+                token_file_path: merged
+                    .kms
+                    .as_ref()
+                    .and_then(|k| k.token_file_path.clone())
+                    .unwrap_or_default(),
+                credential: merged
+                    .kms
+                    .as_ref()
+                    .and_then(|k| k.credential.clone())
+                    .unwrap_or_default(),
+                key_file: merged
+                    .kms
+                    .as_ref()
+                    .and_then(|k| k.key_file.clone())
+                    .unwrap_or_default(),
+                key_dir: merged
+                    .kms
+                    .as_ref()
+                    .and_then(|k| k.key_dir.clone())
+                    .unwrap_or_default(),
+                key_aliases: merged
+                    .kms
+                    .as_ref()
+                    .and_then(|k| k.key_aliases.clone())
+                    .unwrap_or_default(),
+                fallback_providers,
+            },
+            policy: ResolvedPolicyConfig {
+                central_bucket,
+                cache_ttl_hours: merged
+                    .policy
+                    .as_ref()
+                    .and_then(|p| p.cache_ttl_hours)
+                    .unwrap_or(24),
+                hash_salt: merged
+                    .policy
+                    .as_ref()
+                    .and_then(|p| p.hash_salt.clone())
+                    .unwrap_or_else(|| "default-insecure-salt".to_string()),
+                public_key: merged
+                    .policy
+                    .as_ref()
+                    .and_then(|p| p.public_key.clone())
+                    .unwrap_or_default(),
+                allow_unsigned_local: merged
+                    .policy
+                    .as_ref()
+                    .and_then(|p| p.allow_unsigned_local)
+                    .unwrap_or(false),
+            },
+            storage: ResolvedStorageConfig {
+                endpoint: merged
+                    .storage
+                    .as_ref()
+                    .and_then(|s| s.endpoint.clone())
+                    .unwrap_or_default(),
+                region: merged
+                    .storage
+                    .as_ref()
+                    .and_then(|s| s.region.clone())
+                    .unwrap_or_default(),
+            },
+            auth: ResolvedAuthConfig {
+                provider: merged
+                    .auth
+                    .as_ref()
+                    .and_then(|a| a.provider.clone())
+                    .unwrap_or_default(),
+                jwks_url: merged
+                    .auth
+                    .as_ref()
+                    .and_then(|a| a.jwks_url.clone())
+                    .unwrap_or_default(),
+                audience: merged
+                    .auth
+                    .as_ref()
+                    .and_then(|a| a.audience.clone())
+                    .unwrap_or_default(),
+                issuer: merged
+                    .auth
+                    .as_ref()
+                    .and_then(|a| a.issuer.clone())
+                    .unwrap_or_default(),
+                client_id: merged
+                    .auth
+                    .as_ref()
+                    .and_then(|a| a.client_id.clone())
+                    .unwrap_or_default(),
+                credential_file: merged.auth.as_ref().and_then(|a| a.credential_file.clone()),
+                client_secret: merged.auth.as_ref().and_then(|a| a.client_secret.clone()),
+                scope: merged.auth.as_ref().and_then(|a| a.scope.clone()),
+                public_key: merged
+                    .auth
+                    .as_ref()
+                    .and_then(|a| a.public_key.clone())
+                    .unwrap_or_default(),
+            },
+            telemetry: ResolvedTelemetryConfig {
+                endpoint: merged
+                    .telemetry
+                    .as_ref()
+                    .and_then(|t| t.endpoint.clone())
+                    .unwrap_or_default(),
+                auth_token: merged.telemetry.as_ref().and_then(|t| t.auth_token.clone()),
+            },
+            license: ResolvedLicenseConfig {
+                key: merged.license.as_ref().and_then(|l| l.key.clone()),
+            },
         },
-        policy: ResolvedPolicyConfig {
-            central_bucket,
-            cache_ttl_hours: merged
-                .policy
-                .as_ref()
-                .and_then(|p| p.cache_ttl_hours)
-                .unwrap_or(24),
-            hash_salt: merged
-                .policy
-                .as_ref()
-                .and_then(|p| p.hash_salt.clone())
-                .unwrap_or_else(|| "default-insecure-salt".to_string()),
-            public_key: merged
-                .policy
-                .as_ref()
-                .and_then(|p| p.public_key.clone())
-                .unwrap_or_default(),
-        },
-        storage: ResolvedStorageConfig {
-            endpoint: merged
-                .storage
-                .as_ref()
-                .and_then(|s| s.endpoint.clone())
-                .unwrap_or_default(),
-            region: merged
-                .storage
-                .as_ref()
-                .and_then(|s| s.region.clone())
-                .unwrap_or_default(),
-        },
-        auth: ResolvedAuthConfig {
-            provider: merged
-                .auth
-                .as_ref()
-                .and_then(|a| a.provider.clone())
-                .unwrap_or_default(),
-            jwks_url: merged
-                .auth
-                .as_ref()
-                .and_then(|a| a.jwks_url.clone())
-                .unwrap_or_default(),
-            audience: merged
-                .auth
-                .as_ref()
-                .and_then(|a| a.audience.clone())
-                .unwrap_or_default(),
-            issuer: merged
-                .auth
-                .as_ref()
-                .and_then(|a| a.issuer.clone())
-                .unwrap_or_default(),
-            client_id: merged
-                .auth
-                .as_ref()
-                .and_then(|a| a.client_id.clone())
-                .unwrap_or_default(),
-            credential_file: merged.auth.as_ref().and_then(|a| a.credential_file.clone()),
-            client_secret: merged.auth.as_ref().and_then(|a| a.client_secret.clone()),
-            scope: merged.auth.as_ref().and_then(|a| a.scope.clone()),
-        },
-        telemetry: ResolvedTelemetryConfig {
-            endpoint: merged
-                .telemetry
-                .as_ref()
-                .and_then(|t| t.endpoint.clone())
-                .unwrap_or_default(),
-            auth_token: merged.telemetry.as_ref().and_then(|t| t.auth_token.clone()),
-        },
-        license: ResolvedLicenseConfig {
-            key: merged.license.as_ref().and_then(|l| l.key.clone()),
-        },
-    }
+        sources,
+    )
 }
 
 /// Persists non-secret `[auth]` configuration updates into a user TOML file while
@@ -628,8 +1017,27 @@ pub fn save_user_auth_config(
 
     let serialized = toml::to_string_pretty(&existing)
         .map_err(|e| format!("Failed to serialize configuration: {}", e))?;
-    fs::write(config_path, serialized)
-        .map_err(|e| format!("Failed to write config file {:?}: {}", config_path, e))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(config_path)
+            .map_err(|e| format!("Failed to open config file {:?}: {}", config_path, e))?;
+        file.write_all(serialized.as_bytes())
+            .map_err(|e| format!("Failed to write config file {:?}: {}", config_path, e))?;
+        fs::set_permissions(config_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to set 0600 permissions on {:?}: {}", config_path, e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(config_path, serialized)
+            .map_err(|e| format!("Failed to write config file {:?}: {}", config_path, e))?;
+    }
 
     Ok(())
 }
@@ -791,5 +1199,163 @@ audience = "api://existing"
         assert_eq!(auth.client_id.as_deref(), Some("holonomy-cli"));
         assert_eq!(auth.audience.as_deref(), Some("api://existing"));
         assert!(auth.client_secret.is_none());
+    }
+
+    #[test]
+    fn test_normalize_bucket_name_preserves_file_uri_and_abs_path() {
+        assert_eq!(
+            normalize_bucket_name("file:///opt/holonomy/policies"),
+            "file:///opt/holonomy/policies"
+        );
+        assert_eq!(
+            normalize_bucket_name("file://./policies"),
+            "file://./policies"
+        );
+        assert_eq!(
+            normalize_bucket_name("/opt/holonomy/policies/"),
+            "/opt/holonomy/policies"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_zero_infra_env_and_toml_resolution() {
+        unsafe {
+            env::set_var("HOLONOMY_KMS_REGION", "eu-central-1");
+            env::set_var("HOLONOMY_KMS_KEY_FILE", "/tmp/env.key");
+            env::set_var("HOLONOMY_KMS_KEY_DIR", "/tmp/keys");
+            env::set_var("HOLONOMY_ALLOW_UNSIGNED_LOCAL", "true");
+            env::set_var(
+                "HOLONOMY_AUTH_PUBLIC_KEY",
+                "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            );
+        }
+        let resolved = resolve_configuration(None, None);
+        assert_eq!(resolved.kms.region, "eu-central-1");
+        assert_eq!(resolved.kms.key_file, "/tmp/env.key");
+        assert_eq!(resolved.kms.key_dir, "/tmp/keys");
+        assert!(resolved.policy.allow_unsigned_local);
+        assert_eq!(
+            resolved.auth.public_key,
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        );
+        let debug_kms = format!("{:?}", resolved.kms);
+        assert!(!debug_kms.contains("/tmp/env.key"));
+        assert!(debug_kms.contains("<REDACTED>"));
+        unsafe {
+            env::remove_var("HOLONOMY_KMS_REGION");
+            env::remove_var("HOLONOMY_KMS_KEY_FILE");
+            env::remove_var("HOLONOMY_KMS_KEY_DIR");
+            env::remove_var("HOLONOMY_ALLOW_UNSIGNED_LOCAL");
+            env::remove_var("HOLONOMY_AUTH_PUBLIC_KEY");
+        }
+    }
+
+    #[test]
+    fn test_higher_tier_issuer_clears_lower_tier_jwks_url() {
+        let mut base = Configuration {
+            auth: Some(crate::config::AuthConfig {
+                issuer: Some("http://localhost:8080/realms/master".to_string()),
+                jwks_url: Some(
+                    "http://localhost:8080/realms/master/protocol/openid-connect/certs".to_string(),
+                ),
+                ..Default::default()
+            }),
+            telemetry: Some(crate::config::TelemetryConfig {
+                endpoint: Some("http://localhost:9090".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut sources = HashMap::new();
+        merge_config_with_source(
+            &mut base,
+            Configuration {
+                auth: Some(crate::config::AuthConfig {
+                    issuer: Some("http://localhost:8080/realms/holonomy".to_string()),
+                    ..Default::default()
+                }),
+                telemetry: Some(crate::config::TelemetryConfig {
+                    endpoint: Some(String::new()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "init()",
+            &mut sources,
+        );
+        let auth = base.auth.unwrap();
+        assert_eq!(
+            auth.issuer.as_deref(),
+            Some("http://localhost:8080/realms/holonomy")
+        );
+        assert!(auth.jwks_url.is_none());
+        assert_eq!(
+            sources.get("auth.jwks_url").map(String::as_str),
+            Some("cleared_by:init()")
+        );
+        assert_eq!(base.telemetry.unwrap().endpoint.as_deref(), Some(""));
+        assert_eq!(
+            sources.get("telemetry.endpoint").map(String::as_str),
+            Some("init()")
+        );
+    }
+
+    #[test]
+    fn test_higher_tier_issuer_with_explicit_jwks_url_preserves_new_url() {
+        let mut base = Configuration {
+            auth: Some(crate::config::AuthConfig {
+                issuer: Some("http://old".to_string()),
+                jwks_url: Some("http://old/certs".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut sources = HashMap::new();
+        merge_config_with_source(
+            &mut base,
+            Configuration {
+                auth: Some(crate::config::AuthConfig {
+                    issuer: Some("http://new".to_string()),
+                    jwks_url: Some("http://new/certs".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "init()",
+            &mut sources,
+        );
+        assert_eq!(
+            base.auth.unwrap().jwks_url.as_deref(),
+            Some("http://new/certs")
+        );
+        assert_eq!(
+            sources.get("auth.jwks_url").map(String::as_str),
+            Some("init()")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_ignore_config_files_skips_toml_override_check_and_records_sources() {
+        let (resolved, sources) = resolve_configuration_with_sources(
+            Some(Configuration {
+                kms: Some(crate::config::KmsConfig {
+                    provider: Some("none".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            None,
+            true,
+        );
+        assert_eq!(resolved.kms.provider, "none");
+        assert_eq!(
+            sources.get("kms.provider").map(String::as_str),
+            Some("init()")
+        );
+        assert!(!sources.values().any(|v| v.starts_with("user_toml:")
+            || v.starts_with("system_toml:")
+            || v.starts_with("project_toml:")));
     }
 }

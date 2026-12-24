@@ -76,3 +76,42 @@ def test_ast_translation_unsupported():
     # Unsupported type
     expr2 = MockExpr("equal", [MockExpr("field_ref", ["age"]), 10.5])
     assert json.loads(serialize_filters(expr2)) == []
+
+
+def test_real_pyarrow_expression_translation():
+    expr = pc.field("email") == "a@us.com"
+    parsed = json.loads(serialize_filters(expr))
+    assert parsed == [{"op": "Eq", "column": "email", "value": {"String": "a@us.com"}}]
+
+    compound = (pc.field("age") > 10) & (pc.field("age") < 50)
+    parsed_compound = json.loads(serialize_filters(compound))
+    assert parsed_compound == [
+        {"op": "Gt", "column": "age", "value": {"Int64": 10}},
+        {"op": "Lt", "column": "age", "value": {"Int64": 50}},
+    ]
+
+    escaped = (pc.field("name") != 'he"llo\nworld') & (pc.field("score") == -5)
+    parsed_escaped = json.loads(serialize_filters(escaped))
+    assert parsed_escaped == [
+        {"op": "Neq", "column": "name", "value": {"String": 'he"llo\nworld'}},
+        {"op": "Eq", "column": "score", "value": {"Int64": -5}},
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_expr",
+    [
+        pc.field("age") >= 10,
+        pc.field("age") <= 10,
+        (pc.field("a") == 1) | (pc.field("b") == 2),
+        pc.field("a").isin(["x", "y"]),
+        pc.field("a") == 10.5,
+        pc.field("a") == True,
+        ~(pc.field("a") == 1),
+        pc.field("nested", "sub") == "x",
+        "not-an-expression",
+    ],
+)
+def test_real_pyarrow_expression_fails_closed_on_unsupported(bad_expr):
+    with pytest.raises(NotImplementedError):
+        serialize_filters(bad_expr)

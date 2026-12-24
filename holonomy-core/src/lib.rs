@@ -24,6 +24,7 @@
 //!         region: Some("eu-west-1".to_string()),
 //!         token_file_path: None,
 //!         credential: None,
+//!         ..Default::default()
 //!     }),
 //!     policy: None,
 //!     auth: None,
@@ -46,7 +47,9 @@ pub mod crypto;
 pub mod governance;
 pub mod ingestion;
 pub mod linter;
+pub mod local_kms;
 pub mod manager;
 pub mod policy;
+pub mod runtime;
 pub mod schema;
 pub mod table;

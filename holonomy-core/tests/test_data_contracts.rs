@@ -82,7 +82,11 @@ async fn test_contract_resolution_hierarchy() {
             &batch,
             "s3://bucket/data",
             Some("analytics"),
-            "user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("user_hash".to_string()),
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
+                ..Default::default()
+            },
             None,
         )
         .await;
@@ -108,7 +112,11 @@ async fn test_contract_resolution_hierarchy() {
             &batch,
             "s3://bucket/data",
             Some("analytics"),
-            "user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("user_hash".to_string()),
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
+                ..Default::default()
+            },
             Some(valid_contract),
         )
         .await;
@@ -125,7 +133,11 @@ async fn test_contract_resolution_hierarchy() {
             &batch,
             "s3://bucket/data",
             Some("analytics"),
-            "user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("user_hash".to_string()),
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
+                ..Default::default()
+            },
             None,
         )
         .await;
@@ -143,7 +155,11 @@ async fn test_contract_resolution_hierarchy() {
             &invalid_batch,
             "s3://bucket/data",
             Some("analytics"),
-            "user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("user_hash".to_string()),
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
+                ..Default::default()
+            },
             Some(valid_contract),
         )
         .await;

@@ -91,7 +91,10 @@ async fn test_tags_are_embedded_in_parquet() {
             &batch,
             "test_tags.parquet",
             Some("Testing write flow"),
-            "mock_user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("mock_user_hash".to_string()),
+                ..Default::default()
+            },
             Some(contract_json),
         )
         .await

@@ -9,9 +9,16 @@ To get the best performance out of Holonomy, keep in mind how Parquet and Arrow 
 ## Error Directory Reference
 Holonomy intercepts low-level Rust errors and surfaces them across the FFI boundary as Python exceptions (usually `RuntimeError` or `ValueError`):
 
-- **`InvalidParquet("No such file or directory")`**: Typically implies the dataset URI was mistyped, or local credentials lack IAM permissions to access the S3 object.
-- **`Signature invalid`**: Emitted when Holonomy attempts to read a `holonomy_master_policy.json` that has been tampered with locally, or signed by an untrusted public key.
+- **`InvalidParquet` / `No such file or directory`**: Typically implies the dataset URI was mistyped, or local credentials lack IAM permissions to access the S3 object.
+- **`Signature invalid` / `Policy signature verification failed`**: Emitted when Holonomy attempts to read a policy manifest that has been tampered with, is unsigned without `allow_unsigned_local=true`, or was signed by an untrusted public key.
 - **`Holonomy is already initialized for this process`**: Occurs if `holonomy.init()` is called multiple times within the same Python process.
+- **`KMS is disabled` (`kms_provider = "none"`)**: Occurs when the resolved policy omits `encryption` (now fails closed as `Required`) or demands `required_tags`/`required_columns` under `kms = none`. Explicitly set `"encryption": {"mode": "guardrail_only"}` for intentionally unencrypted governed tables.
+- **`cannot read an encrypted` (`kms_provider = "none"`)**: `kms = none` refuses to read physically encrypted Parquet files even when projecting only an unencrypted column.
+- **`Mock KMS/auth refuses non-localhost target`**: `mock` mode only permits `file:///` paths or loopback (`localhost`, `127.0.0.1`, `[::1]`) endpoints.
+- **`[auth] public_key and [policy] public_key must be distinct`**: `signed_token` passport verification and policy manifest verification require separate Ed25519 keypairs.
+- **`Caller filter on masked column`**: Raised when a caller supplies `filters` / `row_filter` referencing a column where their role lacks `PLAINTEXT` access (prevents existence-oracle inference).
+- **`NotImplementedError` on `filters`**: PyArrow `scan(..., filters=...)` supports `==`, `!=`, `>`, `<`, and `and` (`&`) over string and signed 64-bit integer literals; unsupported operators (`>=`, `<=`, `or`, `is_in`, floats, booleans, nested fields) fail closed.
+- **Migrating from `0.2.x` to `0.3.0`**: (1) Replace implicit empty `encryption: {}` blocks with explicit `"encryption": {"mode": "guardrail_only"}`. (2) Sign local `file://` policies with `holonomy sign` and configure `[policy] public_key` (or opt into `allow_unsigned_local = true` with `guardrail_only`). (3) Configure `kms_provider` explicitly — `policy_bucket="local"` no longer switches KMS to `mock`. (4) Set `HOLONOMY_KMS_PROVIDER=mock` in test harnesses that only target `file:///` or loopback endpoints.
 
 ## Authentication, Identity Switching & KMS Troubleshooting
 

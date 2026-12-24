@@ -8,10 +8,16 @@ Holonomy relies on external Key Management Systems to perform cryptographic "Env
 - **AWS KMS**: Supported natively using standard AWS credential chains for unwrapping symmetric keys.
 - **GCP KMS**: Supported natively using Application Default Credentials (ADC) or an explicit service-account credential/token file (`kms.credential`, `kms.token_file_path`, `HOLONOMY_KMS_CREDENTIAL`, `HOLONOMY_KMS_TOKEN_FILE_PATH`).
 - **HashiCorp Vault**: Experimental. Connects via Transit Secrets Engine endpoints, resolving the Vault token from `kms.credential`, `kms.token_file_path`, or the `VAULT_TOKEN` environment variable.
+- **Self-Managed Local Keys (`keyfile` / `env`)**: Uses externally generated 32-byte symmetric keys (64-char hex or base64) stored in `0600`/`0400` owner-only files (`kms.key_file`, `kms.key_dir`, `HOLONOMY_KMS_KEY_FILE`, `HOLONOMY_KMS_KEY_DIR`) or `env://<VAR>` with versioned AES-256-GCM + AAD wrapping. Holonomy does not generate or store team keyrings.
+- **Write-Only Asymmetric Sealing (`age`)**: Consumes externally generated `age1...` public recipient keys (for write-only producers) and `AGE-SECRET-KEY-1...` identity keys (for readers, `0600`/`0400` on Unix) with canonical AAD framed inside the sealed payload.
+- **Guardrail-Only (`none`)**: Disables encryption at rest; permitted **only** when signed policy explicitly declares `encryption.mode = "guardrail_only"`. Omitted or empty encryption blocks fail closed.
+- **Guarded Test Mode (`mock`)**: Strictly for local tests; emits a stderr warning and refuses non-localhost/non-`file://` targets.
+
+> **Multi-Key & Migration Config (`[kms]`):** Map policy logical key aliases via `[kms.key_aliases]` (e.g., `pii = "local://pii-v1"`). When migrating writes to cloud KMS while keeping historical local datasets readable, add read-only entries under `[[kms.fallback_providers]]` routed by canonical key-ID prefix (`local://`, `env://`, `age://`, `arn:aws:kms:`, `alias/`, `projects/`, `vault://`). Fallback providers reject `"mock"` and `"none"`. Set `HOLONOMY_KMS_REGION` to override `[kms] region`.
 
 ### Key Creation Guidelines & Nuances
 
-Holonomy uses **Envelope Encryption**. This means Holonomy generates a random AES-256 Data Encryption Key (DEK) locally, uses the DEK to encrypt the Parquet data, and then asks your KMS to encrypt (wrap) that DEK. Because the DEK is a small, symmetric AES key, your KMS keys **must** be configured specifically for symmetric encryption.
+Holonomy uses **Envelope Encryption**. This means Holonomy generates a random 128-bit AES Data Encryption Key (DEK) locally, uses the DEK to encrypt the Parquet data, and then asks your KMS to encrypt (wrap) that DEK. Because the DEK is a small, symmetric AES key, your KMS keys **must** be configured specifically for symmetric encryption.
 
 **Crucial Key Nuances:**
 
@@ -23,16 +29,22 @@ Holonomy uses **Envelope Encryption**. This means Holonomy generates a random AE
 
 ## Authentication & Identity Providers
 
-Holonomy resolves caller identity cryptographically at the FFI boundary before evaluating any access policy. Instead of forcing every team into a single Identity Provider (IdP) setup, Holonomy supports **four explicit identity modes** via `[auth] provider` (or `HOLONOMY_IDENTITY_PROVIDER` / `holonomy.init(identity_provider=...)`):
+Holonomy resolves caller identity cryptographically at the FFI boundary before evaluating any access policy. Instead of forcing every team into a single Identity Provider (IdP) setup, Holonomy supports **six explicit identity modes** via `[auth] provider` (or `HOLONOMY_IDENTITY_PROVIDER` / `holonomy.init(identity_provider=...)`):
 
 ### Authentication Mode Decision Matrix
 
 | Mode (`[auth] provider`) | Best For | External IdP Setup Needed | How Identity Is Verified | Policy `principals` Keys | Credential Setup / Login |
 |---|---|---|---|---|---|
-| `mock` | Local dev, unit tests, offline prototypes | None | Literal `user_context` string (defaults to `"mock-user"`) | Exact `user_context` string | None |
-| `aws_iam` | AWS-native teams (EC2, ECS, EKS IRSA, AWS SSO laptops) | None (uses AWS IAM / STS) | Live AWS STS `GetCallerIdentity` call (300s volatile cache; fail-closed) | Role/user name (`DataScientistRole`), canonical IAM role ARN, full STS caller ARN, session email | `aws sso login`, `AWS_PROFILE`, IAM instance/task role |
-| `gcp_iam` | GCP-native teams (GKE, GCE, Cloud Run, `gcloud` laptops) | None (uses GCP IAM) | Live Google OAuth2 `tokeninfo` check requiring verified email (300s volatile cache; fail-closed) | Verified GCP `email` (`etl@proj.iam.gserviceaccount.com`), numeric `sub` | `gcloud auth application-default login` (ADC), SA JSON, or token file |
-| `oidc` *(default)* | Multi-cloud SSO, Keycloak, Okta, Azure Entra ID, Auth0 | One shared Public OIDC client | Offline JWKS RSA signature + `iss` / `aud` / `exp` claim checks | JWT `sub`, `client_id`, `groups`, `roles`, `realm_access.roles` | `holonomy auth login`, `HOLONOMY_CLIENT_SECRET`, or K8s/JWT cascade |
+| `mock` | Local dev, unit tests, offline prototypes | None | Literal `user_context` string (defaults to `"mock-user"`; warns and rejects non-localhost targets; `trust_level = mock`) | Exact `user_context` string | None |
+| `declared` | Solo practitioners, local AI-agent sandboxes | None | Explicit role/context or local env/`.git/config` fallback (no `git` subprocess; `trust_level = declared`). Passing `user_context="analyst"` scopes `principals=["analyst"]` while audit `user_hash` remains attributed to the ambient local user (e.g., `$USER` / `LOGNAME` / `.git/config` email). | Declared role / user string | None |
+| `signed_token` | Small teams without Okta/Entra/Keycloak | None (dedicated `[auth] public_key`) | Offline EdDSA JWT (`alg: EdDSA`, `typ: holonomy-passport+jwt`, `exp` required, 7d default / 90d cap; `trust_level = offline_signed`) | JWT `sub`, `roles`, enforced `allowed_purposes` | `holonomy auth issue` (`0600` credential file) |
+| `aws_iam` | AWS-native teams (EC2, ECS, EKS IRSA, AWS SSO laptops) | None (uses AWS IAM / STS) | Live AWS STS `GetCallerIdentity` call (300s volatile cache; fail-closed; `trust_level = cloud_iam`) | Role/user name (`DataScientistRole`), canonical IAM role ARN, full STS caller ARN, session email | `aws sso login`, `AWS_PROFILE`, IAM instance/task role |
+| `gcp_iam` | GCP-native teams (GKE, GCE, Cloud Run, `gcloud` laptops) | None (uses GCP IAM) | Live Google OAuth2 `tokeninfo` check requiring verified email (300s volatile cache; fail-closed; `trust_level = cloud_iam`) | Verified GCP `email` (`etl@proj.iam.gserviceaccount.com`), numeric `sub` | `gcloud auth application-default login` (ADC), SA JSON, or token file |
+| `oidc` *(default)* | Multi-cloud SSO, Keycloak, Okta, Azure Entra ID, Auth0 | One shared Public OIDC client | Offline JWKS RSA signature + `iss` / `aud` / `exp` claim checks (`trust_level = verified_idp`) | JWT `sub`, `client_id`, `groups`, `roles`, `realm_access.roles` | `holonomy auth login`, `HOLONOMY_CLIENT_SECRET`, or K8s/JWT cascade |
+
+> **Dedicated Authentication Key (`[auth] public_key` / `HOLONOMY_AUTH_PUBLIC_KEY`):** For `signed_token` mode, configure a dedicated 64-hex-char Ed25519 verifying key separate from `[policy] public_key`. Startup rejects identical keys to preserve domain separation.
+
+> **Local Policy Directories (`[policy]`):** Point `central_bucket = "file://./policies"` to load Git-tracked policies with `Global > Domain > Local` hierarchy and full Ed25519 verification whenever `public_key` is set. Unsigned local loading (`allow_unsigned_local = true` / `HOLONOMY_ALLOW_UNSIGNED_LOCAL=true`) is permitted **only** on `file://` directories with explicit `encryption.mode = "guardrail_only"` and no verifying key configured.
 
 ### Zero-OIDC Cloud IAM Authentication (`aws_iam` and `gcp_iam`)
 
@@ -134,17 +146,17 @@ stream = holonomy.scan("s3://data-lake/users.parquet", purpose="analytics")
 
 ### Switching Between Authentication Modes Safely
 
-1. **Resolution Precedence (6-Tier Cascade):** `holonomy.init(identity_provider=...)` overrides `HOLONOMY_IDENTITY_PROVIDER` (or legacy `HOLONOMY_AUTH_PROVIDER`), which overrides `.holonomy.toml` (`[auth] provider`), `~/.config/holonomy/config.toml`, `/etc/holonomy/config.toml`, and finally the default `"oidc"` mode.
+1. **Resolution Precedence (6-Tier Cascade):** `holonomy.init(identity_provider=...)` overrides `HOLONOMY_IDENTITY_PROVIDER` (or legacy `HOLONOMY_AUTH_PROVIDER`), which overrides `.holonomy.toml` (`[auth] provider`), `~/.config/holonomy/config.toml`, `/etc/holonomy/config.toml`, and finally the default `"oidc"` mode. When a higher-precedence tier sets a non-empty `auth.issuer` without setting `auth.jwks_url`, any inherited lower-tier `auth.jwks_url` is cleared so OIDC Discovery targets the active issuer. Pass `ignore_config_files=True` to `holonomy.init(...)` in tests or notebooks to suppress system/user/project TOML files completely, and call `holonomy.debug_config()` to inspect resolved non-secret values and their winning tier. Pass `telemetry_endpoint=""` to explicitly disable an inherited lower-tier telemetry sink.
 2. **Quick Switch:** Export an override in your shell or update `[auth] provider` in `.holonomy.toml`:
    ```bash
    export HOLONOMY_IDENTITY_PROVIDER=aws_iam   # or gcp_iam | oidc | mock
    ```
-3. **Automatic Credential Isolation:** When you switch to `mock`, `aws_iam`, or `gcp_iam`, Holonomy never reads `~/.holonomy/credentials` or `HOLONOMY_JWT`—you do not need to log out or delete OIDC token files just to test locally or switch to Cloud IAM.
+3. **Automatic Credential Isolation:** When you switch to `mock`, `declared`, `aws_iam`, or `gcp_iam`, Holonomy never reads `~/.holonomy/credentials` or `HOLONOMY_JWT`—you do not need to log out or delete OIDC token files just to test locally or switch to Cloud IAM.
 4. **Always Verify After Switching:** Run `holonomy auth status` before running pipelines to confirm the active `Identity Provider`, live verification result, and exact `Policy Principals` strings:
    ```bash
    holonomy auth status
    ```
-5. **KMS Key Encryption Key Boundary:** `identity_provider` (who you are) is independent of `kms_provider` (how data keys are wrapped), **but** files encrypted with `kms_provider = "mock"` cannot be unwrapped by AWS, GCP, or Vault KMS (and vice versa). Always re-encrypt Parquet/Iceberg datasets when moving from Mock KMS to production Cloud KMS.
+5. **KMS Key Encryption Key Boundary:** `identity_provider` (`mock`, `declared`, `signed_token`, `aws_iam`, `gcp_iam`, or `oidc`) is independent of `kms_provider` (`none`, `keyfile`/`env`, `age`, `aws`, `gcp`, `vault`, or guarded `mock`), **but** files encrypted with one KMS provider (for example `mock` or `keyfile`) cannot be unwrapped by another unless configured as a read-only historical fallback in `[[kms.fallback_providers]]` with Holonomy v2 `master_key_id` metadata. Always re-encrypt Parquet/Iceberg datasets when permanently migrating off Mock KMS.
 
 ### Enterprise OIDC Authentication (`oidc` — Default)
 
@@ -156,7 +168,7 @@ Your infrastructure or security team must first configure your Identity Provider
 1. **Create a Single Organization-Wide Public OIDC Client:** Create **one** client application for your organization in your IdP (e.g., `Client ID: holonomy-cli`) — you do **not** register individual analyst laptops or workstations.
 2. **Set as a Public Client:** Configure the client to be a **Public Client** (Client Authentication = Off). Holonomy supports PKCE natively so it never requires a `client_secret` on analyst machines.
 3. **Configure Local Browser Redirect & Device Flow:**
-   - **Browser PKCE (default on desktop):** Add `http://127.0.0.1/*` (RFC 8252 loopback redirect URI with wildcard port, or `http://localhost/*`) to the client's Valid Redirect URIs.
+   - **Browser PKCE (default on desktop):** Add `http://127.0.0.1/*` (RFC 8252 loopback redirect URI matching `http://127.0.0.1:<port>/callback`, or `http://localhost/*`) to the client's Valid Redirect URIs.
    - **Device Authorization Grant (headless / SSH fallback):** Enable the OAuth 2.0 Device Authorization Grant (RFC 8628) so analysts on remote SSH/Jupyter terminals can approve login from another device.
 4. **Enable Refresh Tokens (`offline_access`):** Allow `offline_access` / refresh tokens on the client so Holonomy can silently renew short-lived access tokens without prompting analysts to log in again.
 5. **Define Audience (Optional but Recommended):** Define a custom audience (e.g., `api://holonomy-prod`) to prevent token reuse attacks.
@@ -182,7 +194,7 @@ Holonomy evaluates access by extracting strings from the JWT and flattening them
   "version": "1.0",
   "principals": {
     "data-scientist": {
-      "global_row_filters": ["department = 'analytics'"],
+      "global_row_filters": ["department == 'analytics'"],
       "column_masks": {
         "email": "HASH"
       },
@@ -258,15 +270,16 @@ For headless environments (Kubernetes, Airflow, GitHub Actions), Holonomy operat
 2. **Native OAuth2 Client Credentials:** For non-Kubernetes jobs (cron, Airflow, VMs) using an IdP service account, set `HOLONOMY_ISSUER`, `HOLONOMY_CLIENT_ID`, and `HOLONOMY_CLIENT_SECRET` (plus optional `HOLONOMY_AUTH_SCOPE`). The SDK and `holonomy auth token` natively fetch, cache, and renew tokens on demand without external scripts.
 3. **Static Token Injection:** For simpler setups, pass the raw token string via `HOLONOMY_JWT`.
 
-*Note: Holonomy automatically checks standard Cloud/Kubernetes paths before giving up. The exact resolution order is:*
+*Note: Holonomy automatically checks standard credential sources before giving up. The exact resolution order is:*
 
-1. `HOLONOMY_CREDENTIAL_FILE` (Explicit override)
-2. `HOLONOMY_JWT` (Explicit override)
-3. `HOLONOMY_CLIENT_SECRET` (Native OAuth2 `client_credentials` exchange)
-4. `AWS_WEB_IDENTITY_TOKEN_FILE` (AWS EKS / IAM)
-5. `AZURE_FEDERATED_TOKEN_FILE` (Azure AKS / Workload Identity)
-6. `/var/run/secrets/kubernetes.io/serviceaccount/token` (Kubernetes)
-7. `~/.holonomy/credentials` (CLI Auth Login with silent refresh)
+1. `holonomy.init(credential_file=...)` (Explicit programmatic override)
+2. `HOLONOMY_CREDENTIAL_FILE` (Explicit env override)
+3. `HOLONOMY_JWT` (Explicit env override)
+4. `HOLONOMY_CLIENT_SECRET` (Native OAuth2 `client_credentials` exchange)
+5. `AWS_WEB_IDENTITY_TOKEN_FILE` (AWS EKS / IAM)
+6. `AZURE_FEDERATED_TOKEN_FILE` (Azure AKS / Workload Identity)
+7. `/var/run/secrets/kubernetes.io/serviceaccount/token` (Kubernetes)
+8. `~/.holonomy/credentials` (CLI Auth Login with silent refresh)
 
 
 ### Audience Enforcement (`aud`)

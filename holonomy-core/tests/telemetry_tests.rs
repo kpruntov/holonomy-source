@@ -51,6 +51,7 @@ async fn test_telemetry_injects_license_status_unlicensed() {
     buffer.push(AuditEvent {
         timestamp: Utc::now(),
         user_hash: "test_hash".to_string(),
+        trust_level: Default::default(),
         file_signature: "test_sig".to_string(),
         accessed_columns: None,
         business_purpose: "test".to_string(),
@@ -85,6 +86,7 @@ async fn test_telemetry_injects_license_status_valid() {
     buffer.push(AuditEvent {
         timestamp: Utc::now(),
         user_hash: "test_hash2".to_string(),
+        trust_level: Default::default(),
         file_signature: "test_sig2".to_string(),
         accessed_columns: None,
         business_purpose: "test2".to_string(),

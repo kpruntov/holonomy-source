@@ -310,7 +310,9 @@ async fn test_iceberg_planned_scan_pruned_rg_positional_deletes_masking_and_samp
         client_id: None,
         email: None,
         principals: vec!["analyst".to_string()],
+        trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
         extra: HashMap::new(),
+        ..Default::default()
     };
 
     let reader = orchestrator
@@ -490,6 +492,7 @@ async fn test_iceberg_scan_rbac_contract_precedence_and_hidden_dlp_fail_closed()
         email: None,
         principals: vec!["unknown_role".into()],
         extra: HashMap::new(),
+        ..Default::default()
     };
     assert!(
         orchestrator
@@ -511,7 +514,9 @@ async fn test_iceberg_scan_rbac_contract_precedence_and_hidden_dlp_fail_closed()
         client_id: None,
         email: None,
         principals: vec!["analyst".into(), "auditor".into()],
+        trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
         extra: HashMap::new(),
+        ..Default::default()
     };
     assert!(
         orchestrator
@@ -533,7 +538,9 @@ async fn test_iceberg_scan_rbac_contract_precedence_and_hidden_dlp_fail_closed()
         client_id: None,
         email: None,
         principals: vec!["analyst".into()],
+        trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
         extra: HashMap::new(),
+        ..Default::default()
     };
     assert!(
         orchestrator

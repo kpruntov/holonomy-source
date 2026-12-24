@@ -98,19 +98,21 @@ def test_extract_vended_s3_config_variants():
 
 
 def test_sql_catalog_e2e_scan_with_schema_evolution_and_rbac(tmp_path):
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
     policy_dir = tmp_path / ".holonomy" / "policies"
-    policy_dir.mkdir(parents=True)
-    (policy_dir / "policy.json").write_text(
-        json.dumps(
-            {
-                "version": "1.0",
-                "principals": {
-                    "analyst": {"tag_masks": {"pii": "REDACT"}},
-                    "admin": {"tag_masks": {"pii": "PLAINTEXT"}},
-                },
-                "encryption": {"required_tags": ["pii"]},
-            }
-        )
+    sk, pk = make_ed25519_keypair(bytes([81]) * 32)
+    write_signed_policy(
+        policy_dir,
+        sk,
+        {
+            "version": "1.0",
+            "principals": {
+                "analyst": {"tag_masks": {"pii": "REDACT"}},
+                "admin": {"tag_masks": {"pii": "PLAINTEXT"}},
+            },
+            "encryption": {"required_tags": ["pii"]},
+        },
     )
 
     contract = {
@@ -136,8 +138,8 @@ import holonomy
 holonomy.init(
     kms_provider="mock",
     kms_key_id="mock-iceberg-key",
-    policy_bucket="mock",
-    public_key={"0" * 64!r},
+    policy_bucket={policy_dir.as_uri()!r},
+    public_key={pk!r},
     identity_provider="mock",
 )
 
@@ -247,16 +249,18 @@ except RuntimeError as exc:
 
 
 def test_iceberg_scan_mor_positional_delete_and_unsupported_residual(tmp_path):
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
     policy_dir = tmp_path / ".holonomy" / "policies"
-    policy_dir.mkdir(parents=True)
-    (policy_dir / "policy.json").write_text(
-        json.dumps(
-            {
-                "version": "1.0",
-                "principals": {"analyst": {"tag_masks": {"pii": "REDACT"}}},
-                "encryption": {"required_tags": ["pii"]},
-            }
-        )
+    sk, pk = make_ed25519_keypair(bytes([82]) * 32)
+    write_signed_policy(
+        policy_dir,
+        sk,
+        {
+            "version": "1.0",
+            "principals": {"analyst": {"tag_masks": {"pii": "REDACT"}}},
+            "encryption": {"required_tags": ["pii"]},
+        },
     )
 
     contract = {
@@ -284,8 +288,8 @@ import holonomy
 holonomy.init(
     kms_provider="mock",
     kms_key_id="mock-key",
-    policy_bucket="mock",
-    public_key={"0" * 64!r},
+    policy_bucket={policy_dir.as_uri()!r},
+    public_key={pk!r},
     identity_provider="mock",
 )
 
@@ -316,13 +320,16 @@ commit = holonomy.iceberg.append(
 data_uri = commit["files"][0]["file_uri"]
 
 # Write a v2 Iceberg positional delete Parquet file removing row position 1 (id=20)
-# Using unencoded local path string tests H1 percent-decoding match against file://...%20...
-pos_del_path = warehouse / "pos-del.parquet"
+# Inside table_location/data/ so local path confinement permits it, while using unencoded
+# local path string inside file_path to test percent-decoding match against file://...%20...
+from urllib.parse import unquote, urlparse
+table_data_dir = Path(unquote(urlparse(table.location()).path)) / "data"
+table_data_dir.mkdir(parents=True, exist_ok=True)
+pos_del_path = table_data_dir / "pos-del.parquet"
 pos_del_schema = pa.schema([
     pa.field("file_path", pa.string(), nullable=False, metadata={{"PARQUET:field_id": "2147483546"}}),
     pa.field("pos", pa.int64(), nullable=False, metadata={{"PARQUET:field_id": "2147483545"}}),
 ])
-from urllib.parse import unquote, urlparse
 raw_local_data_path = unquote(urlparse(data_uri).path)
 pq.write_table(pa.table({{"file_path": [raw_local_data_path], "pos": [1]}}, schema=pos_del_schema), pos_del_path)
 
@@ -417,24 +424,27 @@ except NotImplementedError:
 
 
 def test_iceberg_string_row_filter_and_policy_global_filter(tmp_path):
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
     # C2: Verify LargeUtf8 string columns work in both Iceberg row_filter and policy global_row_filters
     policy_dir = tmp_path / ".holonomy" / "policies"
-    policy_dir.mkdir(parents=True)
-    (policy_dir / "policy.json").write_text(
-        json.dumps(
-            {
-                "version": "1.0",
-                "principals": {
-                    "us_analyst": {
-                        "tag_masks": {},
-                        "global_row_filters": ["country == 'US'"],
-                    },
-                    "admin": {
-                        "tag_masks": {},
-                    },
+    sk, pk = make_ed25519_keypair(bytes([83]) * 32)
+    write_signed_policy(
+        policy_dir,
+        sk,
+        {
+            "version": "1.0",
+            "encryption": {"mode": "guardrail_only"},
+            "principals": {
+                "us_analyst": {
+                    "tag_masks": {},
+                    "global_row_filters": ["country == 'US'"],
                 },
-            }
-        )
+                "admin": {
+                    "tag_masks": {},
+                },
+            },
+        },
     )
 
     contract = {
@@ -459,8 +469,8 @@ import holonomy
 holonomy.init(
     kms_provider="mock",
     kms_key_id="mock-events-key",
-    policy_bucket="mock",
-    public_key={"0" * 64!r},
+    policy_bucket={policy_dir.as_uri()!r},
+    public_key={pk!r},
     identity_provider="mock",
 )
 

@@ -48,7 +48,7 @@ def _read_credential_file(path: Path):
         try:
             data = json.loads(raw)
         except Exception:
-            return raw
+            return None
         access_token = data.get("access_token")
         if not access_token:
             return None
@@ -66,11 +66,23 @@ def _read_credential_file(path: Path):
 
 def _resolve_credentials():
     provider = _active_identity_provider()
-    # 0. Mock and Cloud IAM modes: never read OIDC/CLI credential files or HOLONOMY_JWT
+    # 0. Mock, Declared, and Cloud IAM modes: never read OIDC credential files
     if provider == "mock":
         return "mock-user"
+    if provider == "declared":
+        return None
     if provider in ("aws_iam", "gcp_iam"):
         return f"cloud_iam:{provider}"
+    if provider == "signed_token":
+        jwt = os.environ.get("HOLONOMY_JWT")
+        if jwt and jwt.strip():
+            return jwt.strip()
+        cred_file_path = os.environ.get("HOLONOMY_CREDENTIAL_FILE")
+        if cred_file_path:
+            token = _read_credential_file(Path(os.path.expandvars(cred_file_path)).expanduser())
+            if token:
+                return token
+        return _read_credential_file(Path.home() / ".holonomy" / "credentials")
 
     # 1. Explicit override: HOLONOMY_CREDENTIAL_FILE
     cred_file_path = os.environ.get("HOLONOMY_CREDENTIAL_FILE")
@@ -81,8 +93,8 @@ def _resolve_credentials():
 
     # 2. Explicit override: HOLONOMY_JWT
     jwt = os.environ.get("HOLONOMY_JWT")
-    if jwt:
-        return jwt
+    if jwt and jwt.strip():
+        return jwt.strip()
 
     # 3. Native headless OAuth2 client_credentials (when HOLONOMY_CLIENT_SECRET / client_secret is configured)
     try:
@@ -202,6 +214,173 @@ def _traverse(expr):
     return []
 
 
+_PA_I64_MIN = -(1 << 63)
+_PA_I64_MAX = (1 << 63) - 1
+
+
+def _parse_pa_string_literal(text: str, pos: int) -> tuple[str, int]:
+    if pos >= len(text) or text[pos] != '"':
+        raise NotImplementedError(f"Expected string literal at position {pos} in '{text}'")
+    pos += 1
+    chars: list[str] = []
+    escapes = {'"': '"', "\\": "\\", "n": "\n", "r": "\r", "t": "\t"}
+    while pos < len(text):
+        ch = text[pos]
+        if ch == "\\":
+            pos += 1
+            if pos >= len(text) or text[pos] not in escapes:
+                raise NotImplementedError(f"Unsupported escape sequence in filter expression '{text}'")
+            chars.append(escapes[text[pos]])
+            pos += 1
+        elif ch == '"':
+            return "".join(chars), pos + 1
+        else:
+            chars.append(ch)
+            pos += 1
+    raise NotImplementedError(f"Unterminated string literal in filter expression '{text}'")
+
+
+class _PaExprParser:
+    """Strict recursive-descent parser for PyArrow compute.Expression strings.
+
+    Supports only conjunctions of `column <op> literal` where <op> is one of
+    ==, !=, >, < and literal is a double-quoted string or signed 64-bit integer.
+    Any unsupported operator, literal, nested field reference, or syntax fails closed
+    with NotImplementedError.
+    """
+
+    _OP_MAP = {
+        "==": "Eq",
+        "!=": "Neq",
+        ">": "Gt",
+        "<": "Lt",
+    }
+
+    def __init__(self, text: str):
+        self.text = text.strip()
+        self.pos = 0
+
+    def _skip_ws(self) -> None:
+        while self.pos < len(self.text) and self.text[self.pos].isspace():
+            self.pos += 1
+
+    def _peek(self) -> str:
+        return self.text[self.pos] if self.pos < len(self.text) else ""
+
+    def _parse_ident(self) -> str:
+        self._skip_ws()
+        start = self.pos
+        while self.pos < len(self.text) and (self.text[self.pos].isalnum() or self.text[self.pos] in ("_", ".")):
+            self.pos += 1
+        ident = self.text[start:self.pos]
+        if not ident or ident.startswith("FieldRef.") or ident in ("true", "false", "null"):
+            raise NotImplementedError(
+                f"Unsupported identifier or field reference '{ident}' in filter expression '{self.text}'"
+            )
+        return ident
+
+    def _parse_op(self) -> str:
+        self._skip_ws()
+        for two in ("==", "!=", ">=", "<="):
+            if self.text.startswith(two, self.pos):
+                if two in self._OP_MAP:
+                    self.pos += 2
+                    return self._OP_MAP[two]
+                raise NotImplementedError(
+                    f"Unsupported comparison operator '{two}' in filter expression '{self.text}'"
+                )
+        ch = self._peek()
+        if ch in self._OP_MAP:
+            self.pos += 1
+            return self._OP_MAP[ch]
+        raise NotImplementedError(
+            f"Unsupported operator at position {self.pos} in filter expression '{self.text}'"
+        )
+
+    def _parse_literal(self) -> dict:
+        self._skip_ws()
+        ch = self._peek()
+        if ch == '"':
+            val, self.pos = _parse_pa_string_literal(self.text, self.pos)
+            return {"String": val}
+        start = self.pos
+        if ch == "-":
+            self.pos += 1
+        digits_start = self.pos
+        while self.pos < len(self.text) and self.text[self.pos].isdigit():
+            self.pos += 1
+        if self.pos == digits_start:
+            raise NotImplementedError(
+                f"Unsupported literal at position {start} in filter expression '{self.text}'"
+            )
+        # Reject floats / scientific notation / trailing identifier suffixes
+        nxt = self._peek()
+        if nxt in (".", "e", "E") or nxt.isalpha() or nxt == "_":
+            raise NotImplementedError(
+                f"Unsupported non-integer literal at position {start} in filter expression '{self.text}'"
+            )
+        num = int(self.text[start:self.pos])
+        if not (_PA_I64_MIN <= num <= _PA_I64_MAX):
+            raise NotImplementedError(
+                f"Integer literal {num} out of Int64 range in filter expression '{self.text}'"
+            )
+        return {"Int64": num}
+
+    def _parse_primary(self) -> list[dict]:
+        self._skip_ws()
+        if self._peek() == "(":
+            self.pos += 1
+            # Peek whether this is a parenthesized compound expr or comparison
+            preds = self._parse_conjunction()
+            self._skip_ws()
+            if self._peek() != ")":
+                raise NotImplementedError(
+                    f"Expected ')' at position {self.pos} in filter expression '{self.text}'"
+                )
+            self.pos += 1
+            return preds
+        # Simple comparison: <col> <op> <literal>
+        col_name = self._parse_ident()
+        rust_op = self._parse_op()
+        val_obj = self._parse_literal()
+        return [{
+            "op": rust_op,
+            "column": col_name,
+            "value": val_obj,
+        }]
+
+    def _consume_conjunction(self) -> bool:
+        self._skip_ws()
+        for kw in ("and_kleene", "and"):
+            if self.text.startswith(kw, self.pos):
+                end = self.pos + len(kw)
+                if end == len(self.text) or self.text[end].isspace() or self.text[end] == "(":
+                    self.pos = end
+                    return True
+        return False
+
+    def _parse_conjunction(self) -> list[dict]:
+        preds = self._parse_primary()
+        while self._consume_conjunction():
+            preds.extend(self._parse_primary())
+        return preds
+
+    def parse(self) -> list[dict]:
+        if not self.text:
+            raise NotImplementedError("Empty filter expression")
+        preds = self._parse_conjunction()
+        self._skip_ws()
+        if self.pos != len(self.text):
+            raise NotImplementedError(
+                f"Unsupported syntax at position {self.pos} in filter expression '{self.text}'"
+            )
+        return preds
+
+
+def _parse_pyarrow_expression(expr) -> list[dict]:
+    return _PaExprParser(str(expr)).parse()
+
+
 def serialize_filters(expr):
     """
     Translates a boolean expression into a JSON string of Predicates
@@ -210,63 +389,41 @@ def serialize_filters(expr):
     if expr is None:
         return None
 
-    predicates = _traverse(expr)
-    return json.dumps(predicates)
+    if hasattr(expr, "op") and hasattr(expr, "args"):
+        predicates = _traverse(expr)
+        return json.dumps(predicates)
 
-
-def _extract_identity_from_jwt(token):
     try:
-        parts = str(token).split(".")
-        if len(parts) == 3:
-            payload_b64 = parts[1]
-            payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(payload_b64))
-
-            if "sub" in payload:
-                return payload["sub"], True
-            if "client_id" in payload:
-                return payload["client_id"], False
-            if "azp" in payload:
-                return payload["azp"], False
+        import pyarrow.compute as pc
+        is_pa_expr = isinstance(expr, pc.Expression)
     except Exception:
-        pass
-    return None, False
+        is_pa_expr = False
+
+    if is_pa_expr:
+        predicates = _parse_pyarrow_expression(expr)
+        return json.dumps(predicates)
+
+    raise NotImplementedError(
+        f"Unsupported filter expression type '{type(expr).__name__}': "
+        "expected a pyarrow.compute.Expression with ==, !=, >, <, or 'and'"
+    )
 
 
 def _resolve_write_identity(user_context):
     provider = _active_identity_provider()
     if provider == "mock":
         return str(user_context) if user_context is not None else "mock-user"
+    if provider == "declared":
+        if user_context is None:
+            return None
+        trimmed = str(user_context).strip()
+        return trimmed if trimmed else None
     if provider in ("aws_iam", "gcp_iam"):
-        return _resolve_cloud_iam_identity()
-
-    env_token = _resolve_credentials()
-
-    if user_context is not None:
-        provided_ident, _ = _extract_identity_from_jwt(user_context)
-        if provided_ident is not None:
-            user_context = provided_ident
-
-        if env_token:
-            env_ident, env_is_id = _extract_identity_from_jwt(env_token)
-            if env_is_id and env_ident:
-                warnings.warn(
-                    f"Explicit user_context overridden by active ID token sub: '{env_ident}'"
-                )
-                user_context = env_ident
-    else:
-        if env_token:
-            env_ident, env_is_id = _extract_identity_from_jwt(env_token)
-            if env_ident:
-                user_context = env_ident
-                if not env_is_id:
-                    warnings.warn(
-                        f"Access token used for write. Simulating identity with client claim: '{env_ident}'"
-                    )
-            else:
-                warnings.warn("Active token lacks identity claims. Defaulting to 'undefined'.")
-                user_context = "undefined"
-        else:
-            user_context = "undefined"
-
-    return user_context
+        # Let Rust resolve_caller_context verify live STS/tokeninfo once and preserve CloudIam trust_level
+        return None
+    if provider in ("signed_token", "oidc"):
+        # Forward raw JWT / passport string unmodified so Rust verifies cryptographic signatures on write
+        if user_context is not None:
+            return str(user_context)
+        return _resolve_credentials()
+    return str(user_context) if user_context is not None else _resolve_credentials()

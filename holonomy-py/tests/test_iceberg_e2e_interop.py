@@ -20,19 +20,21 @@ def _run_py_isolated(script: str, cwd: Path):
 
 
 def test_sql_catalog_s3_vended_cow_and_mor_e2e(tmp_path):
-    policy_dir = tmp_path / ".holonomy" / "policies"
-    policy_dir.mkdir(parents=True)
-    (policy_dir / "policy.json").write_text(
-        json.dumps(
-            {
-                "version": "1.0",
-                "principals": {
-                    "analyst": {"tag_masks": {"pii": "REDACT"}},
-                    "admin": {"tag_masks": {"pii": "PLAINTEXT"}},
-                },
-                "encryption": {"required_tags": ["pii"]},
-            }
-        )
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
+    policy_dir = tmp_path / "policies"
+    sk, pk = make_ed25519_keypair(bytes([95]) * 32)
+    write_signed_policy(
+        policy_dir,
+        sk,
+        {
+            "version": "1.0",
+            "principals": {
+                "analyst": {"tag_masks": {"pii": "REDACT"}},
+                "admin": {"tag_masks": {"pii": "PLAINTEXT"}},
+            },
+            "encryption": {"required_tags": ["pii"]},
+        },
     )
 
     contract = {
@@ -270,9 +272,10 @@ try:
     holonomy.init(
         kms_provider="mock",
         kms_key_id="mock-s3-e2e-key",
-        policy_bucket="mock",
-        public_key={"0" * 64!r},
+        policy_bucket={policy_dir.as_uri()!r},
+        public_key={pk!r},
         identity_provider="mock",
+        storage_endpoint=f"http://127.0.0.1:{{port}}",
     )
 
     catalog = SqlCatalog("local_s3", **{{
@@ -438,19 +441,21 @@ finally:
 
 
 def test_bidirectional_spark_trino_pkmt1_crypto_interop(tmp_path):
-    policy_dir = tmp_path / ".holonomy" / "policies"
-    policy_dir.mkdir(parents=True)
-    (policy_dir / "policy.json").write_text(
-        json.dumps(
-            {
-                "version": "1.0",
-                "principals": {
-                    "analyst": {"tag_masks": {"pii": "REDACT"}},
-                    "admin": {"tag_masks": {"pii": "PLAINTEXT"}},
-                },
-                "encryption": {"required_tags": ["pii"]},
-            }
-        )
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
+    policy_dir = tmp_path / "policies"
+    sk, pk = make_ed25519_keypair(bytes([96]) * 32)
+    write_signed_policy(
+        policy_dir,
+        sk,
+        {
+            "version": "1.0",
+            "principals": {
+                "analyst": {"tag_masks": {"pii": "REDACT"}},
+                "admin": {"tag_masks": {"pii": "PLAINTEXT"}},
+            },
+            "encryption": {"required_tags": ["pii"]},
+        },
     )
 
     contract = {
@@ -501,8 +506,8 @@ kms_conn = pe.KmsConnectionConfig()
 holonomy.init(
     kms_provider="mock",
     kms_key_id=master_key_id,
-    policy_bucket="mock",
-    public_key={"0" * 64!r},
+    policy_bucket={policy_dir.as_uri()!r},
+    public_key={pk!r},
     identity_provider="mock",
 )
 
@@ -605,7 +610,10 @@ assert pairs_admin == [
 ]
 
 # Negative test: External PyArrow double_wrapping=True file must fail closed on Holonomy read
-dw_path = ext_dir / "external-double-wrapped.parquet"
+dw_table = catalog.create_table("analytics.pkmt1_double_wrapped", schema=schema)
+dw_dir = Path(unquote(urlparse(dw_table.location()).path)) / "data"
+dw_dir.mkdir(parents=True, exist_ok=True)
+dw_path = dw_dir / "external-double-wrapped.parquet"
 dw_cfg = pe.EncryptionConfiguration(
     footer_key=master_key_id,
     column_keys={{master_key_id: ["email"]}},
@@ -614,7 +622,6 @@ dw_cfg = pe.EncryptionConfiguration(
     internal_key_material=True,
 )
 pq.write_table(ext_table, dw_path, encryption_properties=crypto_factory.file_encryption_properties(kms_conn, dw_cfg))
-dw_table = catalog.create_table("analytics.pkmt1_double_wrapped", schema=schema)
 with dw_table.transaction() as tx:
     with tx.update_snapshot().fast_append() as fast_append:
         fast_append.append_data_file(

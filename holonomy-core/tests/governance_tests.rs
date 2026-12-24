@@ -163,6 +163,7 @@ fn test_semantic_lookup_and_fail_closed() {
         email: None,
         principals: vec!["analyst".to_string()],
         extra: HashMap::new(),
+        ..Default::default()
     };
 
     let mut column_masks = HashMap::new();
@@ -187,8 +188,10 @@ fn test_semantic_lookup_and_fail_closed() {
             required_tags: vec![],
             required_columns: vec!["salary_sensitive".to_string(), "join_date".to_string()],
             excluded_columns: vec![],
+            ..Default::default()
         }),
         purpose_bindings: None,
+        ..Default::default()
     };
 
     let data = Arc::new(StringArray::from(vec!["100000", "200000"])) as Arc<dyn Array>;
@@ -250,8 +253,10 @@ fn test_semantic_lookup_and_fail_closed() {
             required_tags: vec![],
             required_columns: vec!["id_field".to_string()],
             excluded_columns: vec![],
+            ..Default::default()
         }),
         purpose_bindings: None,
+        ..Default::default()
     };
 
     user_ctx.principals = vec!["admin".to_string()];
@@ -329,6 +334,7 @@ fn test_role_resolution() {
             pb.insert("marketing_campaign".to_string(), "analyst".to_string());
             pb
         }),
+        ..Default::default()
     };
 
     let user_ctx = UserContext {
@@ -342,6 +348,7 @@ fn test_role_resolution() {
             "slack-users".to_string(),
         ],
         extra: HashMap::new(),
+        ..Default::default()
     };
 
     // 1. Conflict: purpose binds to analyst, but assume engineer -> Error
@@ -377,6 +384,7 @@ fn test_role_resolution() {
         email: None,
         principals: vec!["analyst".to_string(), "slack-users".to_string()],
         extra: HashMap::new(),
+        ..Default::default()
     };
     let res = GovernanceManager::resolve_active_role(&user_ctx_single, &policy, None, None);
     assert_eq!(res.unwrap(), "analyst");

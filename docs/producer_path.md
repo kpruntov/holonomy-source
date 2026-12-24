@@ -58,7 +58,7 @@ with holonomy.Writer("s3://my-bucket/huge_dataset.parquet", purpose="etl_job") a
 
 1. Python passes the `RecordBatch` directly to Rust via PyO3.
 2. The `WriteOrchestrator` consumes the memory pointer.
-3. **Audit Binding**: The `user_context` identity is bound into the audit logs and KMS request for the Data Encryption Key (DEK). This enforces an immutable audit trail of the encrypting identity without requiring cryptographic JWT validation (which is reserved for reads).
+3. **Audit Binding & Identity Verification**: Every write accepts a verified `UserContext` resolved via the shared runtime (`holonomy-core::runtime::resolve_caller_context`) across `declared`, `signed_token` (enforcing Ed25519 signature, expiration, `allowed_purposes`, and policy `max_credential_ttl_secs`), `aws_iam`, `gcp_iam`, `oidc`, and guarded `mock` (refusing non-localhost targets via `guard_mock_target`). Both `user_ctx.identity()` and `user_ctx.trust_level` are recorded on every `WRITE` audit record.
 4. **Target Resolution**: The `target` URI (e.g., `https://<account>.r2.cloudflarestorage.com/bucket/dataset.parquet`) allows dynamic multipart uploader routing without mutating environment variables.
 5. The dataset is chunked and processed securely.
 6. **Concurrent Multipart Uploads**: Encrypted chunks are flushed directly to the target location via the `S3MultipartUploader`. Rather than sequentially awaiting each multi-megabyte chunk to reach S3/R2 over the network, `S3MultipartUploader` uses `tokio::spawn` to orchestrate massive parallel ingestion asynchronously, dramatically reducing network IO bottlenecks for large datasets.
@@ -67,16 +67,11 @@ with holonomy.Writer("s3://my-bucket/huge_dataset.parquet", purpose="etl_job") a
 ### Identity Resolution & Auditability
 Data ingestion writes are authorized by your KMS credentials (e.g., AWS IAM, `GOOGLE_APPLICATION_CREDENTIALS`, or Vault token), while the Python SDK records an immutable writer identity for audit logs and KMS encryption context based on the active `[auth] provider`:
 
-- **`aws_iam` / `gcp_iam` modes:** Automatically resolves and records your verified AWS STS caller ARN or verified GCP email address—ignoring local OIDC token files and emitting zero OIDC override warnings.
-- **`mock` mode:** Uses the literal `user_context` string passed by the caller (or `"mock-user"` when omitted).
-- **`oidc` *(default)* mode:** Resolves `user_context` from the active JWT / token cascade without leaking raw Bearer strings:
-  1. **Explicit Identity overrides Active ID Token**: If a developer explicitly provides a `user_context` (e.g., `"nightly-etl-pipeline"`) but their environment contains an active human ID token (with a `sub` claim), the explicit string is overridden by the human's `sub` claim to prevent accountability obfuscation, and a warning is logged.
-  2. **Explicit Identity with Active Access Token**: If a developer provides an explicit context but their environment contains a machine Access Token (no `sub` claim), their explicit context string is respected and logged.
-  3. **Implicit ID Token**: If no context is provided, the SDK reads the environment's credential cascade, extracts the JWT payload, and if a `sub` claim exists, logs it securely.
-  4. **Implicit Access Token (M2M)**: If no context is provided and the environment token lacks a `sub` claim (typical for M2M workloads), the SDK extracts the `client_id` or `azp` claim to identify the service account, emitting a warning that a machine token was used.
-  5. **No Identity Provided**: If no context is provided and no tokens exist in the environment, the SDK safely falls back to recording `"undefined"` in the audit logs.
-
-*Note: In `oidc` mode, if an explicit `user_context` is provided that structurally resembles a JWT, the SDK automatically extracts its claims rather than logging the raw token string, preventing credential leakage in audit logs.*
+- **`declared` mode:** Resolves explicit role/context or local env/`.git/config` fallback (no `git` subprocess) and records `trust_level = declared`.
+- **`signed_token` mode:** Verifies compact EdDSA passport JWTs (`holonomy-passport+jwt`) offline against `[auth] public_key` (distinct from `[policy] public_key`), enforcing `allowed_purposes` and policy `max_credential_ttl_secs` identically on writes and reads, recording `trust_level = offline_signed`.
+- **`aws_iam` / `gcp_iam` modes:** Automatically resolves and records your verified AWS STS caller ARN or verified GCP email address—ignoring local OIDC token files and emitting zero OIDC override warnings (`trust_level = cloud_iam`).
+- **`mock` mode:** Uses the literal `user_context` string passed by the caller (or `"mock-user"` when omitted), emits a stderr warning, rejects non-localhost targets via `guard_mock_target`, and records `trust_level = mock`.
+- **`oidc` *(default)* mode:** Forwards the active JWT string (from explicit `user_context` or the credential cascade) unmodified to Rust `resolve_caller_context`, which cryptographically verifies the signature against JWKS and validates `iss`, `aud`, and `exp` on write just as on read, recording `sub` / `client_id` and `trust_level = verified_idp` in the audit event. Never pass a bare non-JWT string as `user_context` in `oidc` mode.
 
 ## Edge Quality Linters & Validations
 Before encryption begins, the `WriteOrchestrator` invokes the `Validator`. This is the "upstream quarantine block."
@@ -84,9 +79,9 @@ Before encryption begins, the `WriteOrchestrator` invokes the `Validator`. This 
 ### Hierarchical Data Contract Resolution
 To prevent rigid lockouts while enforcing governance, `write()` resolves the schema contract hierarchically:
 
-1. **Remote Schema Registry (`S3SchemaRegistryProvider`)**: Attempts to fetch the canonical schema contract from the remote metadata store (`HOLONOMY_POLICY_BUCKET`) based on the `target` URI. The engine automatically Base64-encodes (URL-safe, no padding) the target URI and looks for `[base64_target].json`.
-2. **Local Fallback**: If no remote schema is registered, it checks for a `.holonomy_contract.json` file in the current working directory.
-3. **Explicit Override**: If passed via the `contract_json` method argument, it will use that string explicitly (highest local precedence in scripts).
+1. **Remote or Local Schema Registry (`S3SchemaRegistryProvider` / `LocalSchemaRegistryProvider`)**: Attempts to fetch the canonical schema contract from the configured metadata store (`HOLONOMY_POLICY_BUCKET`) based on the `target` URI. The engine automatically Base64-encodes (URL-safe, no padding) the target URI and looks for `[base64_target].json` (with SHA-256 fallback for very long local filenames).
+2. **Explicit Override (`contract_json`)**: If no canonical contract is registered, uses the `contract_json` argument passed explicitly by the caller (highest local precedence in scripts).
+3. **Local Fallback (`.holonomy_contract.json`)**: If neither a registered nor explicit contract is supplied, checks for a `.holonomy_contract.json` file in the current working directory.
 If no contract can be resolved across these three layers, the write is aborted.
 
 ### Automatically Generating Contracts
@@ -105,7 +100,9 @@ Holonomy does not encrypt the entire Parquet file as a single blob. Instead, it 
 **Why PME is Critical:**
 
 - **Column-level Granularity**: Data contracts and Policy Manifests (`EncryptionBlock`) are evaluated dynamically to determine exactly which columns must be scrambled.
-- **Strict Cryptography**: Holonomy uses strict schema-based cryptographic directives; legacy regex fallback heuristics for encryption are forbidden, enforcing a fail-closed paradigm.
+- **Strict Cryptography**: Holonomy uses strict schema-based cryptographic directives; legacy regex fallback heuristics for encryption are forbidden, enforcing a fail-closed paradigm. Omitted or empty `encryption` blocks fail closed as `Required`.
+- **Guardrail-Only Unencrypted Writes (`kms = none` + `encryption.mode = "guardrail_only"`):** Both `write()` and streaming `Writer` / Iceberg writes skip `__footer__` and column DEK generation when the verified policy explicitly declares `encryption.mode = "guardrail_only"` with no required tags or columns (replacing the removed implicit empty-block `ExplicitSoftMigration` behavior).
+- **Per-Classification Key Routing & Holonomy v2 Metadata:** When encrypting, `WriteOrchestrator` resolves `footer_key_alias` (defaulting to `kms.key_id`), `column_keys`, and `tag_keys` (`column_keys > tag_keys`, fail-closed on conflicting tags or missing `[kms] key_aliases`), embeds `master_key_id` in Holonomy v2 metadata and `SidecarKeyEntry`, and supports write-only `age` X25519 sealing (`HLA1` inner-AAD framing). Note that Holonomy writes **plaintext signed footers (`PAR1`)**: raw readers like `pyarrow.parquet.ParquetFile` can inspect schema metadata and read unencrypted columns, while encrypted column metadata and data pages strictly require KMS unwrap.
 - **Query Optimization**: Because non-sensitive data remains plaintext, downstream tools can perform metadata pruning (like predicate pushdown) over the plaintext columns without paying the CPU cost of decrypting the sensitive ones.
 
 **Encryption Algorithm:**
@@ -118,7 +115,7 @@ To mitigate this, Holonomy implements a `WriteDekCache` that operates inside `Pm
 
 - When a write is initiated, Holonomy generates a raw cryptographically secure DEK in-memory.
 - It calls the KMS to wrap this key *once*.
-- Both the plaintext key and the wrapped key are stored in a thread-safe global `DashMap` cache keyed by `target | purpose | column`.
+- Both the plaintext key (`Zeroizing`) and the wrapped key are stored in a `moka::future::Cache` keyed by the SHA-256 of length-prefixed `(format, concrete master_key_id, dataset, purpose, column, user_ctx)` (plus `target_uri` when using guarded mock KMS so mock targets cannot collide).
 - Future continuous writes to the same target/purpose combination reuse this cached DEK seamlessly.
 
 **Recommendation for Users:** DEKs are automatically rotated (flushed from the cache) based on a default 15-minute Time-To-Live (TTL). This ensures optimal performance without sacrificing security. For most streaming architectures, the default 15-minute TTL provides the best balance of throughput and cryptographic rotation.

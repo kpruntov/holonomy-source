@@ -20,6 +20,7 @@ async fn test_high_concurrency_ingestion() {
                 let event = AuditEvent {
                     timestamp: Utc::now(),
                     user_hash: format!("user_{}", i),
+                    trust_level: Default::default(),
                     file_signature: format!("sig_{}", j),
                     accessed_columns: Some(vec!["col1".to_string()]),
                     business_purpose: "Test Purpose".to_string(),
@@ -50,6 +51,7 @@ fn test_overflow_drop_policy() {
         let event = AuditEvent {
             timestamp: Utc::now(),
             user_hash: format!("user_{}", i),
+            trust_level: Default::default(),
             file_signature: "sig".to_string(),
             accessed_columns: None,
             business_purpose: "Test Purpose".to_string(),

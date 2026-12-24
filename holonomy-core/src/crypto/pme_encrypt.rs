@@ -50,6 +50,7 @@ pub struct PmeEncryptor {
     pub wrapped_column_deks: std::collections::HashMap<String, Vec<u8>>,
     pub key_material_format: KeyMaterialFormat,
     pub master_key_id: Option<String>,
+    pub column_master_key_ids: std::collections::HashMap<String, String>,
     pub max_row_group_row_count: Option<usize>,
     pub pkmt1_utf8_wire_dek: bool,
 }
@@ -70,9 +71,27 @@ impl PmeEncryptor {
             wrapped_column_deks,
             key_material_format: KeyMaterialFormat::Holonomy,
             master_key_id: None,
+            column_master_key_ids: std::collections::HashMap::new(),
             max_row_group_row_count: Some(100),
             pkmt1_utf8_wire_dek: false,
         }
+    }
+
+    /// Sets the footer (and default column) `master_key_id` embedded in Holonomy v2 metadata.
+    pub fn with_master_key_id(mut self, master_key_id: Option<String>) -> Self {
+        self.master_key_id = master_key_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Sets per-column `master_key_id` overrides for key-alias routing.
+    pub fn with_column_master_key_ids(
+        mut self,
+        column_master_key_ids: std::collections::HashMap<String, String>,
+    ) -> Self {
+        self.column_master_key_ids = column_master_key_ids;
+        self
     }
 
     /// Configures Apache Parquet standard `PKMT1` key metadata emission for Spark/Trino interop.
@@ -100,12 +119,24 @@ impl PmeEncryptor {
         column_name: &str,
         is_footer: bool,
     ) -> Vec<u8> {
+        let effective_kid = if is_footer {
+            self.master_key_id.as_deref()
+        } else {
+            self.column_master_key_ids
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(column_name))
+                .map(|(_, v)| v.as_str())
+                .or(self.master_key_id.as_deref())
+        };
         match self.key_material_format {
-            KeyMaterialFormat::Holonomy => {
-                pkmt1::emit_holonomy_key_material(wrapped_dek, &self.dataset_name, column_name)
-            }
+            KeyMaterialFormat::Holonomy => pkmt1::emit_holonomy_key_material_with_key_id(
+                wrapped_dek,
+                &self.dataset_name,
+                column_name,
+                effective_kid,
+            ),
             KeyMaterialFormat::Pkmt1 => {
-                let master_key_id = self.master_key_id.as_deref().unwrap_or("default");
+                let master_key_id = effective_kid.unwrap_or("default");
                 pkmt1::emit_pkmt1_key_material_with_encoding(
                     wrapped_dek,
                     master_key_id,
@@ -179,6 +210,32 @@ impl PmeEncryptor {
         format: KeyMaterialFormat,
         master_key_id: Option<&str>,
     ) -> Result<CachedDek, Box<dyn std::error::Error + Send + Sync>> {
+        Self::generate_or_get_dek_for_format_with_target(
+            crypto_manager,
+            dataset_name,
+            purpose,
+            column_name,
+            user_ctx,
+            format,
+            master_key_id,
+            None,
+        )
+        .await
+    }
+
+    /// Generates or fetches a cached write DEK while passing `target_uri` strictly to guarded mock
+    /// KMS adapters (never polluting real KMS AAD payloads).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_or_get_dek_for_format_with_target(
+        crypto_manager: &Arc<CryptoManager>,
+        dataset_name: &str,
+        purpose: &str,
+        column_name: &str,
+        user_ctx: &str,
+        format: KeyMaterialFormat,
+        master_key_id: Option<&str>,
+        target_uri: Option<&str>,
+    ) -> Result<CachedDek, Box<dyn std::error::Error + Send + Sync>> {
         let normalized_kid = master_key_id.map(str::trim).filter(|s| !s.is_empty());
         if format == KeyMaterialFormat::Pkmt1 && normalized_kid.is_none() {
             return Err(Box::new(std::io::Error::new(
@@ -187,31 +244,54 @@ impl PmeEncryptor {
             )));
         }
 
-        let format_tag = match format {
-            KeyMaterialFormat::Holonomy => "holonomy",
-            KeyMaterialFormat::Pkmt1 => "pkmt1",
+        let cache_key = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update([match format {
+                KeyMaterialFormat::Holonomy => 0u8,
+                KeyMaterialFormat::Pkmt1 => 1u8,
+            }]);
+            match normalized_kid {
+                None => hasher.update([0u8]),
+                Some(kid) => {
+                    hasher.update([1u8]);
+                    hasher.update((kid.len() as u64).to_be_bytes());
+                    hasher.update(kid.as_bytes());
+                }
+            }
+            for field in [dataset_name, purpose, column_name, user_ctx] {
+                hasher.update((field.len() as u64).to_be_bytes());
+                hasher.update(field.as_bytes());
+            }
+            if crypto_manager.requires_target_uri_guard() {
+                match target_uri.map(str::trim).filter(|s| !s.is_empty()) {
+                    None => hasher.update([0u8]),
+                    Some(uri) => {
+                        hasher.update([1u8]);
+                        hasher.update((uri.len() as u64).to_be_bytes());
+                        hasher.update(uri.as_bytes());
+                    }
+                }
+            }
+            hex::encode(hasher.finalize())
         };
-        let cache_key = format!(
-            "{}|{}|{}|{}|{}|{}",
-            format_tag,
-            normalized_kid.unwrap_or(""),
-            dataset_name,
-            purpose,
-            column_name,
-            user_ctx
-        );
 
         let dek = crypto_manager
             .write_dek_cache
             .cache
             .try_get_with(cache_key, async {
-                let mut raw_key = vec![0u8; 16];
-                rand::rng().fill_bytes(&mut raw_key);
+                let mut raw_key = Zeroizing::new(vec![0u8; 16]);
+                rand::rng().fill_bytes(raw_key.as_mut_slice());
 
                 let wrapped = match format {
                     KeyMaterialFormat::Pkmt1 => {
                         crypto_manager
-                            .wrap_key_with_key_id(&raw_key, None, normalized_kid)
+                            .wrap_key_for_target(
+                                raw_key.as_slice(),
+                                None,
+                                normalized_kid,
+                                target_uri,
+                            )
                             .await
                     }
                     KeyMaterialFormat::Holonomy => {
@@ -220,14 +300,19 @@ impl PmeEncryptor {
                         aad_context.insert("dataset".to_string(), dataset_name.to_string());
                         aad_context.insert("column".to_string(), column_name.to_string());
                         crypto_manager
-                            .wrap_key_with_key_id(&raw_key, Some(&aad_context), None)
+                            .wrap_key_for_target(
+                                raw_key.as_slice(),
+                                Some(&aad_context),
+                                normalized_kid,
+                                target_uri,
+                            )
                             .await
                     }
                 }
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
                 Ok::<CachedDek, Box<dyn std::error::Error + Send + Sync>>(CachedDek {
-                    plaintext: Zeroizing::new(raw_key),
+                    plaintext: raw_key,
                     wrapped,
                 })
             })

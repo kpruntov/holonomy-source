@@ -16,17 +16,21 @@ This technique is known as **Crypto-Shredding**.
 1. **Partition-Level Encryption:** When your ETL pipeline writes the Parquet files to S3, it partitions them by time (e.g., monthly). Crucially, Holonomy encrypts the sensitive columns (like `email`) for that specific partition using a KEK unique to that month. The non-sensitive columns (like `transaction_amount`) are left unencrypted.
 2. **The Expiration:** When the retention period for that month expires, you do not touch the Parquet files in S3. Instead, you log into your AWS KMS or GCP KMS and **permanently delete the KEK for that month**.
 
-### The Execution
-The moment the KMS key is destroyed, the PII columns for that specific partition instantly turn into an irreversible mash of encrypted bytes. 
+### Reading Unencrypted Columns After Crypto-Shredding
+Once the KMS key wrapping an encrypted column is permanently destroyed, reading that encrypted column fails closed with a KMS decryption error. Project **only** the unencrypted columns via `holonomy.scan(...)` so Holonomy never attempts to unwrap the destroyed key:
 
 ```python
 import holonomy
+import polars as pl
 
-# The Parquet file in S3 STILL physically contains the encrypted bytes.
-# However, because the KMS key was destroyed, Holonomy cannot unwrap the DEK.
-# The sensitive PII is mathematically unrecoverable and skipped.
-# The analyst seamlessly receives the historical data, fully anonymized.
-table = holonomy.read("s3://data-lake/year=2024/month=01/")
+# Project only non-encrypted columns (e.g., id, transaction_amount).
+# Requesting the shredded 'email' column fails closed because the KEK is destroyed.
+stream = holonomy.scan(
+    "s3://data-lake/year=2024/month=01/part-0.parquet",
+    columns_to_read=["id", "transaction_amount"],
+    purpose="historical-trends",
+)
+df = pl.from_arrow(stream)
 ```
 
 ## Business Impact
@@ -38,4 +42,4 @@ table = holonomy.read("s3://data-lake/year=2024/month=01/")
 ### 💡 Infrastructure & Pipeline Tips for Crypto-Shredding
 - **Advanced Partitioning Strategies:** While partitioning purely by time (e.g., `s3://bucket/year=X/month=Y/`) perfectly solves bulk retention purges, you can also adopt hybrid strategies. For B2B platforms with a manageable amount of huge enterprise customers, partitioning strictly by customer (`s3://bucket/customer_id=X/`) allows you to instantly honor a specific customer's "Right to be Forgotten" simply by deleting their unique KMS key. For high-volume environments, you can combine both (`s3://bucket/customer_id=X/month=Y/`) to handle both global time-based retention and targeted customer offboarding simultaneously.
 - **KMS Key Organization:** Use Key Aliases (e.g., `alias/retention-2024-01`) to logically separate keys. 
-- **IAM Least Privilege:** The ETL pipeline writing the data needs `kms:Encrypt` permissions. However, the automated chron job responsible for deleting the keys must be strictly isolated. Grant `kms:ScheduleKeyDeletion` only to a highly restricted, audited CI/CD service account, never to human operators.
+- **IAM Least Privilege:** The ETL pipeline writing the data needs `kms:Encrypt` permissions. However, the automated cron job responsible for deleting the keys must be strictly isolated. Grant `kms:ScheduleKeyDeletion` only to a highly restricted, audited CI/CD service account, never to human operators.

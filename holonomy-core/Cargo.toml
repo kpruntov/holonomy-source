@@ -2,7 +2,7 @@
 # @trace TASK-091
 [package]
 name = "holonomy-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Core Parquet Modular Encryption, policy governance, and cloud IAM/OIDC engine for Holonomy"
 license-file = "../LICENSE"
@@ -54,6 +54,7 @@ dirs = "7.0.0"
 rustls-webpki = "0.103.15"
 roaring = "0.11"
 crc32fast = "1"
+age = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 mockito = "1.7.0"
@@ -73,6 +74,10 @@ path = "tests/crypto/test_dek_cache.rs"
 [[test]]
 name = "test_jwt"
 path = "tests/auth/test_jwt.rs"
+
+[[test]]
+name = "test_offline_token"
+path = "tests/auth/test_offline_token.rs"
 
 [[test]]
 name = "test_cloud_iam"

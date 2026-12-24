@@ -78,6 +78,8 @@ pub struct ScanOrchestrator {
 
     _governance_manager: Arc<GovernanceManager>,
 
+    storage_endpoint: Option<String>,
+
 }
 
 
@@ -166,8 +168,89 @@ impl ScanOrchestrator {
 
             _governance_manager,
 
+            storage_endpoint: None,
+
         }
 
+    }
+
+    /// Configures the storage endpoint used for mock-target containment checks.
+    pub fn with_storage_endpoint(mut self, endpoint: Option<String>) -> Self {
+        self.storage_endpoint = endpoint;
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enforce_scan_caller_predicates(
+        predicates: &[crate::ingestion::s3_client::Predicate],
+        metadata: &parquet::file::metadata::ParquetMetaData,
+        contract_tags_by_col: &std::collections::HashMap<String, Vec<String>>,
+        user_ctx: &crate::auth::jwt_validator::UserContext,
+        merged_policy: &crate::policy::manifest::PolicyManifest,
+        assumed_role: Option<&str>,
+        valid_purpose: &str,
+        is_guardrail_only: bool,
+    ) -> Result<(), String> {
+        if predicates.is_empty() {
+            return Ok(());
+        }
+        let kv_meta = metadata.file_metadata().key_value_metadata();
+        for pred in predicates {
+            let col_name = pred.column();
+            let mut tags = contract_tags_by_col
+                .get(col_name)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(kvs) = kv_meta {
+                let tag_key = format!("holonomy.tags.{}", col_name);
+                for kv in kvs {
+                    if kv.key == tag_key
+                        && let Some(val) = &kv.value
+                    {
+                        for tag in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                                tags.push(tag.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let is_phys_enc =
+                crate::manager::is_parquet_column_physically_encrypted(metadata, col_name);
+            let is_policy_enc =
+                crate::manager::policy_manager::PolicyManager::is_column_policy_encrypted(
+                    merged_policy,
+                    col_name,
+                    &tags,
+                );
+            crate::manager::governance_manager::GovernanceManager::ensure_column_filter_allowed(
+                user_ctx,
+                merged_policy,
+                col_name,
+                assumed_role,
+                Some(valid_purpose),
+                is_phys_enc || is_policy_enc,
+                &tags,
+            )
+            .map_err(|e| e.to_string())?;
+            if is_guardrail_only
+                && crate::manager::governance_manager::GovernanceManager::is_column_masked_non_plaintext(
+                    user_ctx,
+                    merged_policy,
+                    col_name,
+                    assumed_role,
+                    Some(valid_purpose),
+                    &tags,
+                )
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!(
+                    "Access Denied: Caller filter on masked column '{}' is forbidden without PLAINTEXT access",
+                    col_name
+                ));
+            }
+        }
+        Ok(())
     }
 
 
@@ -261,42 +344,70 @@ impl ScanOrchestrator {
             }
         }
 
+        crate::manager::governance_manager::GovernanceManager::check_credential_constraints(
+            user_ctx,
+            &merged_policy,
+            Some(valid_purpose),
+        )
+        .map_err(|e| e.to_string())?;
+        for t in &targets {
+            crate::manager::enforce_mock_read_guard(
+                &self._crypto_manager,
+                user_ctx,
+                t,
+                self.storage_endpoint.as_deref(),
+            )?;
+        }
+        let is_guardrail_only =
+            crate::manager::policy_manager::PolicyManager::is_guardrail_only(&merged_policy);
+        let is_none_kms = self._crypto_manager.is_none_kms();
+        if is_none_kms && !is_guardrail_only {
+            return Err(
+                "KMS is disabled (kms.provider = 'none'); scanning requires an explicit encryption.mode = 'guardrail_only' policy with no required encrypted columns."
+                    .to_string(),
+            );
+        }
+        if is_guardrail_only {
+            crate::manager::governance_manager::GovernanceManager::resolve_active_role(
+                user_ctx,
+                &merged_policy,
+                assumed_role,
+                Some(valid_purpose),
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
 
-        // 0. Fetch and apply DEK sidecar cache warming (LF-057)
 
-
-
-        let partition_root = if let Some(idx) = first_target.rfind('/') {
-
-            &first_target[..idx]
-
-        } else {
-
-            first_target
-
-        };
-
-
-
-        let sidecar_target = format!("{}/_holonomy_keys.json", partition_root);
-
-
-
-        if let Ok(bytes) = self._s3_client.fetch_entire_file(&sidecar_target).await
-
-            && let Ok(keys) =
-
-                serde_json::from_slice::<Vec<crate::manager::sidecar::SidecarKeyEntry>>(&bytes)
-
-        {
-
-            self._crypto_manager
-
-                .warm_dek_cache(keys, Some(&user_hash), None)
-
-                .await;
-
+        // 0. Fetch and apply DEK sidecar cache warming across every unique partition root (LF-057)
+        let mut warmed_partitions = std::collections::HashSet::new();
+        for t in &targets {
+            let p_root = if let Some(idx) = t.rfind('/') {
+                &t[..idx]
+            } else {
+                t.as_str()
+            };
+            if !warmed_partitions.insert(p_root.to_string()) {
+                continue;
+            }
+            let sidecar_target = format!("{}/_holonomy_keys.json", p_root.trim_end_matches('/'));
+            if let Ok(bytes) = self._s3_client.fetch_entire_file(&sidecar_target).await {
+                let keys_opt =
+                    serde_json::from_slice::<crate::manager::sidecar::SidecarMetadata>(&bytes)
+                        .map(|m| m.keys)
+                        .ok()
+                        .or_else(|| {
+                            serde_json::from_slice::<Vec<crate::manager::sidecar::SidecarKeyEntry>>(
+                                &bytes,
+                            )
+                            .ok()
+                        });
+                if let Some(keys) = keys_opt {
+                    self._crypto_manager
+                        .warm_dek_cache(keys, Some(&user_hash), None)
+                        .await;
+                }
+            }
         }
 
 
@@ -305,31 +416,26 @@ impl ScanOrchestrator {
 
 
 
-        let decryption_props = self
-
-            ._crypto_manager
-
-            .get_decryption_properties(None, Some(user_hash.to_string()))
-
-            .map_err(|e| e.to_string())?;
-
-
+        let decryption_props = if is_none_kms {
+            None
+        } else {
+            Some(
+                self._crypto_manager
+                    .get_decryption_properties(None, Some(user_hash.to_string()))
+                    .map_err(|e| e.to_string())?,
+            )
+        };
 
         let async_reader = crate::ingestion::s3_client::S3AsyncFileReader::new(
-
             self._s3_client.clone(),
-
             first_target.to_string(),
-
-            Some(decryption_props.clone()),
-
+            decryption_props.clone(),
         );
 
-
-
-        let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
-
-            .with_file_decryption_properties(decryption_props.clone());
+        let mut options = parquet::arrow::arrow_reader::ArrowReaderOptions::new();
+        if let Some(ref props) = decryption_props {
+            options = options.with_file_decryption_properties(props.clone());
+        }
 
 
 
@@ -350,6 +456,12 @@ impl ScanOrchestrator {
 
 
         let metadata = builder.metadata().clone();
+        if is_none_kms && crate::manager::parquet_file_has_any_encryption(&metadata) {
+            return Err(
+                "KMS is disabled (kms.provider = 'none') and cannot scan an encrypted Parquet file."
+                    .to_string(),
+            );
+        }
 
 
 
@@ -373,125 +485,113 @@ impl ScanOrchestrator {
 
 
 
-        // Resolve target unified schema
-
-
-
+        // Resolve target unified schema and optional contract tags
+        let mut contract_tags_by_col: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         let unified_schema = if let Some(ts) = target_schema {
-
+            if let Some(json) = contract_json {
+                let validator =
+                    crate::linter::validator::Validator::from_json(json).map_err(|e| e.to_string())?;
+                for col in validator.contract.columns {
+                    if let Some(tags) = col.tags {
+                        contract_tags_by_col.insert(col.name, tags);
+                    }
+                }
+            }
             Some(ts)
-
         } else if let Some(json) = contract_json {
-
             let validator =
-
                 crate::linter::validator::Validator::from_json(json).map_err(|e| e.to_string())?;
-
-
-
+            for col in &validator.contract.columns {
+                if let Some(ref tags) = col.tags {
+                    contract_tags_by_col.insert(col.name.clone(), tags.clone());
+                }
+            }
             Some(Arc::new(
-
                 validator.to_arrow_schema().map_err(|e| e.to_string())?,
-
             ))
-
         } else {
-
             None
-
         };
 
 
 
         let mut policy_predicates = Vec::new();
-
-
-
         let mut hidden_cols = Vec::new();
+        let mut sampling_cap: Option<u64> = None;
 
-
-
-        if let Ok(active_role) =
-
+        let role_resolution =
             crate::manager::governance_manager::GovernanceManager::resolve_active_role(
-
                 user_ctx,
-
                 &merged_policy,
-
                 assumed_role,
-
                 Some(valid_purpose),
-
-            )
-
+            );
+        let active_role_opt = match role_resolution {
+            Ok(active_role) => Some(active_role),
+            Err(err) => {
+                if is_guardrail_only
+                    || user_ctx
+                        .principals
+                        .iter()
+                        .any(|p| merged_policy.principals.contains_key(p))
+                {
+                    return Err(err.to_string());
+                }
+                None
+            }
+        };
+        if let Some(active_role) = active_role_opt
             && let Some(role_policy) = merged_policy.principals.get(active_role)
-
         {
+            sampling_cap = role_policy.sampling_cap;
 
             for filter_str in &role_policy.global_row_filters {
-
-                if let Some(pred) = crate::ingestion::s3_client::Predicate::parse_filter(filter_str)
-
-                {
-
-                    let col = pred.column().to_string();
-
-
-
-                    if !all_columns.contains(&col) {
-
-                        return Err(format!(
-
-                            "Access Denied: Global row filter references missing column '{}'",
-
-                            col
-
-                        ));
-
-                    }
-
-
-
-                    policy_predicates.push(pred);
-
-
-
-                    hidden_cols.push(col);
-
+                let pred = crate::ingestion::s3_client::Predicate::parse_filter(filter_str)
+                    .ok_or_else(|| {
+                        format!("Access Denied: Unparseable global row filter '{}'", filter_str)
+                    })?;
+                let col = pred.column().to_string();
+                if !all_columns.contains(&col) {
+                    return Err(format!(
+                        "Access Denied: Global row filter references missing column '{}'",
+                        col
+                    ));
                 }
-
+                policy_predicates.push(pred);
+                if !hidden_cols.contains(&col) {
+                    hidden_cols.push(col);
+                }
             }
-
-
 
             for filter_str in &role_policy.selective_row_filters {
-
-                if let Some(pred) = crate::ingestion::s3_client::Predicate::parse_filter(filter_str)
-
-                {
-
-                    let col = pred.column().to_string();
-
-
-
-                    if all_columns.contains(&col) {
-
-                        policy_predicates.push(pred);
-
-
-
+                let pred = crate::ingestion::s3_client::Predicate::parse_filter(filter_str)
+                    .ok_or_else(|| {
+                        format!(
+                            "Access Denied: Unparseable selective row filter '{}'",
+                            filter_str
+                        )
+                    })?;
+                let col = pred.column().to_string();
+                if all_columns.contains(&col) {
+                    policy_predicates.push(pred);
+                    if !hidden_cols.contains(&col) {
                         hidden_cols.push(col);
-
                     }
-
                 }
-
             }
-
         }
 
-
+        Self::enforce_scan_caller_predicates(
+            predicates,
+            &metadata,
+            &contract_tags_by_col,
+            user_ctx,
+            &merged_policy,
+            assumed_role,
+            valid_purpose,
+            is_guardrail_only,
+        )?;
 
         let mut combined_predicates = predicates.to_vec();
 
@@ -514,6 +614,27 @@ impl ScanOrchestrator {
             all_columns.clone()
 
         };
+
+        if active_role_opt.is_none() && !is_guardrail_only {
+            let empty_tags = Vec::new();
+            let any_policy_enc = requested_cols.iter().any(|col_name| {
+                let tags = contract_tags_by_col.get(col_name).unwrap_or(&empty_tags);
+                crate::manager::policy_manager::PolicyManager::is_column_policy_encrypted(
+                    &merged_policy,
+                    col_name,
+                    tags,
+                )
+            });
+            if any_policy_enc {
+                crate::manager::governance_manager::GovernanceManager::resolve_active_role(
+                    user_ctx,
+                    &merged_policy,
+                    assumed_role,
+                    Some(valid_purpose),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
 
 
 
@@ -713,6 +834,8 @@ impl ScanOrchestrator {
 
             user_hash: user_hash.to_string(),
 
+            trust_level: user_ctx.trust_level,
+
             file_signature,
 
             accessed_columns: Some(projected_cols.clone()),
@@ -737,8 +860,12 @@ impl ScanOrchestrator {
 
 
         let mut first_builder = Some(builder);
-
-
+        let caller_predicates_for_loop = predicates.to_vec();
+        let contract_tags_for_loop = contract_tags_by_col.clone();
+        let user_ctx_for_loop = user_ctx.clone();
+        let merged_policy_for_loop = merged_policy.clone();
+        let assumed_role_for_loop = assumed_role.map(str::to_string);
+        let valid_purpose_for_loop = valid_purpose.to_string();
 
         tokio::spawn(async move {
 
@@ -779,6 +906,12 @@ impl ScanOrchestrator {
 
 
                     let builder_opt = first_builder.take();
+                    let caller_predicates_task = caller_predicates_for_loop.clone();
+                    let contract_tags_task = contract_tags_for_loop.clone();
+                    let user_ctx_task = user_ctx_for_loop.clone();
+                    let merged_policy_task = merged_policy_for_loop.clone();
+                    let assumed_role_task = assumed_role_for_loop.clone();
+                    let valid_purpose_task = valid_purpose_for_loop.clone();
 
 
 
@@ -814,19 +947,14 @@ impl ScanOrchestrator {
 
 
 
-                                    Some(decryption_props.clone()),
-
-
-
+                                    decryption_props.clone(),
                                 );
 
-
-
-                                let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
-
-
-
-                                    .with_file_decryption_properties(decryption_props);
+                                let mut options =
+                                    parquet::arrow::arrow_reader::ArrowReaderOptions::new();
+                                if let Some(props) = decryption_props {
+                                    options = options.with_file_decryption_properties(props);
+                                }
 
 
 
@@ -875,6 +1003,25 @@ impl ScanOrchestrator {
 
 
                         let metadata = builder.metadata().clone();
+                        if is_none_kms && crate::manager::parquet_file_has_any_encryption(&metadata) {
+                            return Err(arrow::error::ArrowError::ExternalError(
+                                "KMS is disabled (kms.provider = 'none') and cannot scan an encrypted Parquet file."
+                                    .into(),
+                            ));
+                        }
+
+                        if let Err(e) = Self::enforce_scan_caller_predicates(
+                            &caller_predicates_task,
+                            &metadata,
+                            &contract_tags_task,
+                            &user_ctx_task,
+                            &merged_policy_task,
+                            assumed_role_task.as_deref(),
+                            &valid_purpose_task,
+                            is_guardrail_only,
+                        ) {
+                            return Err(arrow::error::ArrowError::ExternalError(e.into()));
+                        }
 
 
 
@@ -954,30 +1101,16 @@ impl ScanOrchestrator {
 
 
 
-                        let file_schema = builder.schema().clone();
-
-
-
                         let mut projected_indices = Vec::new();
-
-
-
                         for col_name in &projected_cols {
-
-
-
-                            if let Some(idx) = file_schema.fields().iter().position(|f| f.name() == col_name) {
-
-
-
-                                projected_indices.push(idx);
-
-
-
+                            for idx in crate::manager::parquet_leaf_indices_for_column(
+                                builder.parquet_schema(),
+                                col_name,
+                            ) {
+                                if !projected_indices.contains(&idx) {
+                                    projected_indices.push(idx);
+                                }
                             }
-
-
-
                         }
 
 
@@ -1030,19 +1163,10 @@ impl ScanOrchestrator {
 
 
 
-                            let mut is_encrypted = false;
-
-
-
-                            if let Some(idx) = file_schema.fields().iter().position(|f| f.name() == col_name) {
-
-
-
-                                is_encrypted = metadata.row_groups().first().is_some_and(|rg| rg.column(idx).crypto_metadata().is_some());
-
-
-
-                            }
+                            let is_encrypted =
+                                crate::manager::is_parquet_column_physically_encrypted(
+                                    &metadata, col_name,
+                                );
 
 
 
@@ -1054,7 +1178,10 @@ impl ScanOrchestrator {
 
 
 
-                            let mut tags = Vec::new();
+                            let mut tags = contract_tags_task
+                                .get(col_name)
+                                .cloned()
+                                .unwrap_or_default();
 
 
 
@@ -1074,7 +1201,11 @@ impl ScanOrchestrator {
 
 
 
-                                        tags = val.split(',').map(|s| s.trim().to_string()).collect();
+                                        for tag in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                            if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                                                tags.push(tag.to_string());
+                                            }
+                                        }
 
 
 
@@ -1138,13 +1269,25 @@ impl ScanOrchestrator {
 
 
 
+            let mut emitted_rows: u64 = 0;
+
             while let Some(result) = stream_rx.recv().await {
+                if let Some(cap) = sampling_cap
+                    && emitted_rows >= cap
+                {
+                    break;
+                }
 
                 match result {
 
                     Ok((mut stream, physical_encryption_map, column_tags_map)) => {
 
                         while let Some(result) = stream.next().await {
+                            if let Some(cap) = sampling_cap
+                                && emitted_rows >= cap
+                            {
+                                break;
+                            }
 
                             match result {
 
@@ -1640,7 +1783,17 @@ impl ScanOrchestrator {
 
                                     match RecordBatch::try_new(schema_to_use, final_arrays) {
 
-                                        Ok(batch) => {
+                                        Ok(mut batch) => {
+                                            if let Some(cap) = sampling_cap {
+                                                let remaining = cap.saturating_sub(emitted_rows) as usize;
+                                                if remaining == 0 {
+                                                    break;
+                                                }
+                                                if batch.num_rows() > remaining {
+                                                    batch = batch.slice(0, remaining);
+                                                }
+                                            }
+                                            emitted_rows += batch.num_rows() as u64;
 
                                             if tx.send(Ok(batch)).await.is_err() {
 
@@ -1746,10 +1899,49 @@ impl ScanOrchestrator {
             self._s3_client.clone()
         };
 
-        let (merged_policy, _encryption_mode) = self
+        let mock_endpoint = plan
+            .vended_credentials
+            .as_ref()
+            .map(|v| v.endpoint.as_deref())
+            .unwrap_or(self.storage_endpoint.as_deref());
+        crate::manager::enforce_mock_read_guard(
+            &self._crypto_manager,
+            user_ctx,
+            &plan.table_location,
+            mock_endpoint,
+        )?;
+        for task in &plan.tasks {
+            crate::manager::enforce_mock_read_guard(
+                &self._crypto_manager,
+                user_ctx,
+                &task.data_file_path,
+                mock_endpoint,
+            )?;
+            for df in &task.delete_files {
+                crate::manager::enforce_mock_read_guard(
+                    &self._crypto_manager,
+                    user_ctx,
+                    &df.path,
+                    mock_endpoint,
+                )?;
+            }
+        }
+
+        let (merged_policy, encryption_mode) = self
             ._policy_manager
             .resolve_table_scoped_policy(&plan.table_location, Some(&plan.table_identifier))
             .map_err(|e| e.to_string())?;
+
+        let is_none_kms = self._crypto_manager.is_none_kms();
+        if is_none_kms
+            && encryption_mode
+                != crate::manager::policy_manager::TableEncryptionMode::GuardrailOnly
+        {
+            return Err(
+                "KMS is disabled (kms.provider = 'none'); scanning Iceberg table requires explicit encryption.mode = 'guardrail_only'."
+                    .to_string(),
+            );
+        }
 
         let resolved_contract_json = if let Some(canonical) = self
             ._governance_manager
@@ -1877,6 +2069,23 @@ impl ScanOrchestrator {
                 tags,
             )
             .map_err(|e| e.to_string())?;
+            if encryption_mode
+                == crate::manager::policy_manager::TableEncryptionMode::GuardrailOnly
+                && GovernanceManager::is_column_masked_non_plaintext(
+                    user_ctx,
+                    &merged_policy,
+                    col,
+                    assumed_role,
+                    Some(&valid_purpose),
+                    tags,
+                )
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!(
+                    "Access Denied: Caller filter on masked column '{}' is forbidden without PLAINTEXT access",
+                    col
+                ));
+            }
         }
 
         let requested_cols: Vec<String> = if let Some(ref cols) = plan.projected_columns {
@@ -1911,10 +2120,15 @@ impl ScanOrchestrator {
             plan.table_schema.metadata().clone(),
         ));
 
-        let decryption_props = self
-            ._crypto_manager
-            .get_decryption_properties(None, Some(user_hash.to_string()))
-            .map_err(|e| e.to_string())?;
+        let decryption_props = if is_none_kms {
+            None
+        } else {
+            Some(
+                self._crypto_manager
+                    .get_decryption_properties(None, Some(user_hash.to_string()))
+                    .map_err(|e| e.to_string())?,
+            )
+        };
 
         let combined_predicates = {
             let mut combined = plan.predicates.clone();
@@ -1926,6 +2140,7 @@ impl ScanOrchestrator {
         let event = AuditEvent {
             timestamp: Utc::now(),
             user_hash: user_hash.clone(),
+            trust_level: user_ctx.trust_level,
             file_signature: format!("iceberg://{} ({})", plan.table_identifier, plan.table_location),
             accessed_columns: Some(requested_cols.clone()),
             business_purpose: valid_purpose.clone(),
@@ -1942,6 +2157,9 @@ impl ScanOrchestrator {
         let output_schema_clone = output_schema.clone();
         let table_schema = plan.table_schema.clone();
         let tasks = plan.tasks;
+        let preflight_caller_cols_clone = preflight_caller_cols.clone();
+        let is_guardrail_only_table = encryption_mode
+            == crate::manager::policy_manager::TableEncryptionMode::GuardrailOnly;
 
         tokio::spawn(async move {
             let mut emitted_rows: u64 = 0;
@@ -1956,10 +2174,12 @@ impl ScanOrchestrator {
                 let mut meta_reader = S3AsyncFileReader::new(
                     storage.clone(),
                     task.data_file_path.clone(),
-                    Some(decryption_props.clone()),
+                    decryption_props.clone(),
                 );
-                let options = ArrowReaderOptions::new()
-                    .with_file_decryption_properties(decryption_props.clone());
+                let mut options = ArrowReaderOptions::new();
+                if let Some(ref props) = decryption_props {
+                    options = options.with_file_decryption_properties(props.clone());
+                }
 
                 let reader_metadata =
                     match ArrowReaderMetadata::load_async(&mut meta_reader, options).await {
@@ -1971,6 +2191,22 @@ impl ScanOrchestrator {
                     };
 
                 let parquet_meta = reader_metadata.metadata().clone();
+                if is_none_kms {
+                    let file_is_encrypted = parquet_meta.row_groups().iter().any(|rg| {
+                        rg.columns()
+                            .iter()
+                            .any(|col| col.crypto_metadata().is_some())
+                    });
+                    if file_is_encrypted {
+                        let _ = tx
+                            .send(Err(ArrowError::ExternalError(
+                                "KMS is disabled (kms.provider = 'none') and cannot scan an encrypted Iceberg data file."
+                                    .into(),
+                            )))
+                            .await;
+                        break 'task_loop;
+                    }
+                }
                 let file_arrow_schema = reader_metadata.schema().clone();
                 let mapping = resolve_field_id_mapping(
                     table_schema.as_ref(),
@@ -2054,6 +2290,13 @@ impl ScanOrchestrator {
                     }
                 }
 
+                let mut tag_check_cols = working_cols.clone();
+                for col in &preflight_caller_cols_clone {
+                    if !tag_check_cols.contains(col) {
+                        tag_check_cols.push(col.clone());
+                    }
+                }
+
                 let working_fields: Vec<arrow::datatypes::Field> = working_cols
                     .iter()
                     .filter_map(|col| table_schema.field_with_name(col).ok().cloned())
@@ -2066,7 +2309,7 @@ impl ScanOrchestrator {
                 let physical_encryption_map = mapping.physical_encryption_map();
                 let mut column_tags_map: std::collections::HashMap<String, Vec<String>> =
                     std::collections::HashMap::new();
-                for col_name in &working_cols {
+                for col_name in &tag_check_cols {
                     let mut tags = contract_tags_by_col
                         .get(col_name)
                         .cloned()
@@ -2096,7 +2339,7 @@ impl ScanOrchestrator {
                     let physically_present = mapping
                         .entry_by_target_name(col_name)
                         .is_some_and(|e| e.physical_column_index.is_some());
-                    if physically_present {
+                    if physically_present && working_cols.contains(col_name) {
                         let is_phys_enc =
                             physical_encryption_map.get(col_name).copied().unwrap_or(false);
                         if let Err(e) = GovernanceManager::check_plaintext_leak(
@@ -2115,10 +2358,16 @@ impl ScanOrchestrator {
                     column_tags_map.insert(col_name.clone(), tags);
                 }
 
-                // Prevent plaintext oracle attacks via caller-supplied row_filter / plan predicates
-                // on protected columns before row-group pruning or pre-masking row filtering.
+                // Prevent plaintext oracle attacks via caller-supplied row_filter, residual, or
+                // catalog-pushed caller_filter_columns against merged contract + Parquet KV tags.
+                let mut all_caller_check_cols = preflight_caller_cols_clone.clone();
                 for caller_pred in &task_caller_predicates {
-                    let col_name = caller_pred.column();
+                    let c = caller_pred.column().to_string();
+                    if !all_caller_check_cols.iter().any(|existing| existing == &c) {
+                        all_caller_check_cols.push(c);
+                    }
+                }
+                for col_name in &all_caller_check_cols {
                     let empty_tags = Vec::new();
                     let tags = column_tags_map.get(col_name).unwrap_or(&empty_tags);
                     let is_phys_enc =
@@ -2142,6 +2391,36 @@ impl ScanOrchestrator {
                             .send(Err(ArrowError::ExternalError(e.to_string().into())))
                             .await;
                         break 'task_loop;
+                    }
+                    if is_guardrail_only_table {
+                        match GovernanceManager::is_column_masked_non_plaintext(
+                            &user_ctx_clone,
+                            &merged_policy,
+                            col_name,
+                            assumed_role_clone.as_deref(),
+                            Some(&valid_purpose),
+                            tags,
+                        ) {
+                            Ok(true) => {
+                                let _ = tx
+                                    .send(Err(ArrowError::ExternalError(
+                                        format!(
+                                            "Access Denied: Caller filter on masked column '{}' is forbidden without PLAINTEXT access",
+                                            col_name
+                                        )
+                                        .into(),
+                                    )))
+                                    .await;
+                                break 'task_loop;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                let _ = tx
+                                    .send(Err(ArrowError::ExternalError(e.to_string().into())))
+                                    .await;
+                                break 'task_loop;
+                            }
+                        }
                     }
                 }
 
@@ -2217,7 +2496,7 @@ impl ScanOrchestrator {
                     let rg_reader = S3AsyncFileReader::new(
                         storage.clone(),
                         task.data_file_path.clone(),
-                        Some(decryption_props.clone()),
+                        decryption_props.clone(),
                     );
                     let mask = ProjectionMask::leaves(
                         reader_metadata.parquet_schema(),
@@ -2314,6 +2593,17 @@ impl ScanOrchestrator {
                                         break 'task_loop;
                                     }
                                 }
+                            } else {
+                                let _ = tx
+                                    .send(Err(ArrowError::ExternalError(
+                                        format!(
+                                            "Access Denied: Row filter references missing column '{}'",
+                                            pred.column()
+                                        )
+                                        .into(),
+                                    )))
+                                    .await;
+                                break 'task_loop;
                             }
                         }
 

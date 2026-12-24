@@ -1,8 +1,65 @@
 # @trace TASK-084
-from ._holonomy import read as _rust_read, write as _rust_write, init, _get_active_config, Writer as _rust_Writer
+import atexit
+from importlib.metadata import PackageNotFoundError, version as _pkg_version
+import json
+import sys
+
+from ._errors import (
+    HolonomyAccessDeniedError,
+    HolonomyAuthError,
+    HolonomyError,
+    HolonomyKmsError,
+    HolonomyPolicyError,
+    _raise_typed_runtime_error,
+)
+from ._holonomy import (
+    read as _rust_read,
+    write as _rust_write,
+    init as _rust_init,
+    flush_audit as _rust_flush_audit,
+    _debug_config_json,
+    _get_active_config,
+    Writer as _rust_Writer,
+)
 from ._holonomy import scan as _rust_scan
 from ._internal import _resolve_credentials, _resolve_write_identity, serialize_filters
 from . import iceberg
+
+try:
+    __version__ = _pkg_version("holonomy")
+except PackageNotFoundError:
+    __version__ = "0.3.0"
+
+
+def init(*args, **kwargs):
+    """Initialize Holonomy configuration overrides before the first operation."""
+    try:
+        return _rust_init(*args, **kwargs)
+    except RuntimeError as exc:
+        _raise_typed_runtime_error(exc)
+
+
+def debug_config() -> dict:
+    """Return non-secret resolved configuration values and their winning-tier sources."""
+    return json.loads(_debug_config_json())
+
+
+def flush_audit() -> int:
+    """Synchronously drains and flushes buffered audit events to local/stdout sinks."""
+    try:
+        return _rust_flush_audit()
+    except RuntimeError as exc:
+        _raise_typed_runtime_error(exc)
+
+
+def _atexit_flush_audit() -> None:
+    try:
+        _rust_flush_audit()
+    except Exception as exc:
+        print(f"holonomy: failed to flush audit events at exit: {exc}", file=sys.stderr)
+
+
+atexit.register(_atexit_flush_audit)
 
 
 def scan(target, user_context=None, columns_to_read=None, purpose=None, filters=None, contract_json=None, assumed_role=None):
@@ -28,37 +85,55 @@ def scan(target, user_context=None, columns_to_read=None, purpose=None, filters=
     -------
     pyarrow.RecordBatchReader
     """
-    if user_context is None:
-        user_context = _resolve_credentials()
-    filters_json = serialize_filters(filters) if filters is not None else None
-    return _rust_scan(target, user_context, columns_to_read, purpose, filters_json, contract_json, assumed_role)
+    try:
+        if user_context is None:
+            user_context = _resolve_credentials()
+        filters_json = serialize_filters(filters) if filters is not None else None
+        return _rust_scan(target, user_context, columns_to_read, purpose, filters_json, contract_json, assumed_role)
+    except RuntimeError as exc:
+        _raise_typed_runtime_error(exc)
 
 
 def read(target, user_context=None, columns_to_read=None, purpose=None, filters_json=None, contract_json=None, assumed_role=None):
-    if user_context is None:
-        user_context = _resolve_credentials()
-    return _rust_read(target, user_context, columns_to_read, purpose, filters_json, contract_json, assumed_role)
+    try:
+        if user_context is None:
+            user_context = _resolve_credentials()
+        return _rust_read(target, user_context, columns_to_read, purpose, filters_json, contract_json, assumed_role)
+    except RuntimeError as exc:
+        _raise_typed_runtime_error(exc)
 
 
 def write(batch, target, user_context=None, purpose=None, contract_json=None):
-    user_context = _resolve_write_identity(user_context)
-    return _rust_write(batch, target, user_context, purpose, contract_json)
+    try:
+        user_context = _resolve_write_identity(user_context)
+        return _rust_write(batch, target, user_context, purpose, contract_json)
+    except RuntimeError as exc:
+        _raise_typed_runtime_error(exc)
 
 
 class Writer:
     def __init__(self, target, user_context=None, purpose=None, contract_json=None):
-        user_context = _resolve_write_identity(user_context)
-        self._writer = _rust_Writer(target, user_context, purpose, contract_json)
+        try:
+            user_context = _resolve_write_identity(user_context)
+            self._writer = _rust_Writer(target, user_context, purpose, contract_json)
+        except RuntimeError as exc:
+            _raise_typed_runtime_error(exc)
 
     def __enter__(self):
         self._writer.__enter__()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        return self._writer.__exit__(exc_type, exc_val, exc_tb)
+        try:
+            return self._writer.__exit__(exc_type, exc_val, exc_tb)
+        except RuntimeError as exc:
+            _raise_typed_runtime_error(exc)
 
     def write_batch(self, batch):
-        return self._writer.write_batch(batch)
+        try:
+            return self._writer.write_batch(batch)
+        except RuntimeError as exc:
+            _raise_typed_runtime_error(exc)
 
 
 scan_iceberg = iceberg.scan
@@ -105,9 +180,12 @@ def write_iceberg(
 
 
 __all__ = [
+    "__version__",
     "read",
     "write",
     "init",
+    "debug_config",
+    "flush_audit",
     "scan",
     "_get_active_config",
     "Writer",
@@ -115,4 +193,9 @@ __all__ = [
     "scan_iceberg",
     "read_iceberg",
     "write_iceberg",
+    "HolonomyError",
+    "HolonomyAuthError",
+    "HolonomyAccessDeniedError",
+    "HolonomyKmsError",
+    "HolonomyPolicyError",
 ]

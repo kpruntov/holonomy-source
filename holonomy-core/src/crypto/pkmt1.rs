@@ -172,10 +172,17 @@ pub fn parse_key_material(key_metadata: &[u8]) -> Result<ParsedKeyMaterial, KeyM
                 .collect::<BTreeMap<String, String>>()
         });
 
+        let master_key_id = obj
+            .get("master_key_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         return Ok(ParsedKeyMaterial {
             format: KeyMaterialFormat::Holonomy,
             wrapped_dek_b64,
-            master_key_id: None,
+            master_key_id,
             aad,
             is_footer_key: None,
         });
@@ -196,17 +203,34 @@ pub fn emit_holonomy_key_material(
     dataset_name: &str,
     column_name: &str,
 ) -> Vec<u8> {
+    emit_holonomy_key_material_with_key_id(wrapped_dek, dataset_name, column_name, None)
+}
+
+/// Encodes Holonomy v2 native key metadata JSON (`wrapped_dek` + `aad` + optional `master_key_id`).
+pub fn emit_holonomy_key_material_with_key_id(
+    wrapped_dek: &[u8],
+    dataset_name: &str,
+    column_name: &str,
+    master_key_id: Option<&str>,
+) -> Vec<u8> {
     let b64_wrapped = base64::engine::general_purpose::STANDARD.encode(wrapped_dek);
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "wrapped_dek": b64_wrapped,
         "aad": {
             "tool": "holonomy",
             "dataset": dataset_name,
             "column": column_name
         }
-    })
-    .to_string()
-    .into_bytes()
+    });
+    if let Some(kid) = master_key_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert(
+            "master_key_id".to_string(),
+            serde_json::Value::String(kid.to_string()),
+        );
+    }
+    obj.to_string().into_bytes()
 }
 
 /// Encodes standard Apache Parquet single-wrapped `PKMT1` internal-storage key metadata JSON.

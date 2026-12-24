@@ -14,22 +14,21 @@ holonomy inspect s3://my-bucket/dataset-v1/
 holonomy inspect r2://my-cloudflare-bucket/dataset-v1/
 ```
 
-### AWS / R2 Authentication (SigV4)
-The `inspect` command uses the official `aws-sdk-s3` Rust crate, enabling full support for authenticated Range requests against private buckets.
-To authenticate, you must set standard AWS environment variables (or load them from an `.env` file):
+### S3 / R2 Listing Behavior
+When pointing `holonomy inspect` at an S3/R2 prefix, directory listing uses unsigned `reqwest` `ListObjectsV2` HTTP requests (supporting public buckets or custom endpoints) in lexicographic order, sampling up to **50 Parquet files** for schema drift comparison. Footer metadata range reads use the configured storage endpoint (`AWS_ENDPOINT_URL`) and AWS SDK credentials for private Parquet files.
 
-- `AWS_ACCESS_KEY_ID`: Your AWS or Cloudflare R2 Access Key
+- `AWS_ACCESS_KEY_ID`: Your AWS or Cloudflare R2 Access Key (for private Parquet footer reads)
 - `AWS_SECRET_ACCESS_KEY`: Your AWS or Cloudflare R2 Secret Key
-- `AWS_ENDPOINT_URL`: For R2, this MUST be set to your account's R2 endpoint (e.g., `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`)
-- `AWS_REGION`: Defaults to `auto` or `us-east-1` depending on the provider
+- `HOLONOMY_STORAGE_ENDPOINT` / `AWS_ENDPOINT_URL`: For R2 or MinIO, set to your account's S3-compatible endpoint (e.g., `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`)
+- `HOLONOMY_STORAGE_REGION` / `AWS_REGION`: Defaults to `auto` for `r2://` URIs or `us-east-1` for AWS S3
 
 ### Automatic Directory Traversal & Schema Drift Detection
-If you point `holonomy inspect` at a *directory* instead of a single file, the tool intelligently behaves as a drift detector:
+If you point `holonomy inspect` at a *directory* instead of a single file, the tool behaves as a drift detector:
 
-1. It lists the directory contents.
-2. It randomly samples up to **50 Parquet files** from the partition tree.
-3. It downloads the Parquet metadata footers for each of the 50 files.
-4. It compares the structural schema across all sampled files to ensure absolute homogeneity.
+1. It lists the directory contents (lexicographically for S3/R2 prefixes).
+2. It checks up to **50 Parquet files** from the listing.
+3. It downloads the Parquet metadata footers for each sampled file.
+4. It compares the structural schema across all sampled files to detect drift.
 
 If `part-001.parquet` contains a different column layout or type structure than `part-002.parquet`, the CLI will aggressively warn you of structural mutations (Schema Drift) before you attempt to ingest or rely on the data in a downstream pipeline.
 
@@ -43,7 +42,7 @@ holonomy inspect s3://my-bucket/dataset/ --generate-contract --output contract.j
 
 ### What happens under the hood?
 1. The CLI reads the physical and logical Arrow types from the remote metadata.
-2. It maps the physical types to their string equivalents required by the `Validator` struct (e.g., `INT32` -> `"int32"`, `BYTE_ARRAY` -> `"string"`).
+2. It maps the physical/logical types to their string equivalents required by the `Validator` struct (e.g., `INT32` -> `"int32"`, `BYTE_ARRAY` -> `"binary"`, or `"string"` when UTF-8 logical type is set).
 3. It scaffolds a valid `DataContract` JSON document (containing `name`, `version`, and the `columns` array).
 
 You can then pass this `contract.json` into the `holonomy.write()` API to guarantee your structural edge constraints perfectly match the shape of the existing data on S3.
@@ -65,6 +64,19 @@ holonomy policy --create-dummy
 ```
 *Note: The `--create-dummy` command outputs both the signed `PolicyEnvelope` and the corresponding Public Key (Hex) needed to verify it.*
 
+### Publishing a Signed Policy (`holonomy policy publish`)
+Validate a signed `PolicyEnvelope` (and its embedded `PolicyManifest`) and upload it to a local `file://` directory or S3/R2 bucket while preserving URI schemes:
+```bash
+# Publish to central bucket (policy.central_bucket / HOLONOMY_POLICY_BUCKET) as holonomy_master_policy.json
+holonomy policy publish signed_envelope.json
+
+# Publish to a specific bucket and relative key (global/domain/local)
+holonomy policy publish signed_envelope.json --bucket r2://my-policy-bucket --key domain/orders/holonomy_master_policy.json
+
+# Publish to an explicit target URI (file://, s3://, r2://, or s3a://)
+holonomy policy publish signed_envelope.json --target r2://my-policy-bucket/holonomy_master_policy.json
+```
+
 ### Verifying a Policy
 You can verify the cryptographic integrity of a generated Policy Envelope:
 ```bash
@@ -73,7 +85,7 @@ holonomy verify <path/to/policy.json> <public_key_hex> [--signature <signature_h
 If the policy file is a JSON `PolicyEnvelope` containing a `.signature` field, the `--signature` argument is entirely optional, drastically improving DX.
 
 ## Authentication (`holonomy auth`)
-Inspect your resolved identity across **all four providers** (`mock`, `aws_iam`, `gcp_iam`, and `oidc`), or authenticate interactively and fetch tokens in `oidc` mode:
+Inspect your resolved identity across **all six providers** (`mock`, `declared`, `signed_token`, `aws_iam`, `gcp_iam`, and `oidc`), issue offline EdDSA passport credentials, or authenticate interactively and fetch tokens in `oidc` mode:
 
 ### Checking Your Active Identity (`holonomy auth status`)
 Run `holonomy auth status` after configuring or switching `[auth] provider` / `HOLONOMY_IDENTITY_PROVIDER`:
@@ -81,10 +93,26 @@ Run `holonomy auth status` after configuring or switching `[auth] provider` / `H
 holonomy auth status
 ```
 
-- **`aws_iam` mode:** Invokes AWS STS `GetCallerIdentity` live and prints your verified caller ARN, email/session, and normalized `Policy Principals` (role name, IAM role ARN, full STS ARN, session email).
-- **`gcp_iam` mode:** Validates your active GCP Application Default Credentials (`gcloud auth application-default login` or `kms.credential`/`kms.token_file_path`) against Google `tokeninfo` and prints your verified email, `sub`, and `Policy Principals`.
-- **`oidc` mode *(default)*:** Inspects your active credential source, token expiry, refresh token status, decoded claims (`sub`, `email`, `iss`, `aud`), `Policy Principals`, and live JWKS verification.
-- **`mock` mode:** Confirms that OIDC and Cloud IAM checks are bypassed for local development (`"mock-user"` / explicit `user_context`).
+- **`declared` mode:** Resolves explicit context or local env / `.git/config` email (no `git` subprocess) and reports `Trust Level : declared` (unverified, audit attribution only).
+- **`signed_token` mode:** Verifies your offline `holonomy-passport+jwt` credential (`[auth] credential_file`, `HOLONOMY_JWT`, or `~/.holonomy/credentials`) against `[auth] public_key` (distinct from `[policy] public_key`), reporting `Trust Level : offline_signed`, expiry, `Allowed Purposes`, and `Policy Principals`.
+- **`aws_iam` mode:** Invokes AWS STS `GetCallerIdentity` live and prints `Trust Level : cloud_iam`, your verified caller ARN, email/session, and normalized `Policy Principals`.
+- **`gcp_iam` mode:** Validates your active GCP Application Default Credentials against Google `tokeninfo` and prints `Trust Level : cloud_iam`, verified email, `sub`, and `Policy Principals`.
+- **`oidc` mode *(default)*:** Inspects your active credential source, token expiry, refresh token status, decoded claims (`sub`, `email`, `iss`, `aud`), `Trust Level : verified_idp`, `Policy Principals`, and live JWKS verification.
+- **`mock` mode:** Confirms `Trust Level : mock` and localhost/`file://`-only guard enforcement.
+
+### Issuing Offline Passport Credentials (`signed_token` Mode)
+Mint a compact EdDSA JWT (`alg: "EdDSA"`, `typ: "holonomy-passport+jwt"`) signed with your dedicated `[auth]` Ed25519 private key (keep separate from your `[policy]` signing key):
+```bash
+holonomy auth issue \
+  --sub alice@example.com \
+  --role analyst,reader \
+  --purpose analytics \
+  --ttl 7d \
+  --key ~/.holonomy/auth_ed25519.key \
+  --out ~/.holonomy/credentials
+```
+- **TTL bounds:** Defaults to `7d`, configurable up to `90d` (policies may enforce a stricter `max_credential_ttl_secs`).
+- **Key & output safety:** Accepts a `0600`/`0400` key file (or 64-char hex seed) and writes `--out` atomically with `0600` permissions on Unix. When `--out` is provided, the token is not echoed to stdout.
 
 ### OIDC Login, Token Renewal, and Logout (`oidc` Mode)
 *(In `aws_iam` mode use `aws sso login` or IAM roles; in `gcp_iam` mode use `gcloud auth application-default login` or ADC. The subcommands below apply to `oidc` mode using `{issuer}/.well-known/openid-configuration`:)*
@@ -108,8 +136,9 @@ holonomy auth login --flow device --no-browser
 To print a fresh OIDC access token (silently refreshing cached credentials or exchanging `client_credentials` when `HOLONOMY_CLIENT_SECRET` / `--client-secret` is supplied):
 ```bash
 holonomy auth token
-holonomy auth token --issuer https://sso.company.com/realms/data --client-id etl-job --client-secret "$SECRET"
+holonomy auth token --issuer https://sso.company.com/realms/data --client-id etl-job --client-secret "$SECRET" --save
 ```
+*(Pass `--save` to persist the fetched token into the local credentials file.)*
 
 To revoke cached OIDC access/refresh tokens via RFC 7009 and remove local credentials:
 ```bash
@@ -121,24 +150,31 @@ Before a Policy Manifest can be distributed or uploaded to the centralized Polic
 
 ```bash
 # Sign a manifest with a specific private key
-holonomy sign <path/to/manifest.json> --key <private_key_hex> --out signed_envelope.json
+holonomy sign <path/to/manifest.json> -k <private_key_hex> -o signed_envelope.json
 
-# Generate a new random keypair and sign the manifest
+# Generate a new random keypair, save the private key securely (0600, omitted from stdout), and sign
+holonomy sign <path/to/manifest.json> --key-out ~/.holonomy/policy_ed25519.key --out signed_envelope.json
+
+# Generate a new random keypair and sign the manifest (defaults to holonomy_master_policy.json)
 holonomy sign <path/to/manifest.json> --out signed_envelope.json
 ```
-If you omit the `--key` argument, the CLI will automatically generate a secure Ed25519 key pair, use it to sign the manifest, and print the new private key to the console for you to save securely.
+*(Short flags: `-k` / `--key`, `-o` / `--out`, `--key-out`.)*
+Parent directories for `--out` and `--key-out` are created automatically. When you omit `--key`, the CLI generates a secure Ed25519 key pair; prefer `--key-out <path>` so the private key is written atomically with `0600` permissions on Unix and never printed to stdout.
 
 ## Contract Management (`holonomy contract`)
 
 ### Publishing Contracts
-Push a local Data Contract JSON file to your remote schema registry bucket (`policy.central_bucket`, or override with `--bucket`):
+Push a local Data Contract JSON file to either a local `file://` registry directory or your remote S3/R2 schema registry bucket (`policy.central_bucket`, or override with `--bucket`):
 ```bash
+# Publish to a local file:// registry directory (no cloud infra required)
+holonomy contract publish file:///warehouse/sales/dataset.parquet --file local_contract.json -b file://./policies
+
+# Publish to S3/R2
 holonomy contract publish s3://data-lake/sales/dataset.parquet --file local_contract.json
-# Or override the registry bucket explicitly:
 holonomy contract publish s3://data-lake/sales/dataset.parquet -f local_contract.json -b r2://my-policy-bucket
 
 # For Apache Iceberg tables, publish by table storage location or table identifier:
 holonomy contract publish s3://warehouse/analytics/users --file users_contract.json
 holonomy contract publish analytics.users --file users_contract.json
 ```
-The CLI translates the target URI (or Iceberg table identifier) into the URL-safe Base64 key (`base64_url_safe(target_uri).json`) expected by `S3SchemaRegistryProvider`. For Iceberg tables, `write_iceberg` checks `<table_location>`, `<table_location>/`, `<table_identifier>`, and `iceberg://<table_identifier>` in that order.
+The CLI translates the target URI (or Iceberg table identifier) into the canonical URL-safe Base64 key (with SHA-256 fallback for long local paths `> 200` bytes) expected by `LocalSchemaRegistryProvider` and `S3SchemaRegistryProvider`. For Iceberg tables, `write_iceberg` checks `<table_location>`, `<table_location>/`, `<table_identifier>`, and `iceberg://<table_identifier>` in that order.

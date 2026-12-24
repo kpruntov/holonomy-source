@@ -114,7 +114,8 @@ async fn test_schema_evolution_padding() {
         crypto_manager.clone(),
         policy_manager.clone(),
         governance_manager.clone(),
-    );
+    )
+    .with_storage_endpoint(Some("http://127.0.0.1:9000".to_string()));
 
     // Provide a contract JSON with a new missing column "missing_status"
     let contract_json = r#"{
@@ -129,7 +130,7 @@ async fn test_schema_evolution_padding() {
     // Scan requesting columns that exist in parquet + the new missing column
     let mut reader_scan = orchestrator
         .scan(
-            vec!["mock://test/partition.parquet".to_string()],
+            vec!["s3://mock-bucket/test/partition.parquet".to_string()],
             Some("Business Purpose - Schema Evolution"),
             &holonomy_core::auth::jwt_validator::UserContext {
                 sub: Some("test_user".to_string()),
@@ -137,6 +138,7 @@ async fn test_schema_evolution_padding() {
                 email: None,
                 principals: vec![],
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             Some(vec!["id".to_string(), "missing_status".to_string()]),
             &[],
@@ -172,11 +174,12 @@ async fn test_schema_evolution_padding() {
         crypto_manager,
         policy_manager,
         governance_manager,
-    );
+    )
+    .with_storage_endpoint(Some("http://127.0.0.1:9000".to_string()));
 
     let read_array = read_orchestrator
         .read(
-            "mock://test/partition.parquet",
+            "s3://mock-bucket/test/partition.parquet",
             Some("Business Purpose - Schema Evolution"),
             &holonomy_core::auth::jwt_validator::UserContext {
                 sub: Some("test_user".to_string()),
@@ -184,6 +187,7 @@ async fn test_schema_evolution_padding() {
                 email: None,
                 principals: vec![],
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             "missing_status",
             Some(contract_json),

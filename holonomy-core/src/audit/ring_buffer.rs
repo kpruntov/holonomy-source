@@ -15,6 +15,8 @@ pub enum Action {
 pub struct AuditEvent {
     pub timestamp: DateTime<Utc>,
     pub user_hash: String,
+    #[serde(default)]
+    pub trust_level: crate::auth::jwt_validator::IdentityTrustLevel,
     pub file_signature: String,
     pub accessed_columns: Option<Vec<String>>,
     pub business_purpose: String,

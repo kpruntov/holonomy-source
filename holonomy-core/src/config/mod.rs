@@ -25,6 +25,19 @@ pub struct LicenseConfig {
     pub key: Option<String>,
 }
 
+/// Optional read-only fallback KMS provider configuration for migrating historical datasets.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct FallbackKmsConfig {
+    pub provider: String,
+    pub key_id: Option<String>,
+    pub key_file: Option<String>,
+    pub key_dir: Option<String>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub token_file_path: Option<String>,
+    pub credential: Option<String>,
+}
+
 /// KMS-specific configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct KmsConfig {
@@ -34,6 +47,10 @@ pub struct KmsConfig {
     pub region: Option<String>,
     pub token_file_path: Option<String>,
     pub credential: Option<String>,
+    pub key_file: Option<String>,
+    pub key_dir: Option<String>,
+    pub key_aliases: Option<std::collections::HashMap<String, String>>,
+    pub fallback_providers: Option<Vec<FallbackKmsConfig>>,
 }
 
 /// Global storage configuration for S3 backends.
@@ -50,6 +67,7 @@ pub struct PolicyConfig {
     pub cache_ttl_hours: Option<u32>,
     pub hash_salt: Option<String>,
     pub public_key: Option<String>,
+    pub allow_unsigned_local: Option<bool>,
 }
 
 /// Authentication and OIDC configuration.
@@ -64,6 +82,7 @@ pub struct AuthConfig {
     pub credential_file: Option<String>,
     pub client_secret: Option<String>,
     pub scope: Option<String>,
+    pub public_key: Option<String>,
 }
 
 /// Telemetry configuration for the audit broadcaster.
@@ -235,18 +254,10 @@ mod tests {
         // 2. Setup Programmatic Overrides
         let programmatic = Configuration {
             kms: Some(KmsConfig {
-                provider: None,
                 endpoint: Some("prog_kms_endpoint".to_string()),
-                key_id: None,
-                region: None,
-                token_file_path: None,
-                credential: None,
+                ..Default::default()
             }),
-            policy: None,
-            auth: None,
-            telemetry: None,
-            storage: None,
-            license: None,
+            ..Default::default()
         };
 
         // 3. Setup TOML file content
@@ -300,18 +311,10 @@ mod tests {
         // 1. Initial explicit programmatic override
         let config1 = Configuration {
             kms: Some(KmsConfig {
-                provider: None,
                 endpoint: Some("singleton_kms_endpoint".to_string()),
-                key_id: None,
-                region: None,
-                token_file_path: None,
-                credential: None,
+                ..Default::default()
             }),
-            policy: None,
-            auth: None,
-            telemetry: None,
-            storage: None,
-            license: None,
+            ..Default::default()
         };
 
         let _ = init_overrides(config1);
@@ -328,18 +331,10 @@ mod tests {
         // 3. Attempt a second initialization with different data
         let config2 = Configuration {
             kms: Some(KmsConfig {
-                provider: None,
                 endpoint: Some("ignored_kms_endpoint".to_string()),
-                key_id: None,
-                region: None,
-                token_file_path: None,
-                credential: None,
+                ..Default::default()
             }),
-            policy: None,
-            auth: None,
-            telemetry: None,
-            storage: None,
-            license: None,
+            ..Default::default()
         };
 
         let _ = init_overrides(config2);
@@ -347,5 +342,60 @@ mod tests {
         // 4. Verify that the singleton ignores the second initialization and returns the first value
         let resolved_2 = get_config();
         assert_eq!(resolved_2.kms.endpoint, "singleton_kms_endpoint");
+    }
+
+    #[test]
+    fn test_parse_zero_infra_toml() {
+        let toml_content = r#"
+[kms]
+provider = "keyfile"
+key_id = "local://general-v1"
+key_file = "~/.holonomy/keys/general-v1.key"
+key_dir = "~/.holonomy/keys"
+
+[kms.key_aliases]
+pii = "local://pii-v1"
+general = "local://general-v1"
+
+[[kms.fallback_providers]]
+provider = "age"
+key_id = "age://legacy-pii"
+key_file = "~/.holonomy/keys/age_identity.txt"
+
+[policy]
+central_bucket = "file://./policies"
+public_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+allow_unsigned_local = false
+
+[auth]
+provider = "signed_token"
+public_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+"#;
+
+        let config = Configuration::from_toml(toml_content).expect("Valid zero-infra TOML");
+        let kms = config.kms.unwrap();
+        assert_eq!(kms.provider.as_deref(), Some("keyfile"));
+        assert_eq!(
+            kms.key_file.as_deref(),
+            Some("~/.holonomy/keys/general-v1.key")
+        );
+        assert_eq!(kms.key_dir.as_deref(), Some("~/.holonomy/keys"));
+        assert_eq!(
+            kms.key_aliases
+                .as_ref()
+                .unwrap()
+                .get("pii")
+                .map(String::as_str),
+            Some("local://pii-v1")
+        );
+        assert_eq!(kms.fallback_providers.as_ref().unwrap().len(), 1);
+        assert_eq!(kms.fallback_providers.as_ref().unwrap()[0].provider, "age");
+
+        let policy = config.policy.unwrap();
+        assert_eq!(policy.allow_unsigned_local, Some(false));
+
+        let auth = config.auth.unwrap();
+        assert_eq!(auth.provider.as_deref(), Some("signed_token"));
+        assert!(auth.public_key.as_deref().unwrap().starts_with("bbbb"));
     }
 }

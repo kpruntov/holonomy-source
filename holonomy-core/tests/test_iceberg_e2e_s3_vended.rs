@@ -614,8 +614,13 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
         v1_schema,
     ));
 
+    let writer_ctx = holonomy_core::auth::jwt_validator::UserContext {
+        sub: Some("etl_writer".to_string()),
+        trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::VerifiedIdp,
+        ..Default::default()
+    };
     let written = write_orchestrator
-        .write_table_data_file_stream(reader, &write_req, Some("etl"), "etl_writer", None)
+        .write_table_data_file_stream(reader, &write_req, Some("etl"), &writer_ctx, None)
         .await
         .expect("Vended S3 streaming PKMT1 write must succeed");
     assert_eq!(written.record_count, 5);
@@ -786,6 +791,7 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
         email: None,
         principals: vec!["analyst".to_string()],
         extra: HashMap::new(),
+        ..Default::default()
     };
     let reader_analyst = scan_orchestrator
         .scan_iceberg_table(
@@ -833,6 +839,7 @@ async fn test_iceberg_s3_vended_e2e_write_and_mor_scan() {
         email: None,
         principals: vec!["admin".to_string()],
         extra: HashMap::new(),
+        ..Default::default()
     };
     let reader_admin = scan_orchestrator
         .scan_iceberg_table(

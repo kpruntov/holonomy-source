@@ -25,12 +25,29 @@ Each column must be explicitly defined. If an incoming DataFrame has columns not
 | Field | Type | Description |
 |---|---|---|
 | `name` | String | The exact column name. |
-| `type` | String | A logical data type identifier (e.g., `string`, `int32`, `float64`). |
+| `type` | String | A logical data type identifier validated against exact Arrow types (see **Supported Contract Types** below). |
 | `required` | Boolean | If `true`, the column must exist AND no null values are permitted in this column. |
 | `regex` | String (Optional) | A regular expression that every string in this column must match. |
 | `allowed_values` | Array of Strings (Optional) | A predefined list of categorical string values allowed for this column. |
 | `range` | Object (Optional) | Numeric boundary checks. See `RangeRule`. |
 | `tags` | Array of Strings (Optional) | Semantic tags assigned to this column (e.g., `["pii", "confidential"]`). These tags are used by the PolicyManifest to dynamically apply masking rules. |
+
+### Supported Contract Types (`expected_data_type`)
+
+| Contract `type` String | Apache Arrow `DataType` |
+|---|---|
+| `"string"`, `"utf8"` | `Utf8` |
+| `"int8"`, `"int16"`, `"int32"`, `"int64"` | `Int8`, `Int16`, `Int32`, `Int64` |
+| `"uint8"`, `"uint16"`, `"uint32"`, `"uint64"` | `UInt8`, `UInt16`, `UInt32`, `UInt64` |
+| `"float32"`, `"float64"` | `Float32`, `Float64` |
+| `"boolean"` | `Boolean` |
+| `"binary"`, `"large_binary"` | `Binary`, `LargeBinary` |
+| `"date32"`, `"date64"` | `Date32`, `Date64` |
+| `"timestamp_s"` | `Timestamp(Second, None)` |
+| `"timestamp_ms"` | `Timestamp(Millisecond, None)` |
+| `"timestamp"`, `"timestamp_us"` | `Timestamp(Microsecond, None)` |
+| `"timestamptz"`, `"timestamp_tz"` | `Timestamp(Microsecond, Some("UTC"))` |
+| `"timestamp_ns"` | `Timestamp(Nanosecond, None)` |
 
 ## The `RangeRule` Object
 
@@ -80,7 +97,7 @@ Errors include:
 
 *   `MissingColumn`: A required column was not present in the dataset.
 *   `ExtraColumn`: An undocumented column was found in the dataset.
-*   `NullViolation`: A required column contained a null value.
+*   `NullViolation`: A required column contained a null value. *(Note: in PyArrow, placing a `None` inside a field whose Arrow schema is `nullable=False` fails inside Arrow itself before Holonomy's `NullViolation` linter executes; use `nullable=True` when testing linter rejection or allowing runtime null checks.)*
 *   `RegexViolation`: A string did not match the required regex pattern.
 *   `RangeViolation`: A numeric value fell outside the allowed `min` or `max`.
 *   `EnumViolation`: A string value was not in the column's `allowed_values` list.

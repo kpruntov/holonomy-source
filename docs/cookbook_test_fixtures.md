@@ -22,19 +22,20 @@ os.environ["HOLONOMY_CREDENTIAL_FILE"] = "/var/run/secrets/local_dev_token.jwt"
 # Stream the data from the production S3 bucket.
 # The policy engine ensures all PII is hashed, financial columns are nullified,
 # and rows are sampled/filtered down to a safe testing subset.
-table = holonomy.read(
+stream = holonomy.scan(
     "s3://production-data-lake/transactions_2024.parquet",
-    purpose="test-fixture-generation"
+    columns_to_read=["id", "email", "amount"],
+    purpose="test-fixture-generation",
 )
 
-# Use Polars to write the fully scrubbed data to a local Parquet file
+# Use Polars to write the scrubbed data to a local Parquet file
 # which can now be safely committed to the test suite or loaded into a local DB.
-df = pl.from_arrow(table)
+df = pl.from_arrow(stream)
 df.write_parquet("local_test_fixture.parquet")
 ```
 
 ### 💡 Infrastructure & Security Tips for Test Fixtures
-- **Aggressive Subsampling:** In your policy definition for `test-fixture-generation`, use a global row filter to ensure developers only ever pull a tiny fraction of the data (e.g., `id % 1000 = 0`).
+- **Aggressive Subsampling:** In your policy definition for `test-fixture-generation`, use `sampling_cap` (e.g., `"sampling_cap": 100`) and simple supported `global_row_filters` (e.g., `"region == 'sandbox'"`) to ensure developers only ever pull a tiny fraction of the data. (Modulo expressions like `id % 1000 = 0` are not supported by the policy row-filter parser.)
 - **One-Way Masks:** Rely heavily on `HASH` or `REDACT` masking for this purpose. You want to ensure the data is mathematically decoupled from the original production subjects.
 
 ## ⚠️ Evaluate with Caution

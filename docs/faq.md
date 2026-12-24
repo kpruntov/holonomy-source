@@ -22,10 +22,10 @@ aws sso login
 ```
 Holonomy will automatically detect your active SSO session from `~/.aws/sso/cache`.
 
-## Why am I getting "Failed to initialize GCP KMS Adapter" or a Panic Exception?
+## Why am I getting "Failed to initialize GCP KMS Adapter" or a `RuntimeError`?
 
 If you see an error like this:
-`PanicException: Failed to initialize GCP KMS Adapter. Are you logged in to GCP? Try running gcloud auth application-default login.`
+`RuntimeError: Failed to initialize GCP KMS Adapter. Are you logged in to GCP? Try running gcloud auth application-default login.`
 
 This means Holonomy correctly read your `.holonomy.toml` configuration and determined that you are using GCP, but the underlying GCP SDK could not find your credentials. 
 To fix this, simply run `gcloud auth application-default login` in your terminal and restart your Python kernel.
