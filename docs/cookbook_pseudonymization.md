@@ -19,6 +19,9 @@ You target the semantic `pii` tag (or a specific column) in your `holonomy_maste
   "purpose_bindings": {
     "analytics": "data-analyst"
   },
+  "encryption": {
+    "required_tags": ["pii"]
+  },
   "principals": {
     "data-analyst": {
       "global_row_filters": [],
@@ -39,9 +42,13 @@ When the analyst reads the data, they never see `alice@example.com`. Instead, th
 import holonomy
 import polars as pl
 
-# The analyst reads the dataset.
-table = holonomy.read("s3://data-lake/transactions.parquet")
-df = pl.from_arrow(table)
+# The analyst scans the dataset with explicit purpose and columns (HASH applied in memory).
+stream = holonomy.scan(
+    "s3://data-lake/transactions.parquet",
+    columns_to_read=["email", "amount"],
+    purpose="analytics",
+)
+df = pl.from_arrow(stream)
 
 # The analyst can perfectly track the user's cohort behavior
 # and join against other tables that also hashed the PII.

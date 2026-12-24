@@ -131,7 +131,9 @@ async fn test_read_rejects_missing_purpose_none() {
                 client_id: None,
                 email: None,
                 principals: vec![],
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             "id",
             None,
@@ -176,7 +178,9 @@ async fn test_read_rejects_empty_purpose_string() {
                 client_id: None,
                 email: None,
                 principals: vec![],
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             "id",
             None,
@@ -222,7 +226,9 @@ async fn test_end_to_end_read_flow_with_parquet() {
                 client_id: None,
                 email: None,
                 principals: vec![],
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             "id",
             None,
@@ -315,7 +321,9 @@ async fn test_read_rejects_kms_failure() {
                 client_id: None,
                 email: None,
                 principals: vec![],
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             "id",
             None,
@@ -366,7 +374,9 @@ async fn test_read_succeeds_with_audit_event() {
                 client_id: None,
                 email: None,
                 principals: vec![],
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             "id",
             None,
@@ -545,7 +555,11 @@ async fn test_end_to_end_signed_policy_and_pme_encrypted_read() {
             &batch,
             "mock://e2e_signed.parquet",
             Some("etl_ingest"),
-            "producer_1",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("producer_1".to_string()),
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::VerifiedIdp,
+                ..Default::default()
+            },
             Some(contract_json),
         )
         .await
@@ -570,7 +584,9 @@ async fn test_end_to_end_signed_policy_and_pme_encrypted_read() {
         client_id: None,
         email: None,
         principals: vec!["analyst".to_string()],
+        trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
         extra: std::collections::HashMap::new(),
+        ..Default::default()
     };
 
     // 1. Wrong public key must fail signature verification before reading

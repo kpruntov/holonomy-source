@@ -6,7 +6,7 @@ Modern data science requires rapid iteration. Analysts often want to pull subset
 If you grant an analyst access to KMS, their local machine becomes a cryptographic endpoint. If their laptop is compromised, or if they accidentally commit a Jupyter notebook with a crash dump, raw Data Encryption Keys (DEKs) could leak. You must balance the developer experience of local execution with the reality of endpoint security.
 
 ## The Holonomy Solution: Ephemeral Contexts & Memory Wiping
-Holonomy was built specifically for this "Local Analysis" use-case. It uses a combination of dynamic identity validation and active memory zeroization (`ZeroizeOnDrop`) to ensure that DEKs only exist in RAM for the microsecond they are actively decrypting data.
+Holonomy was built specifically for this "Local Analysis" use-case. It uses a combination of dynamic identity validation and active memory zeroization (`ZeroizeOnDrop`) on cached DEKs (5-minute TTL in `DekCache` on reads, 15-minute TTL in `WriteDekCache` on writes) so plaintext DEKs are zeroed from Holonomy-owned cache memory on eviction or drop.
 
 ### The Execution
 Instead of distributing static API keys, you integrate Holonomy with your corporate Identity Provider (IdP) using OIDC. The analyst runs a command to fetch a short-lived, 15-minute token.
@@ -20,11 +20,14 @@ import os
 # and injects the ephemeral token into the environment.
 os.environ["HOLONOMY_CREDENTIAL_FILE"] = "/tmp/ephemeral_oidc_token.jwt"
 
-# Holonomy reads the token, assumes the role, and fetches the DEK.
-# The DEK is held in RAM, the Parquet file is streamed, and the DEK
-# is instantly zeroized from memory when the read is complete.
-table = holonomy.read("s3://data-lake/financial_data.parquet")
-df = pl.from_arrow(table)
+# Holonomy verifies the token, unwraps the DEK (cached up to 5 min in DekCache,
+# zeroized on eviction/drop), and streams the requested columns.
+stream = holonomy.scan(
+    "s3://data-lake/financial_data.parquet",
+    columns_to_read=["id", "revenue"],
+    purpose="laptop-analysis",
+)
+df = pl.from_arrow(stream)
 ```
 
 ## 💡 Infrastructure & Endpoint Tips for Laptop Security

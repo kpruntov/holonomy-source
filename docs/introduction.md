@@ -23,8 +23,8 @@ Holonomy uses a three-tier hybrid architecture:
 ### Cryptographic Envelope Encryption
 The cornerstone of Holonomy's security is Envelope Encryption.
 
-- **Data Encryption Key (DEK)**: Your actual Parquet columns are encrypted using a unique DEK via Parquet Modular Encryption (AES-GCM-SIV).
-- **Key Encryption Key (KEK)**: The DEK itself is encrypted using a master KEK securely stored in AWS KMS, GCP KMS, or HashiCorp Vault. 
+- **Data Encryption Key (DEK)**: Your actual Parquet columns are encrypted using a unique DEK via Parquet Modular Encryption (**AES-GCM**, plaintext signed footer for metadata pruning and cross-engine `PKMT1` compatibility).
+- **Key Encryption Key (KEK)**: The DEK itself is encrypted using a master KEK stored in AWS KMS, GCP KMS, HashiCorp Vault, self-managed `keyfile`/`env`, or write-only `age` X25519 recipients. 
 - During a read operation, Holonomy pulls the encrypted DEK, asks the KMS to unwrap it, and caches the plaintext DEK in memory (protected by `ZeroizeOnDrop` on eviction/drop) to perform fast streaming decryption.
 
 ```mermaid
@@ -35,7 +35,7 @@ sequenceDiagram
     participant KMS as Key Management (AWS/GCP/Vault)
     
     User->>H: holonomy.read("s3://data", columns_to_read=["ssn"])
-    H->>S3: Fetch Encrypted Parquet Footer
+    H->>S3: Fetch Parquet Footer (plaintext signed metadata)
     S3-->>H: Encrypted DEK
     H->>KMS: Unwrap DEK
     KMS-->>H: Plaintext DEK (Cached in memory)

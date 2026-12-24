@@ -65,8 +65,10 @@ fn test_semantic_tag_resolution() {
             required_tags: vec!["pii.ssn".to_string(), "phi.medical".to_string()],
             required_columns: vec!["credit_card".to_string(), "secret".to_string()],
             excluded_columns: vec![],
+            ..Default::default()
         }),
         purpose_bindings: None,
+        ..Default::default()
     };
 
     let cols_to_encrypt = manager.resolve_columns_to_encrypt(&contract, &policy);
@@ -125,8 +127,10 @@ fn test_explicit_encryption_exclusions_override_tags_and_names() {
             required_tags: vec!["pii".to_string()],
             required_columns: vec!["email".to_string(), "ssn".to_string()],
             excluded_columns: vec![],
+            ..Default::default()
         }),
         purpose_bindings: None,
+        ..Default::default()
     };
 
     let local_override = PolicyManifest {
@@ -137,8 +141,10 @@ fn test_explicit_encryption_exclusions_override_tags_and_names() {
             required_tags: vec![],
             required_columns: vec![],
             excluded_columns: vec!["public_email".to_string()],
+            ..Default::default()
         }),
         purpose_bindings: None,
+        ..Default::default()
     };
 
     let merged = global_policy.merge(local_override);
@@ -156,6 +162,7 @@ fn test_explicit_encryption_exclusions_override_tags_and_names() {
         email: None,
         principals: vec![],
         extra: HashMap::new(),
+        ..Default::default()
     };
     let plaintext_arr = Arc::new(StringArray::from(vec!["a@example.com"])) as Arc<dyn Array>;
 

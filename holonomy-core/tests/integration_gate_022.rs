@@ -150,7 +150,10 @@ async fn verify_integration_gate_022_admin_telemetry() {
             &batch,
             partition_id,
             Some("Gate 022 Integration Write"),
-            "mock_user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("mock_user_hash".to_string()),
+                ..Default::default()
+            },
             Some(
                 r#"{
                 "name": "IntegrationTest",

@@ -138,9 +138,18 @@ def _run_isolated(code_str, env_overrides, cwd=None):
 
 
 def test_python_silent_refresh_and_jwks_autodiscovery(mock_oidc_server, tmp_path):
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
     server, state = mock_oidc_server
     base = f"http://127.0.0.1:{server.server_port}"
     expired_jwt = _make_unsigned_expired_jwt()
+    policy_dir = tmp_path / "policies"
+    sk, pk = make_ed25519_keypair(bytes([61]) * 32)
+    write_signed_policy(
+        policy_dir,
+        sk,
+        {"version": "1.0", "principals": {}, "encryption": {"mode": "guardrail_only"}},
+    )
 
     creds_file = tmp_path / "credentials"
     creds_file.write_text(
@@ -162,8 +171,8 @@ def test_python_silent_refresh_and_jwks_autodiscovery(mock_oidc_server, tmp_path
 
         holonomy.init(
             kms_provider="mock",
-            policy_bucket="mock",
-            public_key="0" * 64,
+            policy_bucket={policy_dir.as_uri()!r},
+            public_key={pk!r},
             issuer="{base}",
             audience="holonomy-test-audience",
         )
@@ -188,9 +197,18 @@ def test_python_silent_refresh_and_jwks_autodiscovery(mock_oidc_server, tmp_path
     assert state["jwks_calls"] >= 1
 
 
-def test_python_client_credentials_fetch_and_cache(mock_oidc_server):
+def test_python_client_credentials_fetch_and_cache(mock_oidc_server, tmp_path):
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
     server, state = mock_oidc_server
     base = f"http://127.0.0.1:{server.server_port}"
+    policy_dir = tmp_path / "policies"
+    sk, pk = make_ed25519_keypair(bytes([62]) * 32)
+    write_signed_policy(
+        policy_dir,
+        sk,
+        {"version": "1.0", "principals": {}, "encryption": {"mode": "guardrail_only"}},
+    )
 
     code = f"""
         import holonomy
@@ -198,8 +216,8 @@ def test_python_client_credentials_fetch_and_cache(mock_oidc_server):
 
         holonomy.init(
             kms_provider="mock",
-            policy_bucket="mock",
-            public_key="0" * 64,
+            policy_bucket={policy_dir.as_uri()!r},
+            public_key={pk!r},
             issuer="{base}",
             audience="holonomy-test-audience",
             client_id="etl-pipeline",
@@ -230,6 +248,8 @@ def test_python_client_credentials_fetch_and_cache(mock_oidc_server):
 
 
 def test_mock_identity_ignores_stale_expired_oidc_credentials(tmp_path):
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
     # Simulate a workstation where `holonomy auth login` previously wrote an expired JWT.
     holonomy_dir = tmp_path / ".holonomy"
     policies_dir = holonomy_dir / "policies"
@@ -246,21 +266,23 @@ def test_mock_identity_ignores_stale_expired_oidc_credentials(tmp_path):
         )
     )
 
-    (policies_dir / "demo_policy.json").write_text(
-        json.dumps(
-            {
-                "version": "1.0",
-                "encryption": {"required_columns": ["email"]},
-                "principals": {
-                    "data-sci-role": {
-                        "column_masks": {"email": "REDACT"}
-                    }
-                },
-            }
-        )
+    sk, pk = make_ed25519_keypair(bytes([63]) * 32)
+    write_signed_policy(
+        policies_dir,
+        sk,
+        {
+            "version": "1.0",
+            "encryption": {"required_columns": ["email"]},
+            "principals": {
+                "data-sci-role": {
+                    "column_masks": {"email": "REDACT"}
+                }
+            },
+        },
     )
 
-    code = """
+    parquet_path = (tmp_path / "users_encrypted.parquet").resolve()
+    code = f"""
         import warnings
         import polars as pl
         import pyarrow as pa
@@ -269,7 +291,8 @@ def test_mock_identity_ignores_stale_expired_oidc_credentials(tmp_path):
 
         holonomy.init(
             kms_provider="mock",
-            policy_bucket="local",
+            policy_bucket={policies_dir.as_uri()!r},
+            public_key={pk!r},
             identity_provider="mock",
         )
 
@@ -278,13 +301,13 @@ def test_mock_identity_ignores_stale_expired_oidc_credentials(tmp_path):
             [pa.array([1, 2]), pa.array(["user@test.com", "admin@test.com"])],
             schema=schema,
         )
-        contract_json = '{"name": "Users", "version": "1.0", "columns": [{"name": "id", "type": "int64", "required": true}, {"name": "email", "type": "string", "required": true}]}'
+        contract_json = '{{"name": "Users", "version": "1.0", "columns": [{{"name": "id", "type": "int64", "required": true}}, {{"name": "email", "type": "string", "required": true}}]}}'
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             holonomy.write(
                 batch=batch,
-                target="file://users_encrypted.parquet",
+                target={parquet_path.as_uri()!r},
                 user_context="data-eng-role",
                 purpose="business-analysis",
                 contract_json=contract_json,
@@ -293,7 +316,7 @@ def test_mock_identity_ignores_stale_expired_oidc_credentials(tmp_path):
 
         # Raw Polars read must fail on encrypted Parquet
         try:
-            pl.read_parquet("users_encrypted.parquet")
+            pl.read_parquet({str(parquet_path)!r})
         except Exception:
             pass
         else:
@@ -301,7 +324,7 @@ def test_mock_identity_ignores_stale_expired_oidc_credentials(tmp_path):
 
         # 1. Explicit mock role read
         arrow_data = holonomy.read(
-            target="file://users_encrypted.parquet",
+            target={parquet_path.as_uri()!r},
             user_context="data-sci-role",
             columns_to_read=["email"],
             purpose="data-science-analytics",
@@ -313,7 +336,7 @@ def test_mock_identity_ignores_stale_expired_oidc_credentials(tmp_path):
         # 2. Omitted user_context in mock mode must NOT load stale expired ~/.holonomy/credentials
         try:
             holonomy.read(
-                target="file://users_encrypted.parquet",
+                target={parquet_path.as_uri()!r},
                 columns_to_read=["email"],
                 purpose="data-science-analytics",
             )
@@ -327,7 +350,7 @@ def test_mock_identity_ignores_stale_expired_oidc_credentials(tmp_path):
 
         # 3. Lazy scan + filter + Polars
         stream = holonomy.scan(
-            target="file://users_encrypted.parquet",
+            target={parquet_path.as_uri()!r},
             user_context="data-sci-role",
             columns_to_read=["id", "email"],
             purpose="large-scale-analytics",

@@ -110,7 +110,11 @@ async fn test_sidecar_generation_and_flush() {
             &batch,
             &format!("{}/file1.parquet", partition_root),
             Some("Testing sidecar"),
-            "mock_user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("mock_user_hash".to_string()),
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
+                ..Default::default()
+            },
             Some(contract_json),
         )
         .await;
@@ -121,7 +125,11 @@ async fn test_sidecar_generation_and_flush() {
             &batch,
             &format!("{}/file2.parquet", partition_root),
             Some("Testing sidecar"),
-            "mock_user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("mock_user_hash".to_string()),
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
+                ..Default::default()
+            },
             Some(contract_json),
         )
         .await;

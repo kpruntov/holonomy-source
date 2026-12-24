@@ -1,7 +1,16 @@
 // @trace TASK-065, TASK-066
 mod common;
-use common::MockPolicyProvider;
-// @trace TASK-054
+use holonomy_core::manager::policy_manager::{PolicyError, PolicyManager, PolicyProvider};
+use holonomy_core::policy::manifest::PolicyLevel;
+
+struct ProjectionPolicyProvider;
+
+impl PolicyProvider for ProjectionPolicyProvider {
+    fn discover_policies(&self, _target: &str) -> Result<Vec<(PolicyLevel, String)>, PolicyError> {
+        let dummy = r#"{"signature":"dummy","payload":"{\"version\":\"1.0\",\"principals\":{\"reader\":{\"column_masks\":{\"user_id\":\"PLAINTEXT\",\"email\":\"PLAINTEXT\"}}},\"encryption\":{\"mode\":\"guardrail_only\"}}"}"#.to_string();
+        Ok(vec![(PolicyLevel::Local, dummy)])
+    }
+}
 use bytes::Bytes;
 use holonomy_core::audit::ring_buffer::AuditRingBuffer;
 use holonomy_core::crypto::dek_cache::DekCache;
@@ -10,7 +19,6 @@ use holonomy_core::ingestion::s3_client::{
 };
 use holonomy_core::manager::crypto_manager::CryptoManager;
 use holonomy_core::manager::governance_manager::GovernanceManager;
-use holonomy_core::manager::policy_manager::PolicyManager;
 use holonomy_core::manager::scan_orchestrator::ScanOrchestrator;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use std::fs::File;
@@ -63,7 +71,7 @@ async fn test_multi_column_projection_pruned() {
         Arc::new(common::MockKmsProvider),
     ));
     let policy_manager = Arc::new(PolicyManager::new_dangerously_allow_unsigned(
-        std::sync::Arc::new(MockPolicyProvider),
+        std::sync::Arc::new(ProjectionPolicyProvider),
     ));
     let governance_manager = Arc::new(GovernanceManager::new(std::sync::Arc::new(
         common::MockSchemaRegistryProvider,
@@ -75,7 +83,8 @@ async fn test_multi_column_projection_pruned() {
         crypto_manager,
         policy_manager,
         governance_manager,
-    );
+    )
+    .with_storage_endpoint(Some("http://127.0.0.1:9000".to_string()));
 
     let columns = vec!["user_id".to_string(), "email".to_string()];
 
@@ -94,8 +103,9 @@ async fn test_multi_column_projection_pruned() {
                 sub: Some("user_hash_123".to_string()),
                 client_id: None,
                 email: None,
-                principals: vec![],
+                principals: vec!["reader".to_string()],
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             Some(columns.clone()),
             &predicates,

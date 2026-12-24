@@ -9,6 +9,7 @@ import uuid
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from ._errors import _raise_typed_runtime_error
 from ._holonomy import (
     iceberg_scan_planned as _rust_iceberg_scan_planned,
     iceberg_write_data_file as _rust_iceberg_write_data_file,
@@ -284,6 +285,8 @@ def _extract_expr_referenced_columns(expr) -> list[str]:
     term = getattr(expr, "term", None)
     if term is not None:
         name = getattr(term, "name", None)
+        if not name and getattr(term, "field", None) is not None:
+            name = getattr(term.field, "name", None)
         if not name and callable(getattr(term, "ref", None)):
             name = getattr(term.ref(), "name", None)
         if name:
@@ -294,10 +297,12 @@ def _extract_expr_referenced_columns(expr) -> list[str]:
 def _extract_scan_filter_columns(table, row_filter) -> list[str]:
     if row_filter is None:
         return []
-    try:
+    if isinstance(row_filter, str):
+        from pyiceberg.expressions.parser import parse as parse_iceberg_expr
+
+        expr = parse_iceberg_expr(row_filter)
+    else:
         expr = table.scan(row_filter=row_filter).row_filter
-    except Exception:
-        expr = row_filter
     seen: list[str] = []
     for col in _extract_expr_referenced_columns(expr):
         if col not in seen:
@@ -321,35 +326,44 @@ def scan(
     if user_context is None:
         user_context = _resolve_credentials()
 
+    filters_json = serialize_filters(filters) if filters is not None else None
+    caller_filter_columns = _extract_scan_filter_columns(table, row_filter)
+    if filters_json is not None:
+        for pred in json.loads(filters_json):
+            col = pred.get("column")
+            if col and col not in caller_filter_columns:
+                caller_filter_columns.append(col)
+
     table_identifier, table_location, table_schema, tasks = plan_iceberg_scan_tasks(
         table,
         columns=columns,
         row_filter=row_filter,
         snapshot_id=snapshot_id,
     )
-    caller_filter_columns = _extract_scan_filter_columns(table, row_filter)
     vended_creds = extract_vended_s3_config(table)
     storage_endpoint, storage_region = (
         (None, None) if vended_creds is not None else _extract_io_s3_hints(table)
     )
-    filters_json = serialize_filters(filters) if filters is not None else None
 
-    return _rust_iceberg_scan_planned(
-        table_identifier=table_identifier,
-        table_location=table_location,
-        table_schema=table_schema,
-        tasks_json=json.dumps(tasks),
-        user_context=user_context,
-        columns_to_read=list(columns) if columns is not None else None,
-        purpose=purpose,
-        filters_json=filters_json,
-        contract_json=contract_json,
-        assumed_role=assumed_role,
-        vended_credentials_json=json.dumps(vended_creds) if vended_creds is not None else None,
-        storage_endpoint=storage_endpoint,
-        storage_region=storage_region,
-        caller_filter_columns=caller_filter_columns or None,
-    )
+    try:
+        return _rust_iceberg_scan_planned(
+            table_identifier=table_identifier,
+            table_location=table_location,
+            table_schema=table_schema,
+            tasks_json=json.dumps(tasks),
+            user_context=user_context,
+            columns_to_read=list(columns) if columns is not None else None,
+            purpose=purpose,
+            filters_json=filters_json,
+            contract_json=contract_json,
+            assumed_role=assumed_role,
+            vended_credentials_json=json.dumps(vended_creds) if vended_creds is not None else None,
+            storage_endpoint=storage_endpoint,
+            storage_region=storage_region,
+            caller_filter_columns=caller_filter_columns or None,
+        )
+    except RuntimeError as exc:
+        _raise_typed_runtime_error(exc)
 
 
 def read(
@@ -413,7 +427,7 @@ def _is_safe_representation_cast(src_type: pa.DataType, dst_type: pa.DataType) -
     if (pa.types.is_binary(src_type) or pa.types.is_binary_view(src_type)) and pa.types.is_large_binary(dst_type):
         return True
     if pa.types.is_timestamp(src_type) and pa.types.is_timestamp(dst_type):
-        return (src_type.tz is None) == (dst_type.tz is None)
+        return src_type.unit == dst_type.unit and ((src_type.tz is None) == (dst_type.tz is None))
     return False
 
 
@@ -615,6 +629,9 @@ def _write_table_data_stream(
             storage_region=storage_region,
         )
         return json.loads(result_json), stats
+    except RuntimeError as exc:
+        _cleanup_uploaded_files(table, [target_uri])
+        _raise_typed_runtime_error(exc)
     except Exception:
         _cleanup_uploaded_files(table, [target_uri])
         raise
@@ -778,11 +795,15 @@ def overwrite(
             with tx.update_snapshot(snapshot_properties=props).overwrite() as overwrite_files:
                 if current := tx.table_metadata.current_snapshot():
                     for manifest_file in current.manifests(io=table.io):
-                        if manifest_file.content == ManifestContent.DATA:
+                        if manifest_file.content in (ManifestContent.DATA, ManifestContent.DELETES):
                             for entry in manifest_file.fetch_manifest_entry(
                                 io=table.io, discard_deleted=True
                             ):
-                                if entry.data_file.content == DataFileContent.DATA:
+                                if entry.data_file.content in (
+                                    DataFileContent.DATA,
+                                    DataFileContent.POSITION_DELETES,
+                                    DataFileContent.EQUALITY_DELETES,
+                                ):
                                     overwrite_files.delete_data_file(entry.data_file)
                 overwrite_files.append_data_file(
                     _build_iceberg_data_file(tx.table_metadata, written_file, stats)

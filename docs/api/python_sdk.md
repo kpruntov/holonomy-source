@@ -64,10 +64,10 @@ Validates, encrypts, and writes a single `RecordBatch` to storage using policies
 - `contract_json` (*str, optional*): Data contract override for schema validation.
 
 **Returns:**
-- `str`: Returns `"Upload successful"` upon completion.
+- `str`: Returns `"Secure Write Successful. File written to local disk."` for `file://` targets, `"Secure Write Successful. File uploaded to R2."` for `r2://` targets, `"Secure Write Successful. File uploaded to S3A."` for `s3a://` targets, or `"Secure Write Successful. File uploaded to S3."` for `s3://` / HTTP targets.
 
 **Raises:**
-- `RuntimeError`: If schema validation (linting) fails or S3 upload fails.
+- `RuntimeError`: If schema validation (linting), policy checks, or upload fails.
 
 **Recommendations & Limitations:**
 - **Limitation:** The `write()` function accepts exactly one `RecordBatch`. To write streaming data or multiple batches incrementally, use the `holonomy.Writer` context manager instead.
@@ -87,38 +87,73 @@ A Python context manager class for streaming multiple `RecordBatch` objects to a
 
 **Example:**
 ```python
-with holonomy.Writer("s3://bucket/data.parquet", user_context="token", purpose="etl") as writer:
+with holonomy.Writer("s3://bucket/data.parquet", purpose="etl") as writer:
     writer.write_batch(batch1)
     writer.write_batch(batch2)
 ```
 
 **Recommendations & Limitations:**
-- **Recommendation:** The `Writer` uses a dedicated Tokio background task to pipeline encryption and S3 multipart uploads. Always use the context manager (`with ...`) to ensure resources are cleaned up and the multipart upload is finalized safely on exit. If an exception occurs inside the `with` block, the upload is aborted to prevent corrupt data.
+- **Buffering note:** The current `Writer` streams batches into a background Parquet serializer (`ChannelWriter`) that buffers the completed Parquet file in memory before uploading on `__exit__`. For very large datasets, partition outputs into multiple smaller Parquet files.
+- **Validation & Abort Lockout:** Schema/contract lint failures raise `ValueError` (`LintFailed`) and permanently abort the `Writer` instance so subsequent `write_batch()` calls fail with `RuntimeError` and `__exit__` skips upload and audit emission.
+- Always use the context manager (`with ...`) to ensure resources are cleaned up safely on exit. If an exception occurs inside the `with` block, the upload is aborted to prevent corrupt data.
 
-### `holonomy.init(kms_provider=None, kms_endpoint=None, kms_key_id=None, kms_region=None, kms_token_file_path=None, kms_credential=None, policy_bucket=None, cache_ttl_hours=None, hash_salt=None, public_key=None, identity_provider=None, jwks_url=None, audience=None, issuer=None, client_id=None, telemetry_endpoint=None, telemetry_token=None, client_secret=None, auth_scope=None)`
+### `holonomy.flush_audit() -> int`
+
+Synchronously drains and flushes buffered audit events for `LocalFile` (JSONL) or `Stdout` telemetry sinks. Returns the number of events flushed. For HTTP SaaS sinks, returns `0` without discarding queued events.
+
+> **Automatic exit flush:** Holonomy registers an `atexit` hook (`_atexit_flush_audit`) that automatically calls `flush_audit()` before normal Python interpreter exit (logging any flush errors to `stderr`).
+
+### `holonomy.debug_config() -> dict`
+
+Returns a dictionary containing non-secret resolved configuration values (secrets redacted as `"<REDACTED>"`) and a `sources` map showing the winning tier (`default`, `system_toml:...`, `user_toml:...`, `project_toml:...`, `env`, `init()`, or `cleared_by:...`) for each configuration key.
+
+### `holonomy.__version__`
+
+Package version string resolved via `importlib.metadata` (fallback `"0.3.0"`).
+
+### Typed Exception Hierarchy
+
+All Holonomy-specific exceptions subclass `RuntimeError` for backwards compatibility:
+- `HolonomyError(RuntimeError)`: Base class for all Holonomy runtime errors.
+- `HolonomyAuthError(HolonomyError)`: Authentication, JWT/JWKS validation, or identity setup failures.
+- `HolonomyAccessDeniedError(HolonomyError)`: Governance, RBAC, purpose, `max_credential_ttl_secs`, or caller filter-oracle denials.
+- `HolonomyKmsError(HolonomyError)`: KMS initialization, key wrapping/unwrapping, or decryption failures.
+- `HolonomyPolicyError(HolonomyError)`: Policy discovery, signature verification, merging, or contract errors.
+
+### `holonomy.init(kms_provider=None, kms_endpoint=None, kms_key_id=None, kms_region=None, kms_token_file_path=None, kms_credential=None, policy_bucket=None, cache_ttl_hours=None, hash_salt=None, public_key=None, identity_provider=None, jwks_url=None, audience=None, issuer=None, client_id=None, telemetry_endpoint=None, telemetry_token=None, client_secret=None, auth_scope=None, kms_key_file=None, kms_key_dir=None, kms_key_aliases=None, kms_fallback_providers=None, allow_unsigned_local=None, auth_public_key=None, credential_file=None, storage_endpoint=None, storage_region=None, ignore_config_files=None)`
 
 Explicitly configures Holonomy programmatically before the first `read()`, `scan()`, `write()`, or `Writer()` call.
 
 **Parameters:**
-- `kms_provider` (*str, optional*): KMS adapter (`"aws"`, `"gcp"`, `"vault"`, or `"mock"`).
+- `kms_provider` (*str, optional*): KMS adapter (`"aws"`, `"gcp"`, `"vault"`, `"keyfile"`, `"env"`, `"age"`, `"none"`, or `"mock"`). Defaults to `"gcp"` when unset.
 - `kms_endpoint` (*str, optional*): Custom KMS endpoint URL (e.g., Vault address or LocalStack endpoint).
-- `kms_key_id` (*str, optional*): KMS key identifier or resource path.
+- `kms_key_id` (*str, optional*): KMS key identifier or resource path (e.g., `local://pii-v1`, `age://age1...`, AWS ARN/alias, GCP resource path).
 - `kms_region` (*str, optional*): Cloud region for AWS KMS.
 - `kms_token_file_path` (*str, optional*): Path to a KMS credential/token file (e.g., GCP service account JSON or Vault token file).
-- `kms_credential` (*str, optional*): Inline KMS credential or Vault token string.
-- `policy_bucket` (*str, optional*): Central S3/R2 bucket for master policies and data contracts, or `"local"` for local dev mode.
-- `cache_ttl_hours` (*int, optional*): Time-to-live in hours for cached policies (defaults to `24`).
-- `hash_salt` (*str, optional*): Salt string for deterministic `HASH` masking.
+- `kms_credential` (*str, optional*): Inline KMS credential, Vault token string, or `age1...` write-only recipient key.
+- `kms_key_file` (*str, optional*): Path to a single `0600`/`0400` local symmetric key file (`keyfile`) or private `age` identity file (`age`).
+- `kms_key_dir` (*str, optional*): Path to a directory containing `0600`/`0400` local key files (`<name>.key`).
+- `kms_key_aliases` (*dict[str, str], optional*): Logical policy alias map (e.g., `{"pii": "local://pii-v1"}`).
+- `kms_fallback_providers` (*list[dict[str, str]], optional*): Read-only historical KMS fallback definitions. Allowed keys per entry: `provider`, `key_id`, `key_file`, `key_dir`, `endpoint`, `region`, `token_file_path`, `credential`. Unknown keys raise `ValueError`; `"mock"` and `"none"` are rejected.
+- `policy_bucket` (*str, optional*): Central S3/R2 bucket URI or local `file://` directory for signed policies and data contracts.
+- `allow_unsigned_local` (*bool, optional*): Permits unsigned local `file://` manifests **only** when `public_key` is unset and the policy declares `encryption.mode = "guardrail_only"`.
+- `cache_ttl_hours` (*int, optional*): Reserved configuration field (defaults to `24`; not currently enforced as an in-memory policy cache TTL).
+- `hash_salt` (*str, optional*): Salt string for deterministic `HASH` masking (override the built-in placeholder in production).
 - `public_key` (*str, optional*): 64-hex-character Ed25519 public key for policy signature verification.
-- `identity_provider` (*str, optional*): Identity verification mode (`"oidc"` *(default)*, `"aws_iam"`, `"gcp_iam"`, or `"mock"`). See [Authentication & Identity Providers](../infrastructure.md#authentication--identity-providers).
+- `identity_provider` (*str, optional*): Identity verification mode (`"oidc"` *(default)*, `"aws_iam"`, `"gcp_iam"`, `"signed_token"`, `"declared"`, or `"mock"`). See [Authentication & Identity Providers](../infrastructure.md#authentication--identity-providers).
+- `auth_public_key` (*str, optional*): 64-hex-character Ed25519 public key for `signed_token` passport verification (**must differ** from `public_key`).
+- `credential_file` (*str, optional*): Optional token/passport file path override for `signed_token` or `oidc`.
 - `jwks_url` (*str, optional*): OIDC JWKS endpoint URL (`oidc` mode; auto-discovered from `issuer` when omitted).
 - `audience` (*str, optional*): Expected JWT `aud` claim (`oidc` mode).
 - `issuer` (*str, optional*): Expected OIDC `iss` issuer URL (`oidc` mode).
 - `client_id` (*str, optional*): OIDC client ID (`oidc` mode).
-- `telemetry_endpoint` (*str, optional*): HTTP/HTTPS endpoint URL for asynchronous audit batches.
-- `telemetry_token` (*str, optional*): Bearer token sent in the `Authorization` header to `telemetry_endpoint`.
+- `storage_endpoint` (*str, optional*): Explicit S3-compatible endpoint URL override (takes precedence over catalog `table.io.properties["s3.endpoint"]`).
+- `storage_region` (*str, optional*): Explicit S3-compatible region override.
+- `telemetry_endpoint` (*str, optional*): `http(s)://...` SaaS endpoint, `file:///.../audit.jsonl` local JSONL sink, or `"stdout"`.
+- `telemetry_token` (*str, optional*): Bearer token sent in the `Authorization` header to HTTP `telemetry_endpoint`.
 - `client_secret` (*str, optional*): OAuth2 client secret for headless `client_credentials` token exchange (`oidc` mode).
 - `auth_scope` (*str, optional*): Space-delimited OAuth2 scope override (`oidc` mode).
+- `ignore_config_files` (*bool, optional*): When `True`, skips system/user/project TOML files completely (useful for isolated tests and notebooks). Pass `telemetry_endpoint=""` to explicitly disable an inherited lower-tier telemetry sink.
 
 **Returns:**
 - `None`

@@ -1,16 +1,17 @@
 // @trace TASK-035, TASK-065
 // @trace TASK-079
 use crate::linter::validator::DataContract;
-use crate::policy::manifest::{PolicyEnvelope, PolicyLevel, PolicyManifest};
+use crate::policy::manifest::{EncryptionMode, PolicyEnvelope, PolicyLevel, PolicyManifest};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableEncryptionMode {
-    /// Policy requires encryption on at least one tag or column (fail-closed).
+    /// Policy requires encryption (or omits/empties encryption rules, failing closed).
     Required,
-    /// Verified signed policy explicitly omits or leaves encryption requirements empty.
-    ExplicitSoftMigration,
+    /// Verified policy explicitly sets `encryption.mode = "guardrail_only"` with no encryption requirements.
+    GuardrailOnly,
 }
 
 #[derive(Error, Debug, PartialEq)]
@@ -25,6 +26,8 @@ pub enum PolicyError {
     ParseError(String),
     #[error("Policy manifest expired at: {0}")]
     ExpiredPolicy(String),
+    #[error("Key alias routing failed: {0}")]
+    KeyRoutingError(String),
 }
 
 pub trait PolicyProvider: Send + Sync {
@@ -34,6 +37,7 @@ pub trait PolicyProvider: Send + Sync {
 pub struct PolicyManager {
     provider: Arc<dyn PolicyProvider>,
     public_key: Option<[u8; 32]>,
+    allow_unsigned_guardrail_only: bool,
 }
 
 impl PolicyManager {
@@ -44,6 +48,20 @@ impl PolicyManager {
         Self {
             provider,
             public_key: None,
+            allow_unsigned_guardrail_only: false,
+        }
+    }
+
+    /// Creates a policy manager that accepts unsigned manifests **only** when they explicitly
+    /// declare `encryption.mode = "guardrail_only"` with no required tags or columns.
+    pub fn new_explicit_unsigned_guardrail(provider: Arc<dyn PolicyProvider>) -> Self {
+        eprintln!(
+            "WARNING: PolicyManager initialized in explicit unsigned guardrail-only mode. Only unsigned mode='guardrail_only' manifests are permitted."
+        );
+        Self {
+            provider,
+            public_key: None,
+            allow_unsigned_guardrail_only: true,
         }
     }
 
@@ -51,6 +69,7 @@ impl PolicyManager {
         Self {
             provider,
             public_key: Some(public_key),
+            allow_unsigned_guardrail_only: false,
         }
     }
 
@@ -94,6 +113,13 @@ impl PolicyManager {
             let manifest: PolicyManifest = serde_json::from_str(&envelope.payload)
                 .map_err(|e| PolicyError::ParseError(e.to_string()))?;
 
+            if self.public_key.is_none()
+                && self.allow_unsigned_guardrail_only
+                && !Self::is_guardrail_only(&manifest)
+            {
+                return Err(PolicyError::InvalidSignature);
+            }
+
             if let Some(ref exp_str) = manifest.expires_at {
                 let parsed = chrono::DateTime::parse_from_rfc3339(exp_str).map_err(|_| {
                     PolicyError::ParseError(format!("Invalid expires_at timestamp: {}", exp_str))
@@ -123,16 +149,7 @@ impl PolicyManager {
 
         let first = match iter.next() {
             Some((_, m)) => m,
-            None => {
-                // Return an empty policy if no manifests discovered
-                PolicyManifest {
-                    version: "1.0".to_string(),
-                    expires_at: None,
-                    principals: std::collections::HashMap::new(),
-                    encryption: None,
-                    purpose_bindings: None,
-                }
-            }
+            None => PolicyManifest::default(),
         };
 
         let merged = iter.fold(first, |acc, (_, m)| acc.merge(m));
@@ -151,24 +168,134 @@ impl PolicyManager {
         }
     }
 
-    /// Determines whether a verified `PolicyManifest` requires encryption or acts
-    /// as an explicit soft-migration opt-in.
+    /// Determines whether a verified `PolicyManifest` requires encryption or explicitly
+    /// opts into `encryption.mode = "guardrail_only"`.
+    /// Omitted or empty encryption blocks always classify as `TableEncryptionMode::Required` (fail-closed).
     pub fn classify_encryption_mode(policy: &PolicyManifest) -> TableEncryptionMode {
-        let has_encryption_rule = policy
+        match &policy.encryption {
+            Some(enc)
+                if enc.mode == Some(EncryptionMode::GuardrailOnly)
+                    && enc.required_tags.is_empty()
+                    && enc.required_columns.is_empty() =>
+            {
+                TableEncryptionMode::GuardrailOnly
+            }
+            _ => TableEncryptionMode::Required,
+        }
+    }
+
+    /// Returns `true` only when the policy explicitly activates `encryption.mode = "guardrail_only"`
+    /// with no required tags or columns.
+    pub fn is_guardrail_only(policy: &PolicyManifest) -> bool {
+        Self::classify_encryption_mode(policy) == TableEncryptionMode::GuardrailOnly
+    }
+
+    fn lookup_key_alias(
+        alias: &str,
+        key_aliases: &HashMap<String, String>,
+        scope_label: &str,
+    ) -> Result<String, PolicyError> {
+        let trimmed_alias = alias.trim();
+        if trimmed_alias.is_empty() {
+            return Err(PolicyError::KeyRoutingError(format!(
+                "Empty KMS key alias configured for {}",
+                scope_label
+            )));
+        }
+        let resolved = key_aliases
+            .get(trimmed_alias)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PolicyError::KeyRoutingError(format!(
+                    "Policy references KMS key alias '{}' for {}, but it is missing or empty in [kms] key_aliases",
+                    trimmed_alias, scope_label
+                ))
+            })?;
+        Ok(resolved.to_string())
+    }
+
+    /// Resolves the master key ID for Parquet footer encryption.
+    /// Falls back to `default_key_id` (`kms.key_id`) when `footer_key_alias` is omitted.
+    pub fn resolve_footer_key_id(
+        policy: &PolicyManifest,
+        key_aliases: &HashMap<String, String>,
+        default_key_id: Option<&str>,
+    ) -> Result<Option<String>, PolicyError> {
+        if let Some(alias) = policy
             .encryption
             .as_ref()
-            .is_some_and(|enc| !enc.required_tags.is_empty() || !enc.required_columns.is_empty());
-        if has_encryption_rule {
-            TableEncryptionMode::Required
-        } else {
-            TableEncryptionMode::ExplicitSoftMigration
+            .and_then(|e| e.footer_key_alias.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Self::lookup_key_alias(alias, key_aliases, "footer_key_alias").map(Some);
         }
+        Ok(default_key_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string))
+    }
+
+    /// Resolves the master key ID for a column (`column_keys` > `tag_keys` > `default_key_id`).
+    /// Fails closed on conflicting `tag_keys` aliases or missing entries in `[kms] key_aliases`.
+    pub fn resolve_column_key_id(
+        policy: &PolicyManifest,
+        column_name: &str,
+        tags: &[String],
+        key_aliases: &HashMap<String, String>,
+        default_key_id: Option<&str>,
+    ) -> Result<Option<String>, PolicyError> {
+        if let Some(enc) = &policy.encryption {
+            if let Some((_, alias)) = enc
+                .column_keys
+                .iter()
+                .find(|(col_key, _)| col_key.eq_ignore_ascii_case(column_name))
+            {
+                return Self::lookup_key_alias(
+                    alias,
+                    key_aliases,
+                    &format!("column '{}'", column_name),
+                )
+                .map(Some);
+            }
+
+            let mut matched_aliases: BTreeSet<String> = BTreeSet::new();
+            for tag in tags {
+                for (tag_key, alias) in &enc.tag_keys {
+                    if tag_key.eq_ignore_ascii_case(tag) {
+                        matched_aliases.insert(alias.trim().to_string());
+                    }
+                }
+            }
+
+            if matched_aliases.len() > 1 {
+                return Err(PolicyError::KeyRoutingError(format!(
+                    "Column '{}' matches conflicting tag_keys aliases: {:?}",
+                    column_name, matched_aliases
+                )));
+            }
+            if let Some(alias) = matched_aliases.into_iter().next() {
+                return Self::lookup_key_alias(
+                    &alias,
+                    key_aliases,
+                    &format!("column '{}' tag rule", column_name),
+                )
+                .map(Some);
+            }
+        }
+
+        Ok(default_key_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string))
     }
 
     /// Discovers, cryptographically verifies, merges, and classifies a table-scoped policy.
     /// Falls back to `table_identifier` only when `table_location` is empty, missing, or yields zero manifests;
     /// signature/expiration/parse errors always fail closed immediately, and zero discovered manifests never synthesize
-    /// an unsigned `ExplicitSoftMigration` policy.
+    /// a `GuardrailOnly` policy.
     pub fn resolve_table_scoped_policy(
         &self,
         table_location: &str,
@@ -281,5 +408,171 @@ pub mod tests {
             let dummy = r#"{"signature": "dummy", "payload": "{\"version\": \"1.0\", \"geofencing\": null, \"principals\": {}, \"encryption\": {\"required_tags\": [\"pii\", \"phi\", \"pci\", \"sensitive\"], \"required_columns\": [\"ssn\", \"password\", \"secret\", \"salary\", \"credit_card\", \"dob\", \"email\", \"phone\"]}}"}"#.to_string();
             Ok(vec![(PolicyLevel::Local, dummy)])
         }
+    }
+
+    #[test]
+    fn test_classify_encryption_mode_and_merge_hardening() {
+        let omitted = PolicyManifest::default();
+        assert_eq!(
+            PolicyManager::classify_encryption_mode(&omitted),
+            TableEncryptionMode::Required
+        );
+
+        let empty_enc = PolicyManifest {
+            encryption: Some(crate::policy::manifest::EncryptionBlock::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            PolicyManager::classify_encryption_mode(&empty_enc),
+            TableEncryptionMode::Required
+        );
+
+        let guardrail = PolicyManifest {
+            max_credential_ttl_secs: Some(7200),
+            encryption: Some(crate::policy::manifest::EncryptionBlock {
+                mode: Some(EncryptionMode::GuardrailOnly),
+                excluded_columns: vec!["email".to_string()],
+                footer_key_alias: Some("local_footer".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            PolicyManager::classify_encryption_mode(&guardrail),
+            TableEncryptionMode::GuardrailOnly
+        );
+
+        let global = PolicyManifest {
+            max_credential_ttl_secs: Some(3600),
+            encryption: Some(crate::policy::manifest::EncryptionBlock {
+                mode: Some(EncryptionMode::Required),
+                required_tags: vec!["pii".to_string()],
+                footer_key_alias: Some("global_footer".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let merged = guardrail.merge(global);
+        assert_eq!(
+            PolicyManager::classify_encryption_mode(&merged),
+            TableEncryptionMode::Required
+        );
+        assert_eq!(merged.max_credential_ttl_secs, Some(3600));
+        let enc = merged.encryption.unwrap();
+        assert!(enc.excluded_columns.is_empty());
+        assert_eq!(enc.footer_key_alias.as_deref(), Some("global_footer"));
+
+        // Local GuardrailOnly + Global omitted encryption MUST stay Required (never downgrade)
+        let local_guardrail = PolicyManifest {
+            encryption: Some(crate::policy::manifest::EncryptionBlock {
+                mode: Some(EncryptionMode::GuardrailOnly),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let global_omitted = PolicyManifest::default();
+        assert_eq!(
+            PolicyManager::classify_encryption_mode(&local_guardrail.clone().merge(global_omitted)),
+            TableEncryptionMode::Required
+        );
+        // Local GuardrailOnly + Global empty encryption block MUST stay Required
+        let global_empty = PolicyManifest {
+            encryption: Some(crate::policy::manifest::EncryptionBlock::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            PolicyManager::classify_encryption_mode(&local_guardrail.merge(global_empty)),
+            TableEncryptionMode::Required
+        );
+    }
+
+    #[test]
+    fn test_key_alias_routing_precedence_and_conflicts() {
+        let mut tag_keys = HashMap::new();
+        tag_keys.insert("pii".to_string(), "alias_pii".to_string());
+        tag_keys.insert("pci".to_string(), "alias_pci".to_string());
+        let mut column_keys = HashMap::new();
+        column_keys.insert("card_number".to_string(), "alias_card".to_string());
+
+        let policy = PolicyManifest {
+            encryption: Some(crate::policy::manifest::EncryptionBlock {
+                footer_key_alias: Some("alias_footer".to_string()),
+                tag_keys,
+                column_keys,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut aliases = HashMap::new();
+        aliases.insert("alias_footer".to_string(), "local://footer".to_string());
+        aliases.insert("alias_pii".to_string(), "local://pii".to_string());
+        aliases.insert("alias_pci".to_string(), "local://pci".to_string());
+        aliases.insert("alias_card".to_string(), "local://card".to_string());
+
+        assert_eq!(
+            PolicyManager::resolve_footer_key_id(&policy, &aliases, Some("local://default"))
+                .unwrap()
+                .as_deref(),
+            Some("local://footer")
+        );
+        // column_keys wins over conflicting tag_keys
+        assert_eq!(
+            PolicyManager::resolve_column_key_id(
+                &policy,
+                "card_number",
+                &["pii".to_string(), "pci".to_string()],
+                &aliases,
+                Some("local://default"),
+            )
+            .unwrap()
+            .as_deref(),
+            Some("local://card")
+        );
+        // conflicting tags without column_keys override fail closed
+        assert!(matches!(
+            PolicyManager::resolve_column_key_id(
+                &policy,
+                "other_col",
+                &["pii".to_string(), "pci".to_string()],
+                &aliases,
+                Some("local://default"),
+            ),
+            Err(PolicyError::KeyRoutingError(_))
+        ));
+        // single tag match resolves alias
+        assert_eq!(
+            PolicyManager::resolve_column_key_id(
+                &policy,
+                "email",
+                &["PII".to_string()],
+                &aliases,
+                Some("local://default"),
+            )
+            .unwrap()
+            .as_deref(),
+            Some("local://pii")
+        );
+        // missing alias fails closed
+        aliases.remove("alias_pii");
+        assert!(matches!(
+            PolicyManager::resolve_column_key_id(
+                &policy,
+                "email",
+                &["pii".to_string()],
+                &aliases,
+                Some("local://default"),
+            ),
+            Err(PolicyError::KeyRoutingError(_))
+        ));
+        // omitted footer_key_alias falls back to default_key_id
+        let no_footer = PolicyManifest::default();
+        assert_eq!(
+            PolicyManager::resolve_footer_key_id(&no_footer, &aliases, Some("local://default"))
+                .unwrap()
+                .as_deref(),
+            Some("local://default")
+        );
     }
 }

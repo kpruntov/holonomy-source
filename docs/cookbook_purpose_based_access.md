@@ -20,9 +20,12 @@ You define explicit mappings in your `holonomy_master_policy.json` using `purpos
     "marketing-campaign": "marketer",
     "churn-modeling": "data-scientist"
   },
+  "encryption": {
+    "required_columns": ["email"]
+  },
   "principals": {
     "marketer": {
-      "global_row_filters": ["consent_promotional = true"],
+      "global_row_filters": ["consent_promotional == 'true'"],
       "selective_row_filters": [],
       "column_masks": { "email": "PLAINTEXT" },
       "tag_masks": {}
@@ -42,15 +45,28 @@ When a user queries the dataset, they must declare their purpose (either via the
 
 ```python
 import holonomy
+import polars as pl
 
-# The Data Scientist reads the SAME physical file in S3.
+# The Data Scientist scans the SAME physical file in S3.
 # The email column is dynamically HASHED in memory.
-df_analytics = holonomy.read("s3://data-lake/users.parquet", purpose="churn-modeling")
+df_analytics = pl.from_arrow(
+    holonomy.scan(
+        "s3://data-lake/users.parquet",
+        columns_to_read=["id", "email"],
+        purpose="churn-modeling",
+    )
+)
 
-# The Marketer reads the SAME physical file in S3.
-# The email column is decrypted to PLAINTEXT, but the engine 
-# forcibly drops any rows where consent_promotional = false.
-df_marketing = holonomy.read("s3://data-lake/users.parquet", purpose="marketing-campaign")
+# The Marketer scans the SAME physical file in S3.
+# The email column is decrypted to PLAINTEXT, and rows where
+# consent_promotional != 'true' are dropped.
+df_marketing = pl.from_arrow(
+    holonomy.scan(
+        "s3://data-lake/users.parquet",
+        columns_to_read=["id", "email", "consent_promotional"],
+        purpose="marketing-campaign",
+    )
+)
 ```
 
 ## Business Impact

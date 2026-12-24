@@ -19,6 +19,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_UPLOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn scrub_string(s: &mut String) {
+    // SAFETY: We overwrite every byte of the String's backing buffer with 0
+    // using volatile writes and a compiler fence so the wipe is not elided.
+    unsafe {
+        let bytes = s.as_bytes_mut();
+        for b in bytes.iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    s.clear();
+}
+
 #[derive(serde::Deserialize)]
 struct VendedCredsInput {
     access_key_id: String,
@@ -29,6 +42,16 @@ struct VendedCredsInput {
     endpoint: Option<String>,
     #[serde(default)]
     region: Option<String>,
+}
+
+impl Drop for VendedCredsInput {
+    fn drop(&mut self) {
+        scrub_string(&mut self.access_key_id);
+        scrub_string(&mut self.secret_access_key);
+        if let Some(ref mut tok) = self.session_token {
+            scrub_string(tok);
+        }
+    }
 }
 
 fn parse_vended_credentials(
@@ -46,7 +69,7 @@ fn parse_vended_credentials(
         ));
     }
     let validated_endpoint = match parsed.endpoint {
-        Some(ep) => {
+        Some(ref ep) => {
             let trimmed = ep.trim();
             if trimmed.is_empty() {
                 None
@@ -60,11 +83,19 @@ fn parse_vended_credentials(
         None => None,
     };
     Ok(Some(VendedStorageCredentials {
-        access_key_id: parsed.access_key_id,
-        secret_access_key: parsed.secret_access_key,
-        session_token: parsed.session_token.filter(|s| !s.trim().is_empty()),
+        access_key_id: parsed.access_key_id.clone(),
+        secret_access_key: parsed.secret_access_key.clone(),
+        session_token: parsed
+            .session_token
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .cloned(),
         endpoint: validated_endpoint,
-        region: parsed.region.filter(|s| !s.trim().is_empty()),
+        region: parsed
+            .region
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .cloned(),
     }))
 }
 
@@ -99,6 +130,36 @@ fn classify_iceberg_uri_is_local(uri: &str) -> PyResult<bool> {
     )))
 }
 
+fn canonicalize_with_missing_tail(path: &Path) -> PyResult<PathBuf> {
+    let mut existing = path;
+    let mut tail = Vec::new();
+    while existing.symlink_metadata().is_err() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            existing = Path::new(".");
+            break;
+        }
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).map_err(|e| {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "Failed to canonicalize local path '{}': {}",
+            path.display(),
+            e
+        ))
+    })?;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 fn validate_and_decode_local_path(uri: &str, allowed_root: Option<&Path>) -> PyResult<PathBuf> {
     let decoded = file_uri_to_local_path(uri).map_err(pyo3::exceptions::PyValueError::new_err)?;
     if decoded
@@ -110,14 +171,17 @@ fn validate_and_decode_local_path(uri: &str, allowed_root: Option<&Path>) -> PyR
             uri
         )));
     }
-    if let Some(root) = allowed_root
-        && !decoded.starts_with(root)
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "Target local path '{}' escapes table_location root '{}'",
-            decoded.display(),
-            root.display()
-        )));
+    if let Some(root) = allowed_root {
+        let canon_root = canonicalize_with_missing_tail(root)?;
+        let canon_target = canonicalize_with_missing_tail(&decoded)?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Target local path '{}' escapes table_location root '{}'",
+                canon_target.display(),
+                canon_root.display()
+            )));
+        }
+        return Ok(canon_target);
     }
     Ok(decoded)
 }
@@ -174,7 +238,11 @@ impl StorageUploader for LocalAtomicFileUploader {
             unique_id
         ));
 
-        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .await?;
         let mut completed = false;
 
         let write_result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
@@ -245,7 +313,6 @@ pub fn iceberg_scan_planned(
     caller_filter_columns: Option<Vec<String>>,
 ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
     let config = holonomy_core::config::resolver::get_config();
-    let user_ctx_str = crate::resolve_required_user_context_arg(user_context, config)?;
 
     let tasks: Vec<IcebergScanTask> = serde_json::from_str(&tasks_json).map_err(|e| {
         pyo3::exceptions::PyValueError::new_err(format!("Invalid tasks_json: {}", e))
@@ -262,9 +329,11 @@ pub fn iceberg_scan_planned(
     };
 
     let table_is_local = classify_iceberg_uri_is_local(&table_location)?;
-    if table_is_local {
-        validate_and_decode_local_path(&table_location, None)?;
-    }
+    let table_root_path = if table_is_local {
+        Some(validate_and_decode_local_path(&table_location, None)?)
+    } else {
+        None
+    };
 
     for task in &tasks {
         if classify_iceberg_uri_is_local(&task.data_file_path)? != table_is_local {
@@ -272,8 +341,8 @@ pub fn iceberg_scan_planned(
                 "Cannot mix local file:// and remote Iceberg task paths with table_location",
             ));
         }
-        if table_is_local {
-            validate_and_decode_local_path(&task.data_file_path, None)?;
+        if let Some(root) = table_root_path.as_deref() {
+            validate_and_decode_local_path(&task.data_file_path, Some(root))?;
         }
         for df in &task.delete_files {
             if classify_iceberg_uri_is_local(&df.path)? != table_is_local {
@@ -281,8 +350,8 @@ pub fn iceberg_scan_planned(
                     "Cannot mix local file:// and remote delete file paths with table_location",
                 ));
             }
-            if table_is_local {
-                validate_and_decode_local_path(&df.path, None)?;
+            if let Some(root) = table_root_path.as_deref() {
+                validate_and_decode_local_path(&df.path, Some(root))?;
             }
         }
     }
@@ -294,7 +363,8 @@ pub fn iceberg_scan_planned(
     }
 
     let rt = crate::get_runtime();
-    let state = crate::get_engine_state().map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let state = holonomy_core::runtime::get_engine_state()
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
     let plan = IcebergScanPlan {
         table_identifier,
@@ -311,7 +381,17 @@ pub fn iceberg_scan_planned(
 
     let result = py.detach(|| {
         rt.block_on(async {
-            let user_ctx = crate::parse_user_context(&user_ctx_str, config).await?;
+            let user_ctx = holonomy_core::runtime::resolve_caller_context(
+                user_context.as_deref(),
+                Some(&plan.table_location),
+                config,
+            )
+            .await?;
+
+            let effective_endpoint = state
+                .storage_endpoint
+                .clone()
+                .or_else(|| validated_storage_endpoint.clone());
 
             let fallback_storage: Arc<dyn IngestionProvider> = if table_is_local {
                 Arc::new(holonomy_core::ingestion::local_file_provider::LocalFileProvider)
@@ -319,13 +399,7 @@ pub fn iceberg_scan_planned(
                 Arc::new(DisabledIngestionProvider)
             } else {
                 let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-                if let Some(ep) = validated_storage_endpoint.as_deref().or({
-                    if config.storage.endpoint.is_empty() {
-                        None
-                    } else {
-                        Some(config.storage.endpoint.as_str())
-                    }
-                }) {
+                if let Some(ep) = effective_endpoint.as_deref() {
                     loader = loader.endpoint_url(ep);
                 }
                 if let Some(reg) = cleaned_storage_region.as_deref().or({
@@ -347,7 +421,8 @@ pub fn iceberg_scan_planned(
                 state.crypto_manager.clone(),
                 state.policy_manager.clone(),
                 state.governance_manager.clone(),
-            );
+            )
+            .with_storage_endpoint(effective_endpoint);
 
             orchestrator
                 .scan_iceberg_table(
@@ -405,9 +480,6 @@ pub fn iceberg_write_data_file(
     storage_region: Option<String>,
 ) -> PyResult<String> {
     let config = holonomy_core::config::resolver::get_config();
-    let user_ctx_str = user_context.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("MissingIdentityError: user_context is required")
-    })?;
     let field_id_map: HashMap<String, i32> =
         serde_json::from_str(&field_id_map_json).map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("Invalid field_id_map_json: {}", e))
@@ -456,12 +528,25 @@ pub fn iceberg_write_data_file(
         });
 
     let rt = crate::get_runtime();
-    let state = crate::get_engine_state().map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let state = holonomy_core::runtime::get_engine_state()
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
     let reader_inner: Box<dyn RecordBatchReader + Send> = Box::new(batch_reader.0);
     let has_vended = vended_credentials.is_some();
 
     let result = py.detach(|| {
         rt.block_on(async move {
+            let user_ctx = holonomy_core::runtime::resolve_caller_context(
+                user_context.as_deref(),
+                Some(&target_file_uri),
+                config,
+            )
+            .await?;
+
+            let effective_endpoint = state
+                .storage_endpoint
+                .clone()
+                .or_else(|| validated_storage_endpoint.clone());
+
             let uploader: Arc<dyn StorageUploader> = if let Some(local_path) = decoded_local_target
             {
                 Arc::new(LocalAtomicFileUploader {
@@ -470,13 +555,6 @@ pub fn iceberg_write_data_file(
             } else if has_vended {
                 Arc::new(FailClosedFallbackUploader)
             } else {
-                let storage_endpoint = validated_storage_endpoint.or_else(|| {
-                    if config.storage.endpoint.is_empty() {
-                        None
-                    } else {
-                        Some(config.storage.endpoint.clone())
-                    }
-                });
                 let storage_region = cleaned_storage_region.or_else(|| {
                     if config.storage.region.is_empty() {
                         None
@@ -485,19 +563,20 @@ pub fn iceberg_write_data_file(
                     }
                 });
                 let (bucket, _key, endpoint) =
-                    crate::parse_target(&target_file_uri, storage_endpoint);
+                    crate::parse_target(&target_file_uri, effective_endpoint.clone());
                 Arc::new(
                     S3MultipartUploader::new(bucket, endpoint, storage_region, None, None).await,
                 )
             };
 
-            let orchestrator = WriteOrchestrator::new(
-                state.audit_buffer.clone(),
-                state.crypto_manager.clone(),
-                uploader,
-                state.governance_manager.clone(),
-                state.policy_manager.clone(),
-            );
+            let orchestrator = WriteOrchestrator::from_engine_state(state, uploader)
+                .with_runtime_config(
+                    state.default_kms_key_id.clone(),
+                    state.kms_key_aliases.clone(),
+                    state.is_mock_kms(),
+                    state.is_mock_auth(),
+                    effective_endpoint,
+                );
 
             let request = IcebergTableWriteRequest {
                 table_identifier,
@@ -514,7 +593,7 @@ pub fn iceberg_write_data_file(
                     reader_inner,
                     &request,
                     purpose.as_deref(),
-                    &user_ctx_str,
+                    &user_ctx,
                     contract_json.as_deref(),
                 )
                 .await

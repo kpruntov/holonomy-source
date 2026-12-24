@@ -266,9 +266,13 @@ async fn setup_orchestrators(
     write_orchestrator
         .write(
             &batch,
-            "mock://complex",
+            "s3://mock-bucket/complex",
             Some("purpose"),
-            "user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("user_hash".to_string()),
+                trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::Declared,
+                ..Default::default()
+            },
             Some(contract_json),
         )
         .await
@@ -288,7 +292,8 @@ async fn setup_orchestrators(
         crypto_manager.clone(),
         policy_manager.clone(),
         governance_manager.clone(),
-    );
+    )
+    .with_storage_endpoint(Some("http://127.0.0.1:9000".to_string()));
 
     let read_orchestrator = ReadOrchestrator::new(
         audit_buffer.clone(),
@@ -296,7 +301,8 @@ async fn setup_orchestrators(
         crypto_manager.clone(),
         policy_manager.clone(),
         governance_manager.clone(),
-    );
+    )
+    .with_storage_endpoint(Some("http://127.0.0.1:9000".to_string()));
 
     (s3_client, scan_orchestrator, read_orchestrator)
 }
@@ -308,7 +314,7 @@ async fn test_usecase_1_read_without_decryption_fails() {
 
     let result = read_orchestrator
         .read(
-            "mock://complex/sens_3",
+            "s3://mock-bucket/complex/sens_3",
             Some("purpose"),
             &holonomy_core::auth::jwt_validator::UserContext {
                 sub: Some("user_hash".to_string()),
@@ -316,6 +322,7 @@ async fn test_usecase_1_read_without_decryption_fails() {
                 email: None,
                 principals: vec!["admin".to_string()],
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             "sens_3",
             None,
@@ -350,7 +357,7 @@ async fn test_usecase_2_scan_8_columns() {
 
     let scan_reader = scan_orchestrator
         .scan(
-            vec!["mock://complex".to_string()],
+            vec!["s3://mock-bucket/complex".to_string()],
             Some("purpose"),
             &holonomy_core::auth::jwt_validator::UserContext {
                 sub: Some("hash".to_string()),
@@ -358,6 +365,7 @@ async fn test_usecase_2_scan_8_columns() {
                 email: None,
                 principals: vec!["admin".to_string()],
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             Some(cols),
             &[],
@@ -418,7 +426,7 @@ async fn test_usecase_3_scan_with_filters() {
 
     let scan_reader = scan_orchestrator
         .scan(
-            vec!["mock://complex".to_string()],
+            vec!["s3://mock-bucket/complex".to_string()],
             Some("purpose"),
             &holonomy_core::auth::jwt_validator::UserContext {
                 sub: Some("hash".to_string()),
@@ -426,6 +434,7 @@ async fn test_usecase_3_scan_with_filters() {
                 email: None,
                 principals: vec!["admin".to_string()],
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             Some(cols),
             &filters,

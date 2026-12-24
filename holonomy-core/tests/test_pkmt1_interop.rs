@@ -661,6 +661,22 @@ fn test_table_scoped_policy_and_contract_resolution() {
         &signing_key,
         json!({
             "version": "1.0",
+            "roles": {},
+            "encryption": { "mode": "guardrail_only" }
+        }),
+    );
+    let empty_enc_env = sign_policy_envelope(
+        &signing_key,
+        json!({
+            "version": "1.0",
+            "roles": {},
+            "encryption": {}
+        }),
+    );
+    let omitted_enc_env = sign_policy_envelope(
+        &signing_key,
+        json!({
+            "version": "1.0",
             "roles": {}
         }),
     );
@@ -686,6 +702,14 @@ fn test_table_scoped_policy_and_contract_resolution() {
         "s3://bucket/warehouse/db/forged/__table__".to_string(),
         vec![(PolicyLevel::Local, forged_env)],
     );
+    policy_entries.insert(
+        "s3://bucket/warehouse/db/empty_enc/__table__".to_string(),
+        vec![(PolicyLevel::Local, empty_enc_env)],
+    );
+    policy_entries.insert(
+        "s3://bucket/warehouse/db/omitted_enc/__table__".to_string(),
+        vec![(PolicyLevel::Local, omitted_enc_env)],
+    );
 
     let policy_manager = PolicyManager::with_public_key(
         Arc::new(MapPolicyProvider {
@@ -699,14 +723,24 @@ fn test_table_scoped_policy_and_contract_resolution() {
         .unwrap();
     assert_eq!(mode_required, TableEncryptionMode::Required);
 
-    // Falls back from undiscovered location to table identifier
-    let (_, mode_soft) = policy_manager
+    // Explicit `encryption.mode = "guardrail_only"` falls back from undiscovered location to table identifier
+    let (_, mode_guardrail) = policy_manager
         .resolve_table_scoped_policy(
             "s3://bucket/warehouse/analytics/events",
             Some("analytics.events"),
         )
         .unwrap();
-    assert_eq!(mode_soft, TableEncryptionMode::ExplicitSoftMigration);
+    assert_eq!(mode_guardrail, TableEncryptionMode::GuardrailOnly);
+
+    // Empty or omitted encryption blocks MUST classify as Required (fail-closed)
+    let (_, mode_empty) = policy_manager
+        .resolve_table_scoped_policy("s3://bucket/warehouse/db/empty_enc", None)
+        .unwrap();
+    assert_eq!(mode_empty, TableEncryptionMode::Required);
+    let (_, mode_omitted) = policy_manager
+        .resolve_table_scoped_policy("s3://bucket/warehouse/db/omitted_enc", None)
+        .unwrap();
+    assert_eq!(mode_omitted, TableEncryptionMode::Required);
 
     // Forged signature MUST fail closed without falling back
     let forged_err = policy_manager

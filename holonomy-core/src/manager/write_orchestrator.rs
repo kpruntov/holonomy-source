@@ -7,8 +7,11 @@
 // @trace TASK-122
 
 use crate::audit::ring_buffer::{Action, AuditEvent, AuditRingBuffer};
+use crate::auth::jwt_validator::{IdentityTrustLevel, UserContext};
+use crate::crypto::pkmt1::KeyMaterialFormat;
 use crate::crypto::pme_encrypt::{PmeEncryptor, S3MultipartUploader, StorageUploader, StreamItem};
 use crate::linter::validator::{DataContract, LinterError, Validator};
+use crate::local_kms::mock_guard::guard_mock_target;
 use crate::manager::crypto_manager::CryptoManager;
 use crate::manager::governance_manager::GovernanceManager;
 use crate::manager::policy_manager::{PolicyManager, TableEncryptionMode};
@@ -18,6 +21,7 @@ use arrow::array::RecordBatchReader;
 use arrow::record_batch::RecordBatch;
 use chrono::Utc;
 use parquet::arrow::ArrowWriter;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
@@ -28,6 +32,7 @@ struct ChannelWriter {
     chunk_size: usize,
     tx: tokio::sync::mpsc::Sender<StreamItem>,
     has_failed: bool,
+    failed_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     bytes_written: Arc<AtomicU64>,
 }
 
@@ -56,7 +61,11 @@ impl std::io::Write for ChannelWriter {
 
 impl ChannelWriter {
     fn flush_final(&mut self) {
-        if !self.buffer.is_empty() && !self.has_failed {
+        let externally_failed = self
+            .failed_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed));
+        if !self.buffer.is_empty() && !self.has_failed && !externally_failed {
             let chunk = std::mem::take(&mut self.buffer);
             if self.tx.blocking_send(StreamItem::Data(chunk)).is_err() {
                 self.has_failed = true;
@@ -85,6 +94,8 @@ pub enum WriteError {
     InvalidContract(String),
     #[error("Linting failed: {0:?}")]
     LintFailed(Vec<LinterError>),
+    #[error("Access Denied: {0}")]
+    AccessDenied(String),
     #[error("Encryption failed: {0}")]
     EncryptionFailed(String),
     #[error("Upload failed: {0}")]
@@ -101,6 +112,11 @@ pub struct WriteOrchestrator {
     uploader: Arc<dyn StorageUploader>,
     governance_manager: Arc<GovernanceManager>,
     policy_manager: Arc<PolicyManager>,
+    default_kms_key_id: Option<String>,
+    kms_key_aliases: HashMap<String, String>,
+    is_mock_kms: bool,
+    is_mock_auth: bool,
+    storage_endpoint: Option<String>,
     pub sidecar_deks: Arc<dashmap::DashMap<String, crate::manager::sidecar::SidecarMetadata>>,
 }
 
@@ -118,8 +134,77 @@ impl WriteOrchestrator {
             uploader,
             governance_manager,
             policy_manager,
+            default_kms_key_id: None,
+            kms_key_aliases: HashMap::new(),
+            is_mock_kms: false,
+            is_mock_auth: false,
+            storage_endpoint: None,
             sidecar_deks: Arc::new(dashmap::DashMap::new()),
         }
+    }
+
+    /// Attaches runtime KMS key-alias routing and mock-guard posture settings.
+    pub fn with_runtime_config(
+        mut self,
+        default_kms_key_id: Option<String>,
+        kms_key_aliases: HashMap<String, String>,
+        is_mock_kms: bool,
+        is_mock_auth: bool,
+        storage_endpoint: Option<String>,
+    ) -> Self {
+        self.default_kms_key_id = default_kms_key_id;
+        self.kms_key_aliases = kms_key_aliases;
+        self.is_mock_kms = is_mock_kms;
+        self.is_mock_auth = is_mock_auth;
+        self.storage_endpoint = storage_endpoint;
+        self
+    }
+
+    /// Constructs a `WriteOrchestrator` wired directly from the shared `EngineState`.
+    pub fn from_engine_state(
+        state: &crate::runtime::EngineState,
+        uploader: Arc<dyn StorageUploader>,
+    ) -> Self {
+        Self::new(
+            state.audit_buffer.clone(),
+            state.crypto_manager.clone(),
+            uploader,
+            state.governance_manager.clone(),
+            state.policy_manager.clone(),
+        )
+        .with_runtime_config(
+            state.default_kms_key_id.clone(),
+            state.kms_key_aliases.clone(),
+            state.is_mock_kms(),
+            state.is_mock_auth(),
+            state.storage_endpoint.clone(),
+        )
+    }
+
+    fn tags_for_column<'a>(contract: &'a DataContract, col_name: &str) -> &'a [String] {
+        contract
+            .columns
+            .iter()
+            .find(|c| c.name == col_name)
+            .and_then(|c| c.tags.as_deref())
+            .unwrap_or(&[])
+    }
+
+    fn enforce_mock_guard_if_active(
+        &self,
+        user_ctx: &UserContext,
+        target_uri: &str,
+        effective_endpoint: Option<&str>,
+    ) -> Result<(), WriteError> {
+        if self.is_mock_kms
+            || self.is_mock_auth
+            || self.crypto_manager.requires_target_uri_guard()
+            || user_ctx.trust_level == IdentityTrustLevel::Mock
+        {
+            guard_mock_target(Some(target_uri), effective_endpoint, "Write")
+                .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
+        }
+        Ok(())
     }
 
     // @trace TASK-057
@@ -128,22 +213,23 @@ impl WriteOrchestrator {
         batch: &RecordBatch,
         target: &str,
         purpose: Option<&str>,
-        user_hash: &str,
+        user_ctx: &UserContext,
         explicit_contract_json: Option<&str>,
     ) -> Result<(), WriteError> {
+        let user_hash = user_ctx.identity();
         let valid_purpose = match purpose {
             Some(p) if !p.trim().is_empty() => p.trim(),
             _ => return Err(WriteError::MissingPurpose),
         };
 
-        // Step 2 & 3: Validate (Hierarchical Contract Resolution)
+        // Step 2 & 3: Validate (Hierarchical Contract Resolution: Registry > explicit > local fallback)
         let contract_str = if let Some(canonical) = self.governance_manager.resolve_contract(target)
         {
             canonical
-        } else if let Ok(local_file) = std::fs::read_to_string(".holonomy_contract.json") {
-            local_file
         } else if let Some(explicit) = explicit_contract_json {
             explicit.to_string()
+        } else if let Ok(local_file) = std::fs::read_to_string(".holonomy_contract.json") {
+            local_file
         } else {
             return Err(WriteError::MissingContract);
         };
@@ -166,81 +252,145 @@ impl WriteOrchestrator {
             .merge_layers(&discovered_policies)
             .map_err(|e| WriteError::EncryptionFailed(format!("Policy merge failed: {}", e)))?;
 
+        // Enforce credential purpose & TTL bounds identically on writes and reads.
+        GovernanceManager::check_credential_constraints(
+            user_ctx,
+            &merged_policy,
+            Some(valid_purpose),
+        )
+        .map_err(|e| WriteError::AccessDenied(e.to_string()))?;
+
         // @trace TASK-071
         let mut columns_to_encrypt = self
             .policy_manager
             .resolve_columns_to_encrypt(&validator.contract, &merged_policy);
         columns_to_encrypt.retain(|col| batch.schema().field_with_name(col).is_ok());
 
-        let _partition_root = if let Some(idx) = target.rfind('/') {
-            &target[..idx]
-        } else {
-            target
-        };
-        // @trace TASK-070
-        let footer_dek = PmeEncryptor::generate_or_get_dek(
-            &self.crypto_manager,
-            validator.contract.name.as_str(),
-            valid_purpose,
-            "__footer__",
-            user_hash,
-        )
-        .await
-        .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
+        let encryption_mode = PolicyManager::classify_encryption_mode(&merged_policy);
+        let should_encrypt =
+            !columns_to_encrypt.is_empty() || encryption_mode == TableEncryptionMode::Required;
 
-        let mut column_deks = std::collections::HashMap::new();
-        let mut wrapped_column_deks = std::collections::HashMap::new();
-        for col in columns_to_encrypt {
-            let col_dek = PmeEncryptor::generate_or_get_dek(
+        self.enforce_mock_guard_if_active(user_ctx, target, self.storage_endpoint.as_deref())?;
+
+        let partition_root = if let Some(idx) = target.rfind('/') {
+            target[..idx].trim_end_matches('/')
+        } else {
+            target.trim_end_matches('/')
+        };
+
+        let mut props_builder = if should_encrypt {
+            let footer_key_id = PolicyManager::resolve_footer_key_id(
+                &merged_policy,
+                &self.kms_key_aliases,
+                self.default_kms_key_id.as_deref(),
+            )
+            .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
+
+            // @trace TASK-070
+            let footer_dek = PmeEncryptor::generate_or_get_dek_for_format_with_target(
                 &self.crypto_manager,
                 validator.contract.name.as_str(),
                 valid_purpose,
-                &col,
-                user_hash,
+                "__footer__",
+                &user_hash,
+                KeyMaterialFormat::Holonomy,
+                footer_key_id.as_deref(),
+                Some(target),
             )
             .await
             .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
-            column_deks.insert(col.clone(), col_dek.plaintext);
-            wrapped_column_deks.insert(col, col_dek.wrapped);
-        }
 
-        use crate::manager::sidecar::SidecarKeyEntry;
-        use base64::Engine;
+            let mut column_deks = HashMap::new();
+            let mut wrapped_column_deks = HashMap::new();
+            let mut column_master_key_ids = HashMap::new();
+            for col in &columns_to_encrypt {
+                let tags = Self::tags_for_column(&validator.contract, col);
+                let col_key_id = PolicyManager::resolve_column_key_id(
+                    &merged_policy,
+                    col,
+                    tags,
+                    &self.kms_key_aliases,
+                    self.default_kms_key_id.as_deref(),
+                )
+                .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
 
-        let mut keys_to_append = vec![SidecarKeyEntry {
-            purpose: valid_purpose.to_string(),
-            column: "__footer__".to_string(),
-            wrapped_dek: base64::engine::general_purpose::STANDARD.encode(&footer_dek.wrapped),
-        }];
-
-        for (col, dek) in &wrapped_column_deks {
-            keys_to_append.push(SidecarKeyEntry {
-                purpose: valid_purpose.to_string(),
-                column: col.clone(),
-                wrapped_dek: base64::engine::general_purpose::STANDARD.encode(dek),
-            });
-        }
-
-        {
-            let mut sidecar = self
-                .sidecar_deks
-                .entry(_partition_root.to_string())
-                .or_default();
-            for key in keys_to_append {
-                if !sidecar.keys.contains(&key) {
-                    sidecar.keys.push(key);
+                let col_dek = PmeEncryptor::generate_or_get_dek_for_format_with_target(
+                    &self.crypto_manager,
+                    validator.contract.name.as_str(),
+                    valid_purpose,
+                    col,
+                    &user_hash,
+                    KeyMaterialFormat::Holonomy,
+                    col_key_id.as_deref(),
+                    Some(target),
+                )
+                .await
+                .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
+                column_deks.insert(col.clone(), col_dek.plaintext);
+                wrapped_column_deks.insert(col.clone(), col_dek.wrapped);
+                if let Some(kid) = col_key_id {
+                    column_master_key_ids.insert(col.clone(), kid);
                 }
             }
-        }
 
-        let encryptor = PmeEncryptor::new(
-            validator.contract.name.clone(),
-            footer_dek.plaintext,
-            footer_dek.wrapped,
-            column_deks,
-            wrapped_column_deks,
-        );
-        let mut props_builder = encryptor.get_writer_properties_builder();
+            use crate::manager::sidecar::SidecarKeyEntry;
+            use base64::Engine;
+
+            let make_aad = |col_name: &str| {
+                let mut aad = std::collections::BTreeMap::new();
+                aad.insert("tool".to_string(), "holonomy".to_string());
+                aad.insert("dataset".to_string(), validator.contract.name.clone());
+                aad.insert("column".to_string(), col_name.to_string());
+                aad
+            };
+
+            let mut keys_to_append = vec![SidecarKeyEntry {
+                purpose: valid_purpose.to_string(),
+                column: "__footer__".to_string(),
+                wrapped_dek: base64::engine::general_purpose::STANDARD.encode(&footer_dek.wrapped),
+                master_key_id: footer_key_id.clone(),
+                aad: Some(make_aad("__footer__")),
+            }];
+
+            for (col, dek) in &wrapped_column_deks {
+                keys_to_append.push(SidecarKeyEntry {
+                    purpose: valid_purpose.to_string(),
+                    column: col.clone(),
+                    wrapped_dek: base64::engine::general_purpose::STANDARD.encode(dek),
+                    master_key_id: column_master_key_ids
+                        .get(col)
+                        .cloned()
+                        .or_else(|| footer_key_id.clone()),
+                    aad: Some(make_aad(col)),
+                });
+            }
+
+            {
+                let mut sidecar = self
+                    .sidecar_deks
+                    .entry(partition_root.to_string())
+                    .or_default();
+                for key in keys_to_append {
+                    if !sidecar.keys.contains(&key) {
+                        sidecar.keys.push(key);
+                    }
+                }
+            }
+
+            let encryptor = PmeEncryptor::new(
+                validator.contract.name.clone(),
+                footer_dek.plaintext,
+                footer_dek.wrapped,
+                column_deks,
+                wrapped_column_deks,
+            )
+            .with_master_key_id(footer_key_id)
+            .with_column_master_key_ids(column_master_key_ids);
+            encryptor.get_writer_properties_builder()
+        } else {
+            parquet::file::properties::WriterProperties::builder()
+                .set_writer_version(parquet::file::properties::WriterVersion::PARQUET_2_0)
+        };
 
         // Extract semantic tags from DataContract and inject into KeyValue metadata
         let kv_metadata = Self::build_tags_kv_metadata(&validator.contract);
@@ -268,6 +418,7 @@ impl WriteOrchestrator {
                 chunk_size,
                 tx: tx_clone.clone(),
                 has_failed: false,
+                failed_flag: None,
                 bytes_written: bytes_written_clone,
             };
 
@@ -289,7 +440,8 @@ impl WriteOrchestrator {
         // Step 8: Record write audit event *before* remote side effect
         let event = AuditEvent {
             timestamp: Utc::now(),
-            user_hash: user_hash.to_string(),
+            user_hash,
+            trust_level: user_ctx.trust_level,
             file_signature: target.to_string(),
             accessed_columns: None,
             business_purpose: valid_purpose.to_string(),
@@ -384,7 +536,7 @@ impl WriteOrchestrator {
         batch: &RecordBatch,
         request: &IcebergTableWriteRequest,
         purpose: Option<&str>,
-        user_hash: &str,
+        user_ctx: &UserContext,
         explicit_contract_json: Option<&str>,
     ) -> Result<WrittenTableDataFile, WriteError> {
         let reader: Box<dyn RecordBatchReader + Send> =
@@ -396,7 +548,7 @@ impl WriteOrchestrator {
             reader,
             request,
             purpose,
-            user_hash,
+            user_ctx,
             explicit_contract_json,
         )
         .await
@@ -409,9 +561,10 @@ impl WriteOrchestrator {
         mut reader: Box<dyn RecordBatchReader + Send>,
         request: &IcebergTableWriteRequest,
         purpose: Option<&str>,
-        user_hash: &str,
+        user_ctx: &UserContext,
         explicit_contract_json: Option<&str>,
     ) -> Result<WrittenTableDataFile, WriteError> {
+        let user_hash = user_ctx.identity();
         let valid_purpose = match purpose {
             Some(p) if !p.trim().is_empty() => p.trim(),
             _ => return Err(WriteError::MissingPurpose),
@@ -461,6 +614,13 @@ impl WriteOrchestrator {
                 WriteError::EncryptionFailed(format!("Policy resolution failed: {}", e))
             })?;
 
+        GovernanceManager::check_credential_constraints(
+            user_ctx,
+            &merged_policy,
+            Some(valid_purpose),
+        )
+        .map_err(|e| WriteError::AccessDenied(e.to_string()))?;
+
         let annotated_schema =
             embed_parquet_field_ids(first_batch.schema().as_ref(), &request.field_id_map)
                 .map_err(|e| WriteError::SerializationError(e.to_string()))?;
@@ -479,35 +639,71 @@ impl WriteOrchestrator {
             request.vended_credentials.is_some(),
         )?;
 
+        let effective_endpoint = match &request.vended_credentials {
+            Some(vended) => vended.endpoint.as_deref(),
+            None => self.storage_endpoint.as_deref(),
+        };
+        self.enforce_mock_guard_if_active(user_ctx, &request.target_file_uri, effective_endpoint)?;
+
         let mut props_builder = if should_encrypt {
-            let footer_dek = PmeEncryptor::generate_or_get_dek_for_format(
+            let default_kid = request
+                .master_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(self.default_kms_key_id.as_deref());
+
+            let footer_key_id = PolicyManager::resolve_footer_key_id(
+                &merged_policy,
+                &self.kms_key_aliases,
+                default_kid,
+            )
+            .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
+
+            let footer_dek = PmeEncryptor::generate_or_get_dek_for_format_with_target(
                 &self.crypto_manager,
                 validator.contract.name.as_str(),
                 valid_purpose,
                 "__footer__",
-                user_hash,
+                &user_hash,
                 request.key_material_format,
-                request.master_key_id.as_deref(),
+                footer_key_id.as_deref(),
+                Some(&request.target_file_uri),
             )
             .await
             .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
 
-            let mut column_deks = std::collections::HashMap::new();
-            let mut wrapped_column_deks = std::collections::HashMap::new();
+            let mut column_deks = HashMap::new();
+            let mut wrapped_column_deks = HashMap::new();
+            let mut column_master_key_ids = HashMap::new();
             for col in &columns_to_encrypt {
-                let col_dek = PmeEncryptor::generate_or_get_dek_for_format(
+                let tags = Self::tags_for_column(&validator.contract, col);
+                let col_key_id = PolicyManager::resolve_column_key_id(
+                    &merged_policy,
+                    col,
+                    tags,
+                    &self.kms_key_aliases,
+                    default_kid,
+                )
+                .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
+
+                let col_dek = PmeEncryptor::generate_or_get_dek_for_format_with_target(
                     &self.crypto_manager,
                     validator.contract.name.as_str(),
                     valid_purpose,
                     col,
-                    user_hash,
+                    &user_hash,
                     request.key_material_format,
-                    request.master_key_id.as_deref(),
+                    col_key_id.as_deref(),
+                    Some(&request.target_file_uri),
                 )
                 .await
                 .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
                 column_deks.insert(col.clone(), col_dek.plaintext);
                 wrapped_column_deks.insert(col.clone(), col_dek.wrapped);
+                if let Some(kid) = col_key_id {
+                    column_master_key_ids.insert(col.clone(), kid);
+                }
             }
 
             let mut encryptor = PmeEncryptor::new(
@@ -517,10 +713,11 @@ impl WriteOrchestrator {
                 column_deks,
                 wrapped_column_deks,
             )
+            .with_master_key_id(footer_key_id.clone())
+            .with_column_master_key_ids(column_master_key_ids)
             .with_max_row_group_row_count(Some(1_048_576));
-            if request.key_material_format == crate::crypto::pkmt1::KeyMaterialFormat::Pkmt1 {
-                let master_key_id = request
-                    .master_key_id
+            if request.key_material_format == KeyMaterialFormat::Pkmt1 {
+                let master_key_id = footer_key_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -554,6 +751,8 @@ impl WriteOrchestrator {
         let bytes_written_clone = bytes_written.clone();
         let rows_written = Arc::new(AtomicU64::new(0));
         let rows_written_clone = rows_written.clone();
+        let stream_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream_failed_clone = stream_failed.clone();
 
         let schema_clone = annotated_schema.clone();
         let tx_clone = tx.clone();
@@ -563,53 +762,56 @@ impl WriteOrchestrator {
                 chunk_size,
                 tx: tx_clone.clone(),
                 has_failed: false,
+                failed_flag: Some(stream_failed_clone.clone()),
                 bytes_written: bytes_written_clone,
             };
 
             let mut writer = ArrowWriter::try_new(writer_sink, schema_clone.clone(), Some(props))
-                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+                .map_err(|e| {
+                stream_failed_clone.store(true, Ordering::Relaxed);
+                WriteError::SerializationError(e.to_string())
+            })?;
 
             let mut write_annotated = |raw_batch: RecordBatch| -> Result<(), WriteError> {
                 rows_written_clone.fetch_add(raw_batch.num_rows() as u64, Ordering::Relaxed);
                 let annotated =
                     RecordBatch::try_new(schema_clone.clone(), raw_batch.columns().to_vec())
-                        .map_err(|e| WriteError::SerializationError(e.to_string()))?;
-                writer
-                    .write(&annotated)
-                    .map_err(|e| WriteError::SerializationError(e.to_string()))
+                        .map_err(|e| {
+                            stream_failed_clone.store(true, Ordering::Relaxed);
+                            WriteError::SerializationError(e.to_string())
+                        })?;
+                writer.write(&annotated).map_err(|e| {
+                    stream_failed_clone.store(true, Ordering::Relaxed);
+                    WriteError::SerializationError(e.to_string())
+                })
             };
 
             write_annotated(first_batch)?;
 
             for next in reader {
-                let batch = next.map_err(|e| WriteError::SerializationError(e.to_string()))?;
+                let batch = next.map_err(|e| {
+                    stream_failed_clone.store(true, Ordering::Relaxed);
+                    WriteError::SerializationError(e.to_string())
+                })?;
                 if batch.num_rows() == 0 {
                     continue;
                 }
                 let batch_errors = validator.validate(&batch);
                 if !batch_errors.is_empty() {
+                    stream_failed_clone.store(true, Ordering::Relaxed);
                     return Err(WriteError::LintFailed(batch_errors));
                 }
                 write_annotated(batch)?;
             }
 
-            writer
-                .close()
-                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+            writer.close().map_err(|e| {
+                stream_failed_clone.store(true, Ordering::Relaxed);
+                WriteError::SerializationError(e.to_string())
+            })?;
 
             let _ = tx_clone.blocking_send(StreamItem::Success);
             Ok::<(), WriteError>(())
         });
-
-        let event = AuditEvent {
-            timestamp: Utc::now(),
-            user_hash: user_hash.to_string(),
-            file_signature: request.target_file_uri.clone(),
-            accessed_columns: None,
-            business_purpose: valid_purpose.to_string(),
-            action: Action::Write,
-        };
-        self.audit_buffer.push(event);
 
         drop(tx);
 
@@ -627,6 +829,17 @@ impl WriteOrchestrator {
         write_res.map_err(|_| WriteError::SerializationError("Task panicked".to_string()))??;
         upload_res.map_err(|e| WriteError::UploadFailed(format!("{:#?}", e)))?;
 
+        let event = AuditEvent {
+            timestamp: Utc::now(),
+            user_hash,
+            trust_level: user_ctx.trust_level,
+            file_signature: request.target_file_uri.clone(),
+            accessed_columns: None,
+            business_purpose: valid_purpose.to_string(),
+            action: Action::Write,
+        };
+        self.audit_buffer.push(event);
+
         Ok(WrittenTableDataFile {
             file_uri: request.target_file_uri.clone(),
             record_count: rows_written.load(Ordering::Relaxed),
@@ -636,18 +849,32 @@ impl WriteOrchestrator {
     }
 
     pub async fn flush_partition(&self, partition_root: &str) -> Result<(), WriteError> {
-        if let Some((_, sidecar)) = self.sidecar_deks.remove(partition_root) {
+        let normalized = partition_root.trim_end_matches('/');
+        if let Some((_, sidecar)) = self.sidecar_deks.remove(normalized) {
+            let target_key = format!("{}/_holonomy_keys.json", normalized);
+            if self.is_mock_kms
+                || self.is_mock_auth
+                || self.crypto_manager.requires_target_uri_guard()
+            {
+                guard_mock_target(
+                    Some(&target_key),
+                    self.storage_endpoint.as_deref(),
+                    "FlushPartition",
+                )
+                .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
+            }
             let json = serde_json::to_string(&sidecar)
                 .map_err(|e| WriteError::SerializationError(e.to_string()))?;
 
-            let target_key = format!(
-                "{}/_holonomy_keys.json",
-                partition_root.trim_end_matches('/')
-            );
-
             let (tx, rx) = tokio::sync::mpsc::channel(2);
-            let _ = tx.send(StreamItem::Data(json.into_bytes())).await;
-            let _ = tx.send(StreamItem::Success).await;
+            tx.send(StreamItem::Data(json.into_bytes()))
+                .await
+                .map_err(|e| {
+                    WriteError::UploadFailed(format!("Sidecar upload channel closed: {}", e))
+                })?;
+            tx.send(StreamItem::Success).await.map_err(|e| {
+                WriteError::UploadFailed(format!("Sidecar upload channel closed: {}", e))
+            })?;
 
             self.uploader
                 .upload_stream(&target_key, rx)

@@ -38,22 +38,26 @@ def _plant_stale_oidc_credentials(home_dir) -> None:
     )
 
 
-def _write_local_redaction_policy(base_dir, principal_name: str) -> None:
+def _write_local_redaction_policy(base_dir, principal_name: str) -> tuple[str, str]:
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
     policies_dir = base_dir / ".holonomy" / "policies"
-    policies_dir.mkdir(parents=True, exist_ok=True)
-    (policies_dir / "demo_policy.json").write_text(
-        json.dumps(
-            {
-                "version": "1.0",
-                "encryption": {"required_columns": ["email"]},
-                "principals": {
-                    principal_name: {
-                        "column_masks": {"email": "REDACT"}
-                    }
-                },
-            }
-        )
+    sk, pk = make_ed25519_keypair(bytes([71]) * 32)
+    write_signed_policy(
+        policies_dir,
+        sk,
+        {
+            "version": "1.0",
+            "encryption": {"required_columns": ["email"]},
+            "principals": {
+                principal_name: {
+                    "column_masks": {"email": "REDACT"}
+                }
+            },
+        },
+        rel_path="holonomy_master_policy.json",
     )
+    return policies_dir.as_uri(), pk
 
 
 @contextmanager
@@ -172,11 +176,13 @@ def _run_isolated(code_str, env_overrides, cwd=None):
 
 def test_python_aws_iam_read_scan_write_without_oidc(tmp_path):
     _plant_stale_oidc_credentials(tmp_path)
-    _write_local_redaction_policy(tmp_path, "DataScientistRole")
+    policy_uri, policy_pk = _write_local_redaction_policy(tmp_path, "DataScientistRole")
 
     with _mock_cloud_iam_server() as (server, state):
         base = f"http://127.0.0.1:{server.server_port}"
-        code = """
+        p_aws = (tmp_path / "users_aws.parquet").resolve().as_uri()
+        p_writer = (tmp_path / "users_aws_writer.parquet").resolve().as_uri()
+        code = f"""
             import warnings
             import polars as pl
             import pyarrow as pa
@@ -185,7 +191,8 @@ def test_python_aws_iam_read_scan_write_without_oidc(tmp_path):
 
             holonomy.init(
                 kms_provider="mock",
-                policy_bucket="local",
+                policy_bucket={policy_uri!r},
+                public_key={policy_pk!r},
                 identity_provider="aws_iam",
             )
 
@@ -194,20 +201,20 @@ def test_python_aws_iam_read_scan_write_without_oidc(tmp_path):
                 [pa.array([1, 2]), pa.array(["user@test.com", "admin@test.com"])],
                 schema=schema,
             )
-            contract_json = '{"name": "Users", "version": "1.0", "columns": [{"name": "id", "type": "int64", "required": true}, {"name": "email", "type": "string", "required": true}]}'
+            contract_json = '{{"name": "Users", "version": "1.0", "columns": [{{"name": "id", "type": "int64", "required": true}}, {{"name": "email", "type": "string", "required": true}}]}}'
 
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 holonomy.write(
                     batch=batch,
-                    target="file://users_aws.parquet",
+                    target={p_aws!r},
                     purpose="analytics",
                     contract_json=contract_json,
                 )
             assert not caught, [str(w.message) for w in caught]
 
             arrow_data = holonomy.read(
-                target="file://users_aws.parquet",
+                target={p_aws!r},
                 columns_to_read=["email"],
                 purpose="analytics",
             )
@@ -216,14 +223,14 @@ def test_python_aws_iam_read_scan_write_without_oidc(tmp_path):
             assert all(v not in ("user@test.com", "admin@test.com") for v in emails), emails
 
             with holonomy.Writer(
-                target="file://users_aws_writer.parquet",
+                target={p_writer!r},
                 purpose="analytics",
                 contract_json=contract_json,
             ) as writer:
                 writer.write_batch(batch)
 
             writer_emails = holonomy.read(
-                target="file://users_aws_writer.parquet",
+                target={p_writer!r},
                 columns_to_read=["email"],
                 purpose="analytics",
             ).to_pylist()
@@ -231,7 +238,7 @@ def test_python_aws_iam_read_scan_write_without_oidc(tmp_path):
             assert all(v not in ("user@test.com", "admin@test.com") for v in writer_emails), writer_emails
 
             stream = holonomy.scan(
-                target="file://users_aws.parquet",
+                target={p_aws!r},
                 columns_to_read=["id", "email"],
                 purpose="analytics",
                 filters=pc.field("id") == 1,
@@ -257,11 +264,13 @@ def test_python_aws_iam_read_scan_write_without_oidc(tmp_path):
 
 def test_python_gcp_iam_read_scan_write_without_oidc(tmp_path):
     _plant_stale_oidc_credentials(tmp_path)
-    _write_local_redaction_policy(tmp_path, "etl@my-proj.iam.gserviceaccount.com")
+    policy_uri, policy_pk = _write_local_redaction_policy(tmp_path, "etl@my-proj.iam.gserviceaccount.com")
 
     with _mock_cloud_iam_server() as (server, state):
         tokeninfo_url = f"http://127.0.0.1:{server.server_port}/tokeninfo"
-        code = """
+        p_gcp = (tmp_path / "users_gcp.parquet").resolve().as_uri()
+        p_writer = (tmp_path / "users_gcp_writer.parquet").resolve().as_uri()
+        code = f"""
             import warnings
             import polars as pl
             import pyarrow as pa
@@ -270,7 +279,8 @@ def test_python_gcp_iam_read_scan_write_without_oidc(tmp_path):
 
             holonomy.init(
                 kms_provider="mock",
-                policy_bucket="local",
+                policy_bucket={policy_uri!r},
+                public_key={policy_pk!r},
                 identity_provider="gcp_iam",
                 kms_credential="gcp-e2e-token",
             )
@@ -280,20 +290,20 @@ def test_python_gcp_iam_read_scan_write_without_oidc(tmp_path):
                 [pa.array([1, 2]), pa.array(["user@test.com", "admin@test.com"])],
                 schema=schema,
             )
-            contract_json = '{"name": "Users", "version": "1.0", "columns": [{"name": "id", "type": "int64", "required": true}, {"name": "email", "type": "string", "required": true}]}'
+            contract_json = '{{"name": "Users", "version": "1.0", "columns": [{{"name": "id", "type": "int64", "required": true}}, {{"name": "email", "type": "string", "required": true}}]}}'
 
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 holonomy.write(
                     batch=batch,
-                    target="file://users_gcp.parquet",
+                    target={p_gcp!r},
                     purpose="analytics",
                     contract_json=contract_json,
                 )
             assert not caught, [str(w.message) for w in caught]
 
             arrow_data = holonomy.read(
-                target="file://users_gcp.parquet",
+                target={p_gcp!r},
                 columns_to_read=["email"],
                 purpose="analytics",
             )
@@ -304,14 +314,14 @@ def test_python_gcp_iam_read_scan_write_without_oidc(tmp_path):
             assert holonomy._holonomy._resolve_cloud_iam_identity() == "etl@my-proj.iam.gserviceaccount.com"
 
             with holonomy.Writer(
-                target="file://users_gcp_writer.parquet",
+                target={p_writer!r},
                 purpose="analytics",
                 contract_json=contract_json,
             ) as writer:
                 writer.write_batch(batch)
 
             writer_emails = holonomy.read(
-                target="file://users_gcp_writer.parquet",
+                target={p_writer!r},
                 columns_to_read=["email"],
                 purpose="analytics",
             ).to_pylist()
@@ -319,7 +329,7 @@ def test_python_gcp_iam_read_scan_write_without_oidc(tmp_path):
             assert all(v not in ("user@test.com", "admin@test.com") for v in writer_emails), writer_emails
 
             stream = holonomy.scan(
-                target="file://users_gcp.parquet",
+                target={p_gcp!r},
                 columns_to_read=["id", "email"],
                 purpose="analytics",
                 filters=pc.field("id") == 2,
@@ -343,12 +353,12 @@ def test_python_gcp_iam_read_scan_write_without_oidc(tmp_path):
 @pytest.mark.parametrize("provider", ["aws_iam", "gcp_iam"])
 def test_python_cloud_iam_fails_closed_on_rejected_credentials(tmp_path, provider):
     _plant_stale_oidc_credentials(tmp_path)
-    _write_local_redaction_policy(tmp_path, "DataScientistRole")
+    policy_uri, policy_pk = _write_local_redaction_policy(tmp_path, "DataScientistRole")
 
     with _mock_cloud_iam_server(sts_status=403, gcp_status=401) as (server, _state):
         base = f"http://127.0.0.1:{server.server_port}"
         if provider == "aws_iam":
-            init_call = 'holonomy.init(kms_provider="mock", policy_bucket="local", identity_provider="aws_iam")'
+            init_call = f'holonomy.init(kms_provider="mock", policy_bucket={policy_uri!r}, public_key={policy_pk!r}, identity_provider="aws_iam")'
             expected_err_sub = "AWS IAM identity resolution failed"
             env_extra = {
                 "HOLONOMY_STS_ENDPOINT": base,
@@ -357,7 +367,7 @@ def test_python_cloud_iam_fails_closed_on_rejected_credentials(tmp_path, provide
                 "AWS_REGION": "us-east-1",
             }
         else:
-            init_call = 'holonomy.init(kms_provider="mock", policy_bucket="local", identity_provider="gcp_iam", kms_credential="bad-gcp-token")'
+            init_call = f'holonomy.init(kms_provider="mock", policy_bucket={policy_uri!r}, public_key={policy_pk!r}, identity_provider="gcp_iam", kms_credential="bad-gcp-token")'
             expected_err_sub = "GCP IAM tokeninfo rejected credentials"
             env_extra = {
                 "HOLONOMY_GCP_TOKENINFO_URL": f"{base}/tokeninfo",
@@ -412,7 +422,7 @@ def test_python_invalid_identity_provider_fails_fast(tmp_path):
 
 def test_python_iceberg_write_and_scan_under_aws_iam(tmp_path):
     _plant_stale_oidc_credentials(tmp_path)
-    _write_local_redaction_policy(tmp_path, "DataScientistRole")
+    policy_uri, policy_pk = _write_local_redaction_policy(tmp_path, "DataScientistRole")
 
     with _mock_cloud_iam_server() as (server, state):
         base = f"http://127.0.0.1:{server.server_port}"
@@ -426,7 +436,8 @@ def test_python_iceberg_write_and_scan_under_aws_iam(tmp_path):
 
             holonomy.init(
                 kms_provider="mock",
-                policy_bucket="local",
+                policy_bucket={policy_uri!r},
+                public_key={policy_pk!r},
                 identity_provider="aws_iam",
             )
 
@@ -456,7 +467,7 @@ def test_python_iceberg_write_and_scan_under_aws_iam(tmp_path):
                 mode="append",
                 purpose="analytics",
                 contract_json=contract_json,
-                master_key_id="alias/test-iceberg-aws-iam",
+                master_key_id="mock-iceberg-aws-iam",
             )
 
             out = holonomy.read_iceberg(

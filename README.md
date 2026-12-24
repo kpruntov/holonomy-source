@@ -14,7 +14,8 @@ KMS is the hard security boundary; in-process masking and telemetry are pragmati
 ![Holonomy Demo](Holonomy_demo.gif)
 
 **Supported Stack:**
-- **KMS:** AWS KMS, GCP KMS, HashiCorp Vault (experimental).
+- **KMS:** AWS KMS, GCP KMS, HashiCorp Vault (experimental), self-managed `keyfile`/`env`, write-only `age` X25519, guardrail-only `none`, and guarded `mock` (localhost/`file:///` only).
+- **Auth:** `oidc` (default), `aws_iam`, `gcp_iam`, offline `signed_token`, `declared`, and guarded `mock`.
 - **Storage:** Local file systems and S3-compatible object storage (AWS S3, Cloudflare R2, catalog-vended S3 STS).
 - **Format:** Apache Parquet (using Parquet Modular Encryption & `PKMT1`) and Apache Iceberg tables (`holonomy[iceberg]`, CoW + MoR).
 - **Compute:** Zero-copy Arrow handoff to Polars, DuckDB, Pandas, and PyArrow.
@@ -42,41 +43,74 @@ uv add "holonomy[iceberg]"
 
 ## Quick Start
 
-Holonomy includes a zero-config local development mode. You can copy-paste this block and run it immediately without setting up any cloud infrastructure!
+Start with **Tier 0 (Guardrail-Only)** locally in seconds — no cloud account, OIDC IdP, or key generation needed. (See [Getting Started](https://github.com/kpruntov/holonomy-source/blob/main/docs/getting_started.md) for **Tier 1** encrypted `keyfile`/`age` + signed policies and **Tier 2** cloud KMS/OIDC.)
 
 ```python
+import json
+import tempfile
+from pathlib import Path
+
 import holonomy
-import pyarrow as pa
 import polars as pl
+import pyarrow as pa
 
-# 1. Initialize local dev mode (Mock KMS and Mock Identity)
-holonomy.init(kms_provider="mock", policy_bucket="local", identity_provider="mock")
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    policy_dir = root / "policies"
+    policy_dir.mkdir()
+    (policy_dir / "holonomy_master_policy.json").write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "encryption": {"mode": "guardrail_only"},
+                "principals": {
+                    "data-science-role": {"column_masks": {"email": "REDACT"}},
+                },
+            }
+        )
+    )
+    target_uri = (root / "users.parquet").resolve().as_uri()
 
-# 2. Create sensitive dummy data
-batch = pa.RecordBatch.from_arrays(
-    [pa.array([1, 2]), pa.array(["alice@test.com", "bob@test.com"])], 
-    names=["id", "email"]
-)
+    # 1. Initialize Tier 0 local guardrail-only mode (no KMS, unsigned local policy opt-in)
+    holonomy.init(
+        kms_provider="none",
+        policy_bucket=policy_dir.as_uri(),
+        allow_unsigned_local=True,
+        identity_provider="declared",
+    )
 
-# 3. Securely write data (Locally encrypts with Parquet Modular Encryption)
-contract = '{"name": "Users", "version": "1.0", "columns": [{"name": "id", "type": "int64", "required": true}, {"name": "email", "type": "string", "required": true}]}'
-holonomy.write(
-    batch=batch, 
-    target="file:///tmp/users.parquet",
-    purpose="data-engineering",
-    contract_json=contract
-)
+    # 2. Create sample data & write with contract validation
+    batch = pa.RecordBatch.from_arrays(
+        [pa.array([1, 2], type=pa.int64()), pa.array(["alice@test.com", "bob@test.com"])],
+        names=["id", "email"],
+    )
+    contract = json.dumps(
+        {
+            "name": "Users",
+            "version": "1.0",
+            "columns": [
+                {"name": "id", "type": "int64", "required": True},
+                {"name": "email", "type": "string", "required": True},
+            ],
+        }
+    )
+    holonomy.write(
+        batch=batch,
+        target=target_uri,
+        user_context="data-eng-role",
+        purpose="data-engineering",
+        contract_json=contract,
+    )
 
-# 4. Securely read data (Decrypts locally and dynamically enforces Data Masking)
-arrow_data = holonomy.read(
-    target="file:///tmp/users.parquet", 
-    columns_to_read=["email"],
-    purpose="data-science-analytics"
-)
-
-# 5. Zero-Copy transition directly into Polars!
-df = pl.from_arrow(arrow_data)
-print(df)
+    # 3. Scan lazily and mask email as "***" directly in memory
+    stream = holonomy.scan(
+        target=target_uri,
+        user_context="data-science-role",
+        columns_to_read=["id", "email"],
+        purpose="data-science-analytics",
+    )
+    df = pl.from_arrow(stream)
+    print(df)
 ```
 
 ## Documentation
@@ -90,10 +124,17 @@ Comprehensive documentation is available in the [`docs/`](https://github.com/kpr
 - [Producer Path: Secure Data Ingestion](https://github.com/kpruntov/holonomy-source/blob/main/docs/producer_path.md)
 - [Consumer Path: High Performance Analytics](https://github.com/kpruntov/holonomy-source/blob/main/docs/consumer_path.md)
 - [Advanced Features & Edge Case Handling](https://github.com/kpruntov/holonomy-source/blob/main/docs/advanced_features.md)
-- [Cookbook: Apache Iceberg & Catalogs](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_iceberg_catalogs.md)
-- [Infrastructure & Security Integrations](https://github.com/kpruntov/holonomy-source/blob/main/docs/infrastructure.md)
 - [Troubleshooting, Safety & Best Practices](https://github.com/kpruntov/holonomy-source/blob/main/docs/troubleshooting.md)
 - [Frequently Asked Questions](https://github.com/kpruntov/holonomy-source/blob/main/docs/faq.md)
+
+### Cookbooks
+- [Apache Iceberg & Catalogs](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_iceberg_catalogs.md)
+- [Pseudonymization for Analytics](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_pseudonymization.md)
+- [Purpose-Based Access Control](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_purpose_based_access.md)
+- [Crypto-Shredding & Data Retention](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_data_retention.md)
+- [Data Science on Corporate Laptops](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_secure_workspaces.md)
+- [Generating Test Fixtures from Production Data](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_test_fixtures.md)
+- [Cross-Org Data Sharing](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_cross_org.md)
 
 ### Authoring & Reference Guides
 - [Contract Authoring](https://github.com/kpruntov/holonomy-source/blob/main/docs/contract_authoring.md)

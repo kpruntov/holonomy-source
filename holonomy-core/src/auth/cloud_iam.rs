@@ -1,4 +1,4 @@
-use crate::auth::jwt_validator::UserContext;
+use crate::auth::jwt_validator::{IdentityTrustLevel, UserContext};
 use crate::config::resolver::ResolvedKmsConfig;
 use aws_credential_types::provider::ProvideCredentials;
 use gcp_auth::TokenProvider;
@@ -41,7 +41,7 @@ fn is_loopback_endpoint(endpoint: Option<&str>) -> bool {
     };
     matches!(
         parsed.host_str(),
-        Some("localhost") | Some("127.0.0.1") | Some("::1")
+        Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
     )
 }
 
@@ -60,8 +60,14 @@ pub fn normalize_identity_provider(raw: &str) -> Result<&'static str, String> {
     if trimmed.eq_ignore_ascii_case("gcp_iam") {
         return Ok("gcp_iam");
     }
+    if trimmed.eq_ignore_ascii_case("declared") {
+        return Ok("declared");
+    }
+    if trimmed.eq_ignore_ascii_case("signed_token") {
+        return Ok("signed_token");
+    }
     Err(format!(
-        "Unsupported identity_provider '{}'. Expected 'oidc', 'aws_iam', 'gcp_iam', or 'mock'.",
+        "Unsupported identity_provider '{}'. Expected 'oidc', 'aws_iam', 'gcp_iam', 'declared', 'signed_token', or 'mock'.",
         trimmed
     ))
 }
@@ -75,7 +81,7 @@ fn validate_cloud_iam_url(url_str: &str, label: &str) -> Result<reqwest::Url, St
         "http" => {
             let is_localhost = matches!(
                 parsed_url.host_str(),
-                Some("localhost") | Some("127.0.0.1") | Some("::1")
+                Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
             );
             let allow_insecure = std::env::var("HOLONOMY_ALLOW_INSECURE_ENDPOINTS")
                 .or_else(|_| std::env::var("HOLONOMY_ALLOW_INSECURE_JWKS"))
@@ -179,6 +185,9 @@ pub fn parse_aws_arn_principals(arn: &str) -> Result<UserContext, String> {
         client_id: None,
         email,
         principals: principals_vec,
+        trust_level: IdentityTrustLevel::CloudIam,
+        allowed_purposes: None,
+        token_lifetime_secs: None,
         extra: HashMap::new(),
     })
 }
@@ -363,6 +372,9 @@ pub fn parse_gcp_tokeninfo_principals(payload: &serde_json::Value) -> Result<Use
         client_id: None,
         email,
         principals: principals_vec,
+        trust_level: IdentityTrustLevel::CloudIam,
+        allowed_purposes: None,
+        token_lifetime_secs: None,
         extra: HashMap::new(),
     })
 }

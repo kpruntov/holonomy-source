@@ -78,9 +78,16 @@ pub async fn load_mor_delete_state(
         return Ok(state);
     }
 
-    let decryption_props = crypto_manager
-        .get_decryption_properties(None, user_hash.map(str::to_string))
-        .map_err(|e| TableError::UnreadableEncryptedDeleteColumn(e.to_string()))?;
+    let is_none_kms = crypto_manager.is_none_kms();
+    let decryption_props = if is_none_kms {
+        None
+    } else {
+        Some(
+            crypto_manager
+                .get_decryption_properties(None, user_hash.map(str::to_string))
+                .map_err(|e| TableError::UnreadableEncryptedDeleteColumn(e.to_string()))?,
+        )
+    };
 
     for delete_file in &task.delete_files {
         if let Some(ref ref_file) = delete_file.referenced_data_file
@@ -145,7 +152,7 @@ pub async fn load_mor_delete_state(
                 let target_ref = task.data_file_path.clone();
                 let dec_props = decryption_props.clone();
                 let positions = tokio::task::spawn_blocking(move || {
-                    parse_positional_delete_parquet(bytes, &target_ref, dec_props)
+                    parse_positional_delete_parquet(bytes, &target_ref, dec_props, is_none_kms)
                 })
                 .await
                 .map_err(|e| {
@@ -173,7 +180,13 @@ pub async fn load_mor_delete_state(
                 let schema_owned = table_schema.clone();
                 let dec_props = decryption_props.clone();
                 let eq_set = tokio::task::spawn_blocking(move || {
-                    parse_equality_delete_parquet(bytes, &eq_field_ids, &schema_owned, dec_props)
+                    parse_equality_delete_parquet(
+                        bytes,
+                        &eq_field_ids,
+                        &schema_owned,
+                        dec_props,
+                        is_none_kms,
+                    )
                 })
                 .await
                 .map_err(|e| {
@@ -238,13 +251,23 @@ fn find_parquet_column_index(
 fn parse_positional_delete_parquet(
     bytes: Bytes,
     target_data_file_path: &str,
-    decryption_props: Arc<parquet::encryption::decrypt::FileDecryptionProperties>,
+    decryption_props: Option<Arc<parquet::encryption::decrypt::FileDecryptionProperties>>,
+    is_none_kms: bool,
 ) -> Result<RoaringTreemap, TableError> {
-    let options = ArrowReaderOptions::new().with_file_decryption_properties(decryption_props);
+    let mut options = ArrowReaderOptions::new();
+    if let Some(props) = decryption_props {
+        options = options.with_file_decryption_properties(props);
+    }
     let builder =
         ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, options).map_err(|e| {
             TableError::DeleteLoadFailed(format!("Invalid positional delete Parquet: {}", e))
         })?;
+    if is_none_kms && crate::manager::parquet_file_has_any_encryption(builder.metadata()) {
+        return Err(TableError::UnreadableEncryptedDeleteColumn(
+            "KMS is disabled (kms.provider = 'none') and cannot read an encrypted Iceberg positional delete file."
+                .to_string(),
+        ));
+    }
 
     let file_path_idx = find_parquet_column_index(
         &builder,
@@ -338,7 +361,8 @@ fn parse_equality_delete_parquet(
     bytes: Bytes,
     equality_field_ids: &[i32],
     table_schema: &Schema,
-    decryption_props: Arc<parquet::encryption::decrypt::FileDecryptionProperties>,
+    decryption_props: Option<Arc<parquet::encryption::decrypt::FileDecryptionProperties>>,
+    is_none_kms: bool,
 ) -> Result<EqualityDeleteSet, TableError> {
     let mut target_column_names = Vec::with_capacity(equality_field_ids.len());
     let mut target_types = Vec::with_capacity(equality_field_ids.len());
@@ -357,9 +381,18 @@ fn parse_equality_delete_parquet(
         target_types.push(target_field.data_type().clone());
     }
 
-    let options = ArrowReaderOptions::new().with_file_decryption_properties(decryption_props);
+    let mut options = ArrowReaderOptions::new();
+    if let Some(props) = decryption_props {
+        options = options.with_file_decryption_properties(props);
+    }
     let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, options)
         .map_err(|e| TableError::UnreadableEncryptedDeleteColumn(e.to_string()))?;
+    if is_none_kms && crate::manager::parquet_file_has_any_encryption(builder.metadata()) {
+        return Err(TableError::UnreadableEncryptedDeleteColumn(
+            "KMS is disabled (kms.provider = 'none') and cannot read an encrypted Iceberg equality delete file."
+                .to_string(),
+        ));
+    }
 
     let mut delete_col_names = Vec::with_capacity(equality_field_ids.len());
     for (&fid, target_name) in equality_field_ids.iter().zip(target_column_names.iter()) {

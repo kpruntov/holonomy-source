@@ -166,7 +166,8 @@ async fn test_concurrent_prefetch() {
         crypto_manager,
         policy_manager,
         gov_manager,
-    );
+    )
+    .with_storage_endpoint(Some("http://127.0.0.1:9000".to_string()));
 
     let user_ctx = holonomy_core::auth::jwt_validator::UserContext {
         sub: Some("user".to_string()),
@@ -174,12 +175,13 @@ async fn test_concurrent_prefetch() {
         email: None,
         principals: vec!["role1".into()],
         extra: std::collections::HashMap::new(),
+        ..Default::default()
     };
 
     let targets = vec![
-        "mock://file1.parquet".to_string(),
-        "mock://file2.parquet".to_string(),
-        "mock://file3.parquet".to_string(),
+        "s3://mock-bucket/file1.parquet".to_string(),
+        "s3://mock-bucket/file2.parquet".to_string(),
+        "s3://mock-bucket/file3.parquet".to_string(),
     ];
 
     let start_time = std::time::Instant::now();

@@ -34,6 +34,8 @@ pub enum AuthError {
     Http(#[from] reqwest::Error),
     #[error("Protocol Error: {0}")]
     Protocol(String),
+    #[error("Verification Failed: {0}")]
+    VerificationFailed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -238,6 +240,7 @@ fn persist_auth_onboarding(
         credential_file: None,
         client_secret: None,
         scope,
+        public_key: None,
     };
 
     save_user_auth_config(&target_path, update).map_err(AuthError::Config)?;
@@ -669,6 +672,16 @@ pub(crate) async fn perform_login_with_config_and_notifier(
                     "Active identity provider is 'mock' (local dev mode). No login is needed; set provider = 'oidc' or pass --issuer to log in via OIDC.".to_string(),
                 ));
             }
+            Ok("declared") => {
+                return Err(AuthError::Config(
+                    "Active identity provider is 'declared' (local unverified mode). No login is needed; pass user_context or set HOLONOMY_DECLARED_USER.".to_string(),
+                ));
+            }
+            Ok("signed_token") => {
+                return Err(AuthError::Config(
+                    "Active identity provider is 'signed_token' (offline EdDSA passport mode). Use 'holonomy auth issue' to mint a credential instead of 'holonomy auth login'.".to_string(),
+                ));
+            }
             Ok(_) => {}
             Err(msg) => return Err(AuthError::Config(msg)),
         }
@@ -994,6 +1007,7 @@ pub async fn perform_token_with_config(
 #[derive(Debug, Clone, Default)]
 pub struct AuthStatusReport {
     pub provider: String,
+    pub trust_level: Option<String>,
     pub source: Option<String>,
     pub issuer: String,
     pub jwks_url: String,
@@ -1005,6 +1019,7 @@ pub struct AuthStatusReport {
     pub token_aud: Option<String>,
     pub expires_in_secs: Option<i64>,
     pub has_refresh_token: bool,
+    pub allowed_purposes: Option<Vec<String>>,
     pub principals: Vec<String>,
     pub validation_status: String,
 }
@@ -1018,22 +1033,11 @@ fn current_unix_secs() -> i64 {
 
 fn resolve_status_candidate_token(
     config: &ResolvedConfiguration,
+    provider: &str,
 ) -> Option<(String, StoredCredentials)> {
-    if let Some(cred_file) = config
-        .auth
-        .credential_file
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let path = std::path::Path::new(cred_file);
-        if path.is_file()
-            && let Ok(creds) = read_credentials_file(path)
-        {
-            return Some((format!("credential_file ({})", cred_file), creds));
-        }
-    }
-
+    // Precedence aligned with holonomy_core::runtime::load_token_from_env_or_file:
+    // 1. HOLONOMY_JWT, 2. [auth] credential_file (tilde-expanded),
+    // 3. workload identity files (OIDC only), 4. ~/.holonomy/credentials.
     if let Ok(jwt) = std::env::var("HOLONOMY_JWT")
         && !jwt.trim().is_empty()
         && let Ok(creds) = parse_credentials_content(&jwt)
@@ -1041,31 +1045,48 @@ fn resolve_status_candidate_token(
         return Some(("env:HOLONOMY_JWT".to_string(), creds));
     }
 
-    for (label, env_key) in [
-        ("aws_web_identity", "AWS_WEB_IDENTITY_TOKEN_FILE"),
-        ("azure_federated_identity", "AZURE_FEDERATED_TOKEN_FILE"),
-    ] {
-        if let Ok(p) = std::env::var(env_key)
-            && !p.trim().is_empty()
+    if let Some(cred_file) = config
+        .auth
+        .credential_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let path = holonomy_core::local_kms::expand_tilde(cred_file);
+        if path.is_file()
+            && let Ok(creds) = read_credentials_file(&path)
         {
-            let path = std::path::Path::new(&p);
-            if path.is_file()
-                && let Ok(creds) = read_credentials_file(path)
-            {
-                return Some((format!("{} ({})", label, p), creds));
-            }
+            return Some((format!("credential_file ({})", cred_file), creds));
         }
     }
 
-    let k8s_path = std::path::Path::new("/var/run/secrets/kubernetes.io/serviceaccount/token");
-    if k8s_path.is_file()
-        && let Ok(creds) = read_credentials_file(k8s_path)
-    {
-        return Some((
-            "kubernetes_service_account (/var/run/secrets/kubernetes.io/serviceaccount/token)"
-                .to_string(),
-            creds,
-        ));
+    if provider == "oidc" {
+        for (label, env_key) in [
+            ("aws_web_identity", "AWS_WEB_IDENTITY_TOKEN_FILE"),
+            ("azure_federated_identity", "AZURE_FEDERATED_TOKEN_FILE"),
+        ] {
+            if let Ok(p) = std::env::var(env_key)
+                && !p.trim().is_empty()
+            {
+                let path = std::path::Path::new(&p);
+                if path.is_file()
+                    && let Ok(creds) = read_credentials_file(path)
+                {
+                    return Some((format!("{} ({})", label, p), creds));
+                }
+            }
+        }
+
+        let k8s_path = std::path::Path::new("/var/run/secrets/kubernetes.io/serviceaccount/token");
+        if k8s_path.is_file()
+            && let Ok(creds) = read_credentials_file(k8s_path)
+        {
+            return Some((
+                "kubernetes_service_account (/var/run/secrets/kubernetes.io/serviceaccount/token)"
+                    .to_string(),
+                creds,
+            ));
+        }
     }
 
     if let Some(home_dir) = dirs::home_dir() {
@@ -1116,15 +1137,71 @@ pub async fn inspect_auth_status_with_config(config: &ResolvedConfiguration) -> 
     };
 
     if provider == "mock" {
+        report.trust_level = Some("mock".to_string());
         report.source = Some("mock (local development)".to_string());
         report.principals = vec!["mock-user".to_string()];
         report.validation_status =
-            "MOCK MODE: OIDC/Cloud IAM bypassed; pass explicit user_context or use 'mock-user'"
+            "MOCK MODE: OIDC/Cloud IAM bypassed (localhost/file:// targets only); pass explicit user_context or use 'mock-user'"
                 .to_string();
         return report;
     }
 
+    if provider == "declared" {
+        let ctx = holonomy_core::auth::declared::resolve_declared_identity(None);
+        report.trust_level = Some("declared".to_string());
+        report.source = Some("declared (local env / git config)".to_string());
+        report.sub = ctx.sub;
+        report.principals = ctx.principals;
+        report.validation_status =
+            "OK (declared local identity — unverified, audit attribution only)".to_string();
+        return report;
+    }
+
+    if provider == "signed_token" {
+        report.trust_level = Some("offline_signed".to_string());
+        if let Err(e) = holonomy_core::runtime::validate_key_domain_separation(config) {
+            report.validation_status = format!("FAILED: {}", e);
+            return report;
+        }
+        if config.auth.public_key.trim().is_empty() {
+            report.validation_status =
+                "FAILED: [auth] public_key (HOLONOMY_AUTH_PUBLIC_KEY) is required for signed_token mode"
+                    .to_string();
+            return report;
+        }
+        let Some((source, creds)) = resolve_status_candidate_token(config, &provider) else {
+            report.validation_status =
+                "NO TOKEN: run 'holonomy auth issue', set HOLONOMY_JWT, or configure [auth] credential_file"
+                    .to_string();
+            return report;
+        };
+        report.source = Some(source);
+        let now = current_unix_secs();
+        if let Some(claims) = decode_unverified_claims(&creds.access_token)
+            && let Some(exp) = claims.get("exp").and_then(|v| v.as_i64())
+        {
+            report.expires_in_secs = Some(exp - now);
+        }
+        match holonomy_core::auth::offline_token::verify_offline_token(
+            &creds.access_token,
+            &config.auth.public_key,
+        ) {
+            Ok(ctx) => {
+                report.sub = ctx.sub;
+                report.principals = ctx.principals;
+                report.allowed_purposes = ctx.allowed_purposes;
+                report.validation_status =
+                    "OK (offline EdDSA signature & claims verified)".to_string();
+            }
+            Err(e) => {
+                report.validation_status = format!("FAILED: {}", e);
+            }
+        }
+        return report;
+    }
+
     if provider == "aws_iam" || provider == "gcp_iam" {
+        report.trust_level = Some("cloud_iam".to_string());
         report.source = Some(format!("cloud_iam ({})", provider));
         match holonomy_core::auth::cloud_iam::resolve_cloud_iam_identity(&provider, &config.kms)
             .await
@@ -1142,6 +1219,8 @@ pub async fn inspect_auth_status_with_config(config: &ResolvedConfiguration) -> 
         return report;
     }
 
+    report.trust_level = Some("verified_idp".to_string());
+
     let has_client_secret = config
         .auth
         .client_secret
@@ -1149,7 +1228,7 @@ pub async fn inspect_auth_status_with_config(config: &ResolvedConfiguration) -> 
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
 
-    let candidate = if let Some((src, creds)) = resolve_status_candidate_token(config) {
+    let candidate = if let Some((src, creds)) = resolve_status_candidate_token(config, &provider) {
         Some((src, creds))
     } else if has_client_secret {
         match fetch_client_credentials_token(&config.auth).await {
@@ -1273,6 +1352,9 @@ pub fn format_auth_status(report: &AuthStatusReport) -> String {
     lines.push("Holonomy Auth Status".to_string());
     lines.push("--------------------".to_string());
     lines.push(format!("Identity Provider : {}", provider));
+    if let Some(ref tl) = report.trust_level {
+        lines.push(format!("Trust Level       : {}", tl));
+    }
     lines.push(format!(
         "Credential Source : {}",
         report.source.as_deref().unwrap_or("<none>")
@@ -1314,7 +1396,7 @@ pub fn format_auth_status(report: &AuthStatusReport) -> String {
     }
 
     if let Some(secs) = report.expires_in_secs {
-        let exp_desc = if secs >= 0 {
+        let exp_desc = if secs > 0 {
             format!("valid ({}s remaining)", secs)
         } else {
             format!("EXPIRED ({}s ago)", -secs)
@@ -1334,6 +1416,16 @@ pub fn format_auth_status(report: &AuthStatusReport) -> String {
     if let Some(ref aud) = report.token_aud {
         lines.push(format!("Token aud         : {}", aud));
     }
+    if let Some(ref purposes) = report.allowed_purposes {
+        lines.push(format!(
+            "Allowed Purposes  : {}",
+            if purposes.is_empty() {
+                "<none — deny all>".to_string()
+            } else {
+                purposes.join(", ")
+            }
+        ));
+    }
     lines.push(format!(
         "Policy Principals : {}",
         if report.principals.is_empty() {
@@ -1350,5 +1442,8 @@ pub async fn perform_status() -> Result<(), AuthError> {
     let config = get_config();
     let report = inspect_auth_status_with_config(config).await;
     println!("{}", format_auth_status(&report));
+    if report.validation_status.starts_with("FAILED:") {
+        return Err(AuthError::VerificationFailed(report.validation_status));
+    }
     Ok(())
 }

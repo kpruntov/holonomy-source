@@ -114,7 +114,8 @@ async fn test_scan_and_read_identical() {
         crypto_manager.clone(),
         policy_manager.clone(),
         governance_manager.clone(),
-    );
+    )
+    .with_storage_endpoint(Some("http://127.0.0.1:9000".to_string()));
 
     let scan_orchestrator = ScanOrchestrator::new(
         audit_buffer.clone(),
@@ -122,11 +123,12 @@ async fn test_scan_and_read_identical() {
         crypto_manager.clone(),
         policy_manager.clone(),
         governance_manager.clone(),
-    );
+    )
+    .with_storage_endpoint(Some("http://127.0.0.1:9000".to_string()));
 
     let read_array = read_orchestrator
         .read(
-            "mock://sample.parquet",
+            "s3://mock-bucket/sample.parquet",
             Some("purpose"),
             &holonomy_core::auth::jwt_validator::UserContext {
                 sub: Some("mock_user_hash".to_string()),
@@ -134,6 +136,7 @@ async fn test_scan_and_read_identical() {
                 email: None,
                 principals: vec![],
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             "id",
             None,
@@ -145,7 +148,7 @@ async fn test_scan_and_read_identical() {
 
     let scan_reader = scan_orchestrator
         .scan(
-            vec!["mock://sample.parquet".to_string()],
+            vec!["s3://mock-bucket/sample.parquet".to_string()],
             Some("purpose"),
             &holonomy_core::auth::jwt_validator::UserContext {
                 sub: Some("mock_user_hash".to_string()),
@@ -153,6 +156,7 @@ async fn test_scan_and_read_identical() {
                 email: None,
                 principals: vec![],
                 extra: std::collections::HashMap::new(),
+                ..Default::default()
             },
             Some(vec!["id".to_string()]),
             &[],

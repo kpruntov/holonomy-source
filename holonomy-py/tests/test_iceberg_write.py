@@ -19,18 +19,20 @@ def _run_py_isolated(script: str, cwd: Path):
 
 
 def test_iceberg_append_and_overwrite_with_contract_enforcement(tmp_path):
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
     policy_dir = tmp_path / ".holonomy" / "policies"
-    policy_dir.mkdir(parents=True)
-    (policy_dir / "policy.json").write_text(
-        json.dumps(
-            {
-                "version": "1.0",
-                "principals": {
-                    "admin": {"tag_masks": {"pii": "PLAINTEXT"}},
-                },
-                "encryption": {"required_tags": ["pii"]},
-            }
-        )
+    sk, pk = make_ed25519_keypair(bytes([91]) * 32)
+    write_signed_policy(
+        policy_dir,
+        sk,
+        {
+            "version": "1.0",
+            "principals": {
+                "admin": {"tag_masks": {"pii": "PLAINTEXT"}},
+            },
+            "encryption": {"required_tags": ["pii"]},
+        },
     )
 
     contract = {
@@ -59,8 +61,8 @@ import holonomy
 holonomy.init(
     kms_provider="mock",
     kms_key_id="mock-orders-key",
-    policy_bucket="mock",
-    public_key={"0" * 64!r},
+    policy_bucket={policy_dir.as_uri()!r},
+    public_key={pk!r},
     identity_provider="mock",
 )
 
@@ -204,17 +206,19 @@ assert after_overwrite.column("customer_email").to_pylist() == ["only@shop.com"]
 
 
 def test_iceberg_streaming_multibatch_abort_and_binary_timestamptz(tmp_path):
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
     # M7 + H7 + H6: multi-batch streaming RecordBatchReader, late-batch failure cleanup, Binary & Timestamptz
     policy_dir = tmp_path / ".holonomy" / "policies"
-    policy_dir.mkdir(parents=True)
-    (policy_dir / "policy.json").write_text(
-        json.dumps(
-            {
-                "version": "1.0",
-                "principals": {"admin": {"tag_masks": {"pii": "PLAINTEXT"}}},
-                "encryption": {"required_tags": ["pii"]},
-            }
-        )
+    sk, pk = make_ed25519_keypair(bytes([92]) * 32)
+    write_signed_policy(
+        policy_dir,
+        sk,
+        {
+            "version": "1.0",
+            "principals": {"admin": {"tag_masks": {"pii": "PLAINTEXT"}}},
+            "encryption": {"required_tags": ["pii"]},
+        },
     )
 
     contract = {
@@ -246,8 +250,8 @@ import holonomy
 holonomy.init(
     kms_provider="mock",
     kms_key_id="mock-stream-key",
-    policy_bucket="mock",
-    public_key={"0" * 64!r},
+    policy_bucket={policy_dir.as_uri()!r},
+    public_key={pk!r},
     identity_provider="mock",
 )
 
@@ -337,5 +341,69 @@ try:
     raise AssertionError("Expected NotImplementedError for partitioned table write")
 except NotImplementedError:
     pass
+"""
+    _run_py_isolated(script, cwd=tmp_path)
+
+
+def test_iceberg_write_rejects_local_path_escape_and_symlink_escape(tmp_path):
+    from _policy_helpers import make_ed25519_keypair, write_signed_policy
+
+    policy_dir = tmp_path / "policies"
+    sk, pk = make_ed25519_keypair(bytes([93]) * 32)
+    write_signed_policy(
+        policy_dir,
+        sk,
+        {"version": "1.0", "principals": {}, "encryption": {"mode": "guardrail_only"}},
+    )
+
+    table_dir = (tmp_path / "warehouse" / "tbl").resolve()
+    (table_dir / "data").mkdir(parents=True, exist_ok=True)
+    outside_dir = (tmp_path / "outside").resolve()
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    symlink_dir = table_dir / "data" / "evil_link"
+    symlink_dir.symlink_to(outside_dir)
+
+    outside_uri = (outside_dir / "escape.parquet").as_uri()
+    dotdot_uri = f"{table_dir.as_uri()}/data/../../outside/escape.parquet"
+    symlink_uri = (symlink_dir / "sym_escape.parquet").as_uri()
+    contract = json.dumps(
+        {
+            "name": "tbl",
+            "version": "1.0",
+            "columns": [{"name": "id", "type": "int64", "required": True}],
+        }
+    )
+
+    script = f"""
+import json
+import pyarrow as pa
+import holonomy
+from holonomy._holonomy import iceberg_write_data_file
+
+holonomy.init(
+    kms_provider="none",
+    policy_bucket={policy_dir.as_uri()!r},
+    public_key={pk!r},
+    identity_provider="declared",
+)
+
+schema = pa.schema([pa.field("id", pa.int64())])
+for bad_uri in ({outside_uri!r}, {dotdot_uri!r}, {symlink_uri!r}):
+    reader = pa.RecordBatchReader.from_batches(schema, [pa.record_batch({{"id": [1]}}, schema=schema)])
+    try:
+        iceberg_write_data_file(
+            batch_reader=reader,
+            table_identifier="ns.tbl",
+            table_location={table_dir.as_uri()!r},
+            target_file_uri=bad_uri,
+            field_id_map_json=json.dumps({{"id": 1}}),
+            user_context="admin",
+            purpose="etl",
+            contract_json={contract!r},
+        )
+        raise AssertionError(f"Expected ValueError for escaping URI {{bad_uri}}")
+    except ValueError as exc:
+        msg = str(exc)
+        assert "escapes" in msg or ".." in msg, f"Unexpected error for {{bad_uri}}: {{msg}}"
 """
     _run_py_isolated(script, cwd=tmp_path)

@@ -9,14 +9,41 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tokio::sync::RwLock;
 
+/// Explicit cryptographic trust level attached to every resolved caller `UserContext` for audit attribution.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityTrustLevel {
+    Declared,
+    OfflineSigned,
+    CloudIam,
+    VerifiedIdp,
+    #[default]
+    Mock,
+}
+
+impl IdentityTrustLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IdentityTrustLevel::Declared => "declared",
+            IdentityTrustLevel::OfflineSigned => "offline_signed",
+            IdentityTrustLevel::CloudIam => "cloud_iam",
+            IdentityTrustLevel::VerifiedIdp => "verified_idp",
+            IdentityTrustLevel::Mock => "mock",
+        }
+    }
+}
+
 // @trace TASK-093
 /// Identity attributes mapped to the local user context structure
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct UserContext {
     pub sub: Option<String>,
     pub client_id: Option<String>,
     pub email: Option<String>,
     pub principals: Vec<String>,
+    pub trust_level: IdentityTrustLevel,
+    pub allowed_purposes: Option<Vec<String>>,
+    pub token_lifetime_secs: Option<i64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -32,9 +59,17 @@ impl<'de> Deserialize<'de> for UserContext {
             client_id: Option<String>,
             email: Option<String>,
             #[serde(default)]
+            principals: Vec<String>,
+            #[serde(default)]
             groups: Vec<String>,
             #[serde(default)]
             roles: Vec<String>,
+            #[serde(default)]
+            trust_level: Option<IdentityTrustLevel>,
+            #[serde(default)]
+            allowed_purposes: Option<Vec<String>>,
+            #[serde(default)]
+            token_lifetime_secs: Option<i64>,
             #[serde(flatten)]
             extra: HashMap<String, serde_json::Value>,
         }
@@ -47,6 +82,9 @@ impl<'de> Deserialize<'de> for UserContext {
         }
         if let Some(ref client_id) = raw.client_id {
             principals.insert(client_id.clone());
+        }
+        for p in raw.principals {
+            principals.insert(p);
         }
 
         for g in raw.groups {
@@ -75,6 +113,9 @@ impl<'de> Deserialize<'de> for UserContext {
             client_id: raw.client_id,
             email: raw.email,
             principals: principals_vec,
+            trust_level: raw.trust_level.unwrap_or(IdentityTrustLevel::VerifiedIdp),
+            allowed_purposes: raw.allowed_purposes,
+            token_lifetime_secs: raw.token_lifetime_secs,
             extra: raw.extra,
         })
     }
@@ -163,7 +204,7 @@ impl JwtValidator {
             if parsed_url.scheme() == "http" {
                 let is_localhost = matches!(
                     parsed_url.host_str(),
-                    Some("localhost") | Some("127.0.0.1") | Some("::1")
+                    Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
                 );
                 let allow_insecure = std::env::var("HOLONOMY_ALLOW_INSECURE_JWKS")
                     .map(|v| v.to_lowercase() == "true")
@@ -236,7 +277,20 @@ impl JwtValidator {
             jwk_opt = cache.get(&kid).cloned();
         }
 
-        let jwk = jwk_opt.ok_or_else(|| format!("Key ID {} not found in JWKS", kid))?;
+        let jwk = match jwk_opt {
+            Some(k) => k,
+            None => {
+                let mut available_kids: Vec<String> = {
+                    let cache = self.jwks_cache.read().await;
+                    cache.keys().cloned().collect()
+                };
+                available_kids.sort();
+                return Err(format!(
+                    "Key ID '{}' not found in JWKS (jwks_url='{}', issuer='{}', available_kids={:?})",
+                    kid, self.jwks_url, self.issuer, available_kids
+                ));
+            }
+        };
 
         if jwk.kty != "RSA" {
             return Err("Only RSA keys are supported".to_string());
@@ -303,6 +357,58 @@ impl JwtValidator {
             }
         })?;
 
-        Ok(token_data.claims)
+        let mut ctx = token_data.claims;
+        ctx.trust_level = IdentityTrustLevel::VerifiedIdp;
+        if ctx.token_lifetime_secs.is_none()
+            && let Some(iat) = ctx.extra.get("iat").and_then(|v| v.as_i64())
+            && let Some(exp) = ctx.extra.get("exp").and_then(|v| v.as_i64())
+        {
+            ctx.token_lifetime_secs = Some(exp.saturating_sub(iat));
+        }
+        Ok(ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::jwt_validator::JwtValidator;
+    use jsonwebtoken::{EncodingKey, Header, encode};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn test_missing_kid_error_includes_url_issuer_and_available_kids() {
+        let dir = tempfile::tempdir().unwrap();
+        let jwks_path = dir.path().join("jwks.json");
+        std::fs::write(
+            &jwks_path,
+            serde_json::to_string(&json!({
+                "keys": [
+                    {"kid": "kid-b", "kty": "RSA", "alg": "RS256", "n": "AQAB", "e": "AQAB"},
+                    {"kid": "kid-a", "kty": "RSA", "alg": "RS256", "n": "AQAB", "e": "AQAB"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let jwks_url = format!("file://{}", jwks_path.display());
+        let validator = JwtValidator::new(
+            jwks_url.clone(),
+            "aud".to_string(),
+            "https://issuer.example".to_string(),
+        );
+        let mut header = Header::new(Algorithm::HS256);
+        header.kid = Some("missing-kid".to_string());
+        let token = encode(
+            &header,
+            &json!({"sub": "alice", "exp": 4102444800i64}),
+            &EncodingKey::from_secret(b"secret"),
+        )
+        .unwrap();
+        let err = validator.validate_token(&token).await.unwrap_err();
+        assert!(err.contains("missing-kid"), "err={err}");
+        assert!(err.contains(&jwks_url), "err={err}");
+        assert!(err.contains("https://issuer.example"), "err={err}");
+        assert!(err.contains("kid-a") && err.contains("kid-b"), "err={err}");
     }
 }

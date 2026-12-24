@@ -58,20 +58,45 @@ impl S3PolicyProvider {
         )];
 
         let trimmed = target.trim();
-        let rel_path = if let Some(rest) = trimmed
-            .strip_prefix("s3://")
-            .or_else(|| trimmed.strip_prefix("r2://"))
-            .or_else(|| trimmed.strip_prefix("https://"))
-            .or_else(|| trimmed.strip_prefix("http://"))
+        let lower = trimmed.to_ascii_lowercase();
+
+        let rel_path_owned: String = if lower.starts_with("s3://")
+            || lower.starts_with("s3a://")
+            || lower.starts_with("r2://")
+            || lower.starts_with("https://")
+            || lower.starts_with("http://")
         {
-            rest.split_once('/').map(|(_, p)| p).unwrap_or("")
-        } else if let Some(rest) = trimmed.strip_prefix("file://") {
-            rest
+            let scheme_end = trimmed.find("://").map(|i| i + 3).unwrap_or(0);
+            let rest = &trimmed[scheme_end..];
+            rest.split_once('/')
+                .map(|(_, p)| p)
+                .unwrap_or("")
+                .to_string()
+        } else if lower.starts_with("file://") {
+            let after_scheme = &trimmed[7..];
+            let without_host = if after_scheme.len() >= 10
+                && after_scheme[..10].eq_ignore_ascii_case("localhost/")
+            {
+                &after_scheme[9..]
+            } else if after_scheme.eq_ignore_ascii_case("localhost") {
+                ""
+            } else {
+                after_scheme
+            };
+            // Percent-decode via `file_uri_to_local_path` when valid, else fall back cleanly.
+            let reconstructed = format!("file://{}", without_host);
+            if let Ok(local_path) =
+                crate::ingestion::local_file_provider::file_uri_to_local_path(&reconstructed)
+            {
+                local_path.to_string_lossy().into_owned()
+            } else {
+                without_host.to_string()
+            }
         } else {
-            trimmed
+            trimmed.to_string()
         };
 
-        let segments: Vec<&str> = rel_path
+        let segments: Vec<&str> = rel_path_owned
             .trim_matches('/')
             .split('/')
             .filter(|s| !s.is_empty())

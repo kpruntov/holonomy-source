@@ -359,7 +359,7 @@
                 <h1>Holonomy</h1>
                 <div class="hero-subtitle">Client-side data minimization for Parquet in Python</div>
                 <p class="hero-description">
-                    Holonomy is a library for reading and writing encrypted Parquet files with per-role, per-purpose visibility rules. Instead of duplicating tables for every team or routing queries through a proxy, each Python process fetches only the columns KMS allows and masks or filters the rest in memory. KMS is the hard security boundary; in-process masking and telemetry are pragmatic guardrails for trusted teams, not adversarial isolation.
+                    Holonomy is a library for reading and writing encrypted Parquet files and Apache Iceberg tables (<code>holonomy[iceberg]</code>) with per-role, per-purpose visibility rules — from zero-infrastructure local guardrails and self-managed keys (<code>keyfile</code>, <code>age</code>) up to AWS/GCP/Vault KMS and OIDC. KMS is the hard security boundary; in-process masking and telemetry are pragmatic guardrails for trusted teams, not adversarial isolation.
                 </p>
                 <div class="hero-actions">
                     <a href="{{ base_url }}/introduction/" class="docs-btn">

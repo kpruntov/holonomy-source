@@ -100,7 +100,10 @@ async fn test_write_orchestrator_success() {
             &batch,
             "test.parquet",
             Some("Testing write flow"),
-            "mock_user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("mock_user_hash".to_string()),
+                ..Default::default()
+            },
             Some(contract_json),
         )
         .await;
@@ -166,7 +169,10 @@ async fn test_write_orchestrator_lint_failure() {
             &batch,
             "test.parquet",
             Some("Testing lint failure"),
-            "mock_user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("mock_user_hash".to_string()),
+                ..Default::default()
+            },
             Some(contract_json),
         )
         .await;
@@ -215,12 +221,16 @@ async fn test_write_orchestrator_missing_purpose() {
     );
 
     // Test with None
+    let mock_user = holonomy_core::auth::jwt_validator::UserContext {
+        sub: Some("mock_user_hash".to_string()),
+        ..Default::default()
+    };
     let result1 = orchestrator
         .write(
             &batch,
             "test.parquet",
             None,
-            "mock_user_hash",
+            &mock_user,
             Some(contract_json),
         )
         .await;
@@ -232,7 +242,7 @@ async fn test_write_orchestrator_missing_purpose() {
             &batch,
             "test.parquet",
             Some("   "),
-            "mock_user_hash",
+            &mock_user,
             Some(contract_json),
         )
         .await;
@@ -316,7 +326,10 @@ async fn test_write_orchestrator_lint_rejects_type_regex_and_bounds() {
             &bad_type_batch,
             "strict_users.parquet",
             Some("etl_ingest"),
-            "user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("user_hash".to_string()),
+                ..Default::default()
+            },
             Some(contract_json),
         )
         .await;
@@ -346,7 +359,10 @@ async fn test_write_orchestrator_lint_rejects_type_regex_and_bounds() {
             &bad_regex_batch,
             "strict_users.parquet",
             Some("etl_ingest"),
-            "user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("user_hash".to_string()),
+                ..Default::default()
+            },
             Some(contract_json),
         )
         .await;
@@ -371,7 +387,10 @@ async fn test_write_orchestrator_lint_rejects_type_regex_and_bounds() {
             &bad_bounds_batch,
             "strict_users.parquet",
             Some("etl_ingest"),
-            "user_hash",
+            &holonomy_core::auth::jwt_validator::UserContext {
+                sub: Some("user_hash".to_string()),
+                ..Default::default()
+            },
             Some(contract_json),
         )
         .await;

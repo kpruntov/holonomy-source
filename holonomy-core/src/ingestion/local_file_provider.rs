@@ -6,6 +6,30 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use std::ops::Range;
 use std::path::PathBuf;
 
+/// Decodes `%XX` percent-encoded sequences in a UTF-8 URI path component.
+fn percent_decode_utf8(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(format!("Truncated percent-encoding in '{}'", input));
+            }
+            let hex = &input[i + 1..i + 3];
+            let byte = u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("Invalid percent-encoding '%{}' in '{}'", hex, input))?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|e| format!("Invalid UTF-8 in percent-decoded URI '{}': {}", input, e))
+}
+
 /// Converts a `file://` URI (handling percent-encoding, `localhost`, and relative paths) or bare local path into a `PathBuf`.
 pub fn file_uri_to_local_path(uri: &str) -> Result<PathBuf, String> {
     let trimmed = uri.trim();
@@ -30,7 +54,8 @@ pub fn file_uri_to_local_path(uri: &str) -> Result<PathBuf, String> {
             });
         }
         if !rest.contains("://") {
-            return Ok(PathBuf::from(rest));
+            let decoded = percent_decode_utf8(rest)?;
+            return Ok(PathBuf::from(decoded));
         }
         return Err(format!(
             "Cannot map file:// URI '{}' to local filesystem path",
@@ -71,6 +96,12 @@ impl IngestionProvider for LocalFileProvider {
         url: &str,
         range: Range<usize>,
     ) -> Result<Bytes, IngestionError> {
+        if range.end < range.start {
+            return Err(IngestionError::ParseFailed(format!(
+                "Invalid byte range {}..{} for '{}'",
+                range.start, range.end, url
+            )));
+        }
         let path = file_uri_to_local_path(url).map_err(IngestionError::ParseFailed)?;
         let mut file =
             std::fs::File::open(path).map_err(|e| IngestionError::ParseFailed(e.to_string()))?;
@@ -143,6 +174,28 @@ mod tests {
             file_uri_to_local_path("file://users_encrypted.parquet").unwrap(),
             PathBuf::from("users_encrypted.parquet")
         );
+        assert_eq!(
+            file_uri_to_local_path("file://%2e%2e/secret.parquet").unwrap(),
+            PathBuf::from("../secret.parquet")
+        );
+        assert_eq!(
+            file_uri_to_local_path("file://dir%20with%20spaces/a.parquet").unwrap(),
+            PathBuf::from("dir with spaces/a.parquet")
+        );
+        assert!(file_uri_to_local_path("file://bad%ZZ.parquet").is_err());
         assert!(file_uri_to_local_path("s3://bucket/key.parquet").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_fetch_byte_range_rejects_inverted_range() {
+        let provider = LocalFileProvider;
+        let err = provider
+            .fetch_byte_range(
+                "file:///tmp/does_not_matter.parquet",
+                std::ops::Range { start: 10, end: 4 },
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{:?}", err).contains("Invalid byte range"));
     }
 }

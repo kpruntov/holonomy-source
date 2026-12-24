@@ -37,11 +37,13 @@ Depending on your catalog backend and object store, include the corresponding `p
 
 ## Recipe 1: End-to-End Local Quickstart (`SqlCatalog` + Local Dev Mode)
 
-This self-contained script uses SQLite (`SqlCatalog`) and Holonomy's local dev mode (`mock` KMS, `mock` policy discovery, `mock` identity) to demonstrate policy-enforced `PKMT1` writes, manifest statistics privacy, schema evolution, RBAC masking in Polars, `snapshot_id` time travel, and atomic `overwrite` without leaving artifacts on disk:
+This self-contained script uses SQLite (`SqlCatalog`) and Holonomy's signed local policy + guarded mock mode (`kms_provider="mock"`, `identity_provider="mock"`, `file:///` paths) with zero extra dependencies beyond `holonomy[iceberg]` and `polars` to demonstrate policy-enforced `PKMT1` writes, schema evolution, RBAC masking in Polars, `snapshot_id` time travel, and atomic `overwrite`:
 
 ```python
 import json
 import os
+import re
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -58,10 +60,11 @@ with tempfile.TemporaryDirectory() as tmp_dir:
     orig_cwd = os.getcwd()
     os.chdir(root_path)
     try:
-        # 1. Define a local governance policy marking 'pii' columns for encryption
-        policy_dir = root_path / ".holonomy" / "policies"
+        # 1. Write & sign a local governance policy using the bundled `holonomy sign` CLI
+        policy_dir = root_path / "policies"
         policy_dir.mkdir(parents=True)
-        (policy_dir / "policy.json").write_text(
+        policy_src = root_path / "policy_src.json"
+        policy_src.write_text(
             json.dumps(
                 {
                     "version": "1.0",
@@ -73,13 +76,26 @@ with tempfile.TemporaryDirectory() as tmp_dir:
                 }
             )
         )
+        sign_out = subprocess.check_output(
+            [
+                "holonomy",
+                "sign",
+                str(policy_src),
+                "--out",
+                str(policy_dir / "holonomy_master_policy.json"),
+            ],
+            text=True,
+        )
+        match = re.search(r"Public Key \(HOLONOMY_PUBLIC_KEY\):\s*([0-9a-fA-F]{64})", sign_out)
+        assert match, f"Could not parse public key from holonomy sign output:\n{sign_out}"
+        policy_pk_hex = match.group(1)
 
-        # 2. Initialize Holonomy once for the process (mock KMS + local policies + mock auth)
+        # 2. Initialize Holonomy once (local signed file:// policy + guarded mock KMS on file:/// URIs)
         holonomy.init(
             kms_provider="mock",
             kms_key_id="iceberg-demo-key",
-            policy_bucket="mock",
-            public_key="0" * 64,
+            policy_bucket=policy_dir.as_uri(),
+            public_key=policy_pk_hex,
             identity_provider="mock",
         )
 
@@ -306,7 +322,7 @@ For production Iceberg tables, publish canonical contracts and signed policy man
 
 ### Data Contract Lookup Order
 
-During `write_iceberg` / `append` / `overwrite`, `S3SchemaRegistryProvider` resolves the contract in this deterministic order (`table_contract_candidates`):
+During `write_iceberg` / `append` / `overwrite`, `S3SchemaRegistryProvider` (or `LocalSchemaRegistryProvider` when `policy.central_bucket` is a `file://` directory) resolves the contract in this deterministic order (`table_contract_candidates`):
 
 1. `<table_location>` (trimmed, no trailing `/`, e.g., `s3://warehouse/analytics/users`)
 2. `<table_location>/`
@@ -329,7 +345,7 @@ holonomy contract publish analytics.users --file users_contract.json
 
 At read and write time, Holonomy discovers signed policy manifests under `<table_location>` first and falls back to `<table_identifier>` only when `<table_location>` is empty, missing, or contains zero manifests. Signature, expiration, or parse failures always fail closed immediately, and zero discovered manifests never authorize an unencrypted fallback.
 
-When a verified signed policy manifest contains `encryption.required_tags` or `encryption.required_columns`, Holonomy enforces column encryption (`Required` mode). If a signed policy intentionally omits encryption rules, the table operates in `ExplicitSoftMigration` mode.
+When a verified signed policy manifest contains `encryption.required_tags` or `encryption.required_columns`, Holonomy enforces column encryption (`Required` mode). Omitted or empty `encryption` blocks fail closed as `Required` (legacy implicit `ExplicitSoftMigration` was removed). To allow unencrypted governed Iceberg tables (including under `kms = none`), explicitly set `"encryption": {"mode": "guardrail_only"}`. Self-managed `keyfile` and write-only `age` KMS adapters are also supported on Iceberg tables.
 
 ---
 

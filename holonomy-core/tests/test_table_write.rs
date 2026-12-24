@@ -169,7 +169,8 @@ async fn test_table_write_embeds_field_ids_pkmt1_and_aborts_invalid_batches() {
         &signing_key,
         json!({
             "version": "1.0",
-            "roles": {}
+            "roles": {},
+            "encryption": { "mode": "guardrail_only" }
         }),
     );
 
@@ -257,8 +258,13 @@ async fn test_table_write_embeds_field_ids_pkmt1_and_aborts_invalid_batches() {
         ],
     )
     .unwrap();
+    let producer_ctx = holonomy_core::auth::jwt_validator::UserContext {
+        sub: Some("producer_1".to_string()),
+        trust_level: holonomy_core::auth::jwt_validator::IdentityTrustLevel::VerifiedIdp,
+        ..Default::default()
+    };
     let lint_err = orchestrator
-        .write_table_data_file(&bad_batch, &write_req, Some("etl"), "producer_1", None)
+        .write_table_data_file(&bad_batch, &write_req, Some("etl"), &producer_ctx, None)
         .await
         .unwrap_err();
     assert!(matches!(lint_err, WriteError::LintFailed(_)));
@@ -274,7 +280,7 @@ async fn test_table_write_embeds_field_ids_pkmt1_and_aborts_invalid_batches() {
     )
     .unwrap();
     let written = orchestrator
-        .write_table_data_file(&good_batch, &write_req, Some("etl"), "producer_1", None)
+        .write_table_data_file(&good_batch, &write_req, Some("etl"), &producer_ctx, None)
         .await
         .unwrap();
 
@@ -343,7 +349,7 @@ async fn test_table_write_embeds_field_ids_pkmt1_and_aborts_invalid_batches() {
             &good_batch,
             &missing_kid_req,
             Some("etl"),
-            "producer_1",
+            &producer_ctx,
             None,
         )
         .await
@@ -370,7 +376,7 @@ async fn test_table_write_embeds_field_ids_pkmt1_and_aborts_invalid_batches() {
         vended_credentials: None,
     };
     let soft_written = orchestrator
-        .write_table_data_file(&soft_batch, &soft_req, Some("etl"), "producer_1", None)
+        .write_table_data_file(&soft_batch, &soft_req, Some("etl"), &producer_ctx, None)
         .await
         .unwrap();
     assert!(soft_written.encrypted_columns.is_empty());
