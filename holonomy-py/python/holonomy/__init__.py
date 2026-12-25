@@ -31,7 +31,7 @@ from . import iceberg
 try:
     __version__ = _pkg_version("holonomy")
 except PackageNotFoundError:
-    __version__ = "0.4.0"
+    __version__ = "0.4.1"
 
 
 def init(*args, **kwargs):

@@ -4,7 +4,15 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Holonomy | Client-side data minimization for Parquet in Python</title>
+    <title>Holonomy | Client-side data minimization for Parquet &amp; Apache Iceberg</title>
+    <meta name="description" content="Read and write encrypted Parquet files and Apache Iceberg tables in Python with role- and purpose-based masking. No proxy servers required.">
+    <meta property="og:title" content="Holonomy | Client-side data minimization for Parquet &amp; Apache Iceberg">
+    <meta property="og:description" content="Keep sensitive data protected inside one dataset. Holonomy runs inside Python to decrypt only what each role is allowed to see and mask the rest in memory.">
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="https://kpruntov.github.io/holonomy-source/">
+    <meta name="twitter:card" content="summary">
+    <meta name="twitter:title" content="Holonomy | Client-side data minimization for Parquet &amp; Apache Iceberg">
+    <meta name="twitter:description" content="Encrypted Parquet and Apache Iceberg reads and writes in Python with role- and purpose-based access rules. No proxy servers.">
     <link href="https://fonts.googleapis.com/css2?family=Oswald:ital,wght@1,500;1,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -14,13 +22,17 @@
             --coral: #FD7C6E;
             --lapis: #2F62A2;
             --dark-navy: #0F172A;
-            --skew-angle: -6deg;
+            --skew-angle: -5deg;
+        }
+
+        html, body {
+            overflow-x: hidden;
         }
 
         body {
             background-color: var(--bg-flax);
             margin: 0;
-            padding: 4rem 2rem;
+            padding: 3.5rem 2rem;
             font-family: 'Inter', sans-serif;
             color: var(--lapis);
             min-height: 100vh;
@@ -33,7 +45,7 @@
             max-width: 1200px;
             display: grid;
             grid-template-columns: repeat(3, 1fr);
-            gap: 2.5rem;
+            gap: 2.25rem;
         }
 
         .block {
@@ -74,6 +86,16 @@
             margin-bottom: 0;
         }
 
+        code {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.9em;
+            background-color: #EFF6FF;
+            color: var(--dark-navy);
+            padding: 0.12rem 0.42rem;
+            border-radius: 4px;
+            border: 1px solid #BFDBFE;
+        }
+
         /* Hero Block */
         .header-block {
             grid-column: 1 / -1;
@@ -84,7 +106,7 @@
 
         .header-block h1 {
             font-size: 4rem;
-            margin-bottom: 0.5rem;
+            margin-bottom: 0.4rem;
             color: var(--coral);
         }
 
@@ -99,12 +121,12 @@
         }
 
         .header-block .hero-description {
-            font-size: 1.25rem;
+            font-size: 1.2rem;
             font-weight: 500;
             margin: 0 auto;
-            max-width: 900px;
+            max-width: 820px;
             color: #334155;
-            line-height: 1.6;
+            line-height: 1.65;
         }
 
         .hero-actions {
@@ -177,7 +199,7 @@
         .copy-btn {
             background: var(--coral);
             border: 2px solid var(--white);
-            color: var(--white);
+            color: var(--dark-navy);
             padding: 0.35rem 0.65rem;
             border-radius: 4px;
             font-family: 'Inter', sans-serif;
@@ -191,14 +213,71 @@
         }
 
         .copy-btn:hover {
-            background: #e26154;
+            background: #ff9487;
             transform: scale(1.03);
         }
 
         .copy-btn.copied {
             background: #10B981;
             border-color: #10B981;
+            color: var(--white);
         }
+
+        .hero-links {
+            display: flex;
+            gap: 1.25rem;
+            justify-content: center;
+            flex-wrap: wrap;
+            margin-top: 1.5rem;
+            font-size: 0.95rem;
+            font-weight: 600;
+        }
+
+        .hero-links a {
+            color: var(--lapis);
+            text-decoration: underline;
+            text-underline-offset: 3px;
+        }
+
+        .hero-links a:hover {
+            color: var(--dark-navy);
+        }
+
+        /* Code Preview Block */
+        .code-block {
+            grid-column: 1 / -1;
+            background-color: var(--dark-navy);
+            color: #F8FAFC;
+            border-color: var(--lapis);
+            box-shadow: 10px 10px 0px var(--coral);
+        }
+
+        .code-block h3 {
+            color: var(--bg-flax);
+            font-size: 1.4rem;
+            margin-bottom: 0.75rem;
+        }
+
+        .code-block pre {
+            margin: 0;
+            overflow-x: auto;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.95rem;
+            line-height: 1.65;
+            color: #E2E8F0;
+        }
+
+        .code-block code {
+            background: transparent;
+            color: inherit;
+            padding: 0;
+            border: none;
+            font-size: inherit;
+        }
+
+        .code-comment { color: #94A3B8; }
+        .code-kw { color: #FD7C6E; font-weight: 600; }
+        .code-str { color: #E7D889; }
 
         /* Section Headers */
         .section-header-block {
@@ -210,7 +289,7 @@
         }
 
         .section-header-block h2 {
-            font-size: 2.4rem;
+            font-size: 2.3rem;
             margin: 0;
             color: var(--coral);
         }
@@ -224,10 +303,14 @@
         }
 
         .step-block h3 {
-            font-size: 1.55rem;
+            font-size: 1.5rem;
             color: var(--coral);
             margin-bottom: 0.5rem;
             line-height: 1.3;
+        }
+
+        .step-block p {
+            color: #334155;
         }
 
         /* Guardrails Divider Header */
@@ -241,15 +324,15 @@
         }
 
         .guardrails-header-block h2 {
-            font-size: 2.3rem;
+            font-size: 2.2rem;
             color: var(--bg-flax);
             margin: 0;
         }
 
         .guardrails-header-block p {
-            font-size: 1.15rem;
+            font-size: 1.1rem;
             line-height: 1.7;
-            max-width: 950px;
+            max-width: 880px;
             margin: 0.75rem auto 0 auto;
             color: #E2E8F0;
         }
@@ -257,13 +340,13 @@
         /* Benefits Cards */
         .benefit-1 {
             background-color: var(--white);
-            color: var(--lapis);
+            color: var(--dark-navy);
             box-shadow: 8px 8px 0px var(--lapis);
             border-color: var(--lapis);
         }
         .benefit-1 h3 {
             color: var(--coral);
-            font-size: 1.55rem;
+            font-size: 1.5rem;
             line-height: 1.3;
         }
 
@@ -275,23 +358,23 @@
         }
         .benefit-2 h3 {
             color: var(--bg-flax);
-            font-size: 1.55rem;
+            font-size: 1.5rem;
             line-height: 1.3;
         }
 
         .benefit-3 {
             background-color: var(--coral);
-            color: var(--white);
+            color: var(--dark-navy);
             box-shadow: 8px 8px 0px var(--lapis);
-            border-color: var(--white);
+            border-color: var(--lapis);
         }
         .benefit-3 h3 {
-            color: var(--bg-flax);
-            font-size: 1.55rem;
+            color: var(--dark-navy);
+            font-size: 1.5rem;
             line-height: 1.3;
         }
 
-        /* Early Adopter Block */
+        /* Licensing Block */
         .licensing-block {
             grid-column: 1 / -1;
             background-color: var(--white);
@@ -303,15 +386,56 @@
         .licensing-block h2 {
             color: var(--coral);
             font-size: 2.2rem;
+            margin-bottom: 0.5rem;
+        }
+
+        .license-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 1.5rem;
+            width: 100%;
+            max-width: 960px;
+            margin: 1.5rem auto;
+            text-align: left;
+        }
+
+        .license-card {
+            border: 2px solid var(--lapis);
+            padding: 1.5rem;
+            background-color: #F8FAFC;
+            color: var(--dark-navy);
+        }
+
+        .license-card.commercial {
+            background-color: #EFF6FF;
+            border-color: var(--coral);
+        }
+
+        .license-card h3 {
+            color: var(--lapis);
+            font-size: 1.4rem;
+            margin-bottom: 0.5rem;
+        }
+
+        .license-card ul {
+            margin: 0.5rem 0 0 0;
+            padding-left: 1.25rem;
+            line-height: 1.65;
         }
 
         @media (max-width: 900px) {
+            :root {
+                --skew-angle: -2deg;
+            }
             body {
                 padding: 2rem 1rem;
             }
             .grid-container {
                 grid-template-columns: 1fr;
-                gap: 2rem;
+                gap: 1.75rem;
+            }
+            .license-grid {
+                grid-template-columns: 1fr;
             }
             .header-block h1 {
                 font-size: 2.8rem;
@@ -320,13 +444,10 @@
                 font-size: 1.4rem;
             }
             .header-block .hero-description {
-                font-size: 1.1rem;
+                font-size: 1.05rem;
             }
             .guardrails-header-block h2 {
                 font-size: 1.8rem;
-            }
-            .guardrails-header-block p {
-                font-size: 1.05rem;
             }
             .hero-actions {
                 flex-direction: column;
@@ -335,14 +456,17 @@
         }
 
         @media (max-width: 480px) {
+            :root {
+                --skew-angle: 0deg;
+            }
             body {
-                padding: 1.5rem 0.75rem;
+                padding: 1.25rem 0.75rem;
             }
             .header-block h1 {
-                font-size: 2.4rem;
+                font-size: 2.3rem;
             }
             .content {
-                padding: 1.5rem;
+                padding: 1.4rem;
             }
             .install-cmd {
                 font-size: 0.95rem;
@@ -352,14 +476,14 @@
 </head>
 <body>
     <div class="grid-container">
-        
+
         <!-- HERO BLOCK -->
         <div class="block header-block">
             <div class="content" style="align-items: center;">
                 <h1>Holonomy</h1>
-                <div class="hero-subtitle">Client-side data minimization for Parquet in Python</div>
+                <div class="hero-subtitle">Client-side data minimization for Parquet &amp; Apache Iceberg</div>
                 <p class="hero-description">
-                    Holonomy is a library for reading and writing encrypted Parquet files and Apache Iceberg tables (<code>holonomy[iceberg]</code>) with per-role, per-purpose visibility rules — from zero-infrastructure local guardrails and self-managed keys (<code>keyfile</code>, <code>age</code>) up to AWS/GCP/Vault KMS and OIDC. KMS is the hard security boundary; in-process masking and telemetry are pragmatic guardrails for trusted teams, not adversarial isolation.
+                    Store sensitive data once and let each team see only what their role and purpose allow. Start locally in minutes with zero servers to deploy, then connect cloud keys and SSO when you are ready for production.
                 </p>
                 <div class="hero-actions">
                     <a href="{{ base_url }}/introduction/" class="docs-btn">
@@ -378,6 +502,29 @@
                         </div>
                     </div>
                 </div>
+                <div class="hero-links">
+                    <a href="https://github.com/kpruntov/holonomy-source">GitHub</a>
+                    <a href="https://pypi.org/project/holonomy/">PyPI</a>
+                    <a href="{{ base_url }}/cookbook_iceberg_catalogs/">Apache Iceberg Guide</a>
+                    <a href="https://github.com/kpruntov/holonomy-source/blob/main/CHANGELOG.md">Changelog (v0.4.1)</a>
+                </div>
+            </div>
+        </div>
+
+        <!-- COMPACT CODE PREVIEW -->
+        <div class="block code-block">
+            <div class="content">
+                <h3>Read a governed dataset in a few lines</h3>
+                <pre><code><span class="code-kw">import</span> holonomy, polars <span class="code-kw">as</span> pl
+
+<span class="code-comment"># Decrypt only permitted columns and mask the rest in memory</span>
+stream = holonomy.scan(
+    target=<span class="code-str">"s3://my-bucket/users.parquet"</span>,  <span class="code-comment"># or local file / Iceberg table</span>
+    user_context=oidc_token,
+    columns_to_read=[<span class="code-str">"id"</span>, <span class="code-str">"email"</span>, <span class="code-str">"country"</span>],
+    purpose=<span class="code-str">"churn-analysis"</span>,
+)
+df = pl.from_arrow(stream)  <span class="code-comment"># zero-copy handoff to Polars, DuckDB, or PyArrow</span></code></pre>
             </div>
         </div>
 
@@ -390,27 +537,27 @@
 
         <div class="block step-block">
             <div class="content">
-                <h3>1. Write Once with Encrypted Columns</h3>
+                <h3>1. Protect data at the source</h3>
                 <p>
-                    Tag sensitive fields (pii, finance) in your schema contract. Holonomy writes standard Parquet files to S3 with sensitive columns locked via Parquet Modular Encryption (PME).
+                    Tag sensitive columns and write Parquet or partitioned Apache Iceberg tables to local disk, S3, or Cloudflare R2. Start with lightweight local rules, or lock columns with your own keys.
                 </p>
             </div>
         </div>
 
         <div class="block step-block">
             <div class="content">
-                <h3>2. Define Access & Purpose in code</h3>
+                <h3>2. Set rules in one policy</h3>
                 <p>
-                    Map your corporate IdP groups (Okta, Azure AD) and business purposes (churn-model, marketing) to masking rules (HASH, REDACT, PLAINTEXT) in a cryptographically signed JSON policy.
+                    Decide who can see raw, hashed, or redacted values for each business purpose in one simple, signed policy file. Works with your existing SSO, cloud IAM, or local dev tokens.
                 </p>
             </div>
         </div>
 
         <div class="block step-block">
             <div class="content">
-                <h3>3. Query Locally at Memory Speed</h3>
+                <h3>3. Query at memory speed</h3>
                 <p>
-                    Analysts run holonomy.scan("s3://..."). The Rust core verifies their identity, unwraps permitted keys via your AWS/GCP KMS, transforms restricted columns in RAM, and hands a zero-copy Arrow stream to local engines.
+                    Analysts read directly inside Python with <code>holonomy.scan</code> or <code>scan_iceberg</code>. Holonomy unlocks only allowed columns, masks the rest in RAM, and passes data straight to Polars, DuckDB, or PyArrow.
                 </p>
             </div>
         </div>
@@ -420,10 +567,10 @@
             <div class="content" style="align-items: center;">
                 <h2>Pragmatic Guardrails Instead of Enclaves</h2>
                 <p>
-                    Most data leaks aren't malicious — they happen by accident when engineers pull production dumps into local notebooks. Holonomy helps prevent authorized analysts and AI agents from accidentally pulling raw PII into local DataFrames or logs, supporting GDPR data minimization without proxy servers. Once KMS unwraps a key, local masking and audit logs are soft controls—not zero-knowledge or enclave isolation.
+                    Most data leaks happen by accident when engineers load raw customer fields into notebooks or logs. Your key manager is the hard security wall; in-memory masking and audit logs are honest, practical guardrails for trusted teams—not hardware enclave isolation.
                 </p>
                 <p style="margin-top: 1rem;">
-                    <a href="{{ base_url }}/trust_boundaries/" style="color: var(--bg-flax); font-weight: 700; text-decoration: underline;">Read the Security &amp; Trust Boundaries &rarr;</a>
+                    <a href="{{ base_url }}/trust_boundaries/" style="color: var(--bg-flax); font-weight: 700; text-decoration: underline;">Read Security &amp; Trust Boundaries &rarr;</a>
                 </p>
             </div>
         </div>
@@ -431,27 +578,27 @@
         <!-- THREE BENEFIT CARDS -->
         <div class="block benefit-1">
             <div class="content">
-                <h3>Kill Defensive ETL Pipelines (One File, Many Views)</h3>
+                <h3>One dataset, many views</h3>
                 <p>
-                    Stop duplicating S3 tables into users_raw, users_marketing, and users_anonymized just for masking purposes. Store one encrypted Parquet file on S3. Holonomy dynamically morphs columns at read-time based on who is asking and why.
+                    Stop copying tables into <code>users_raw</code>, <code>users_marketing</code>, and <code>users_anonymized</code>. Keep one protected dataset and let Holonomy shape columns on read for each team.
                 </p>
             </div>
         </div>
 
         <div class="block benefit-2">
             <div class="content">
-                <h3>Pseudonymization That Doesn't Break JOINs</h3>
+                <h3>Privacy that keeps JOINs working</h3>
                 <p>
-                    Replacing emails or user IDs with NULL ruins cohort analysis. Holonomy’s in-memory deterministic salted SHA-256 hashing hides raw PII from data scientists while preserving primary-to-foreign key relationships across tables.
+                    Hide emails and IDs while keeping table joins intact with consistent in-memory hashing. Built-in CLI tools let you inspect encrypted keys and verify GDPR deletion cleanly.
                 </p>
             </div>
         </div>
 
         <div class="block benefit-3">
             <div class="content">
-                <h3>No Extra Servers to Deploy</h3>
+                <h3>No proxy servers, low cloud bills</h3>
                 <p>
-                    No proxy servers, no Java clusters, no vendor lock-in. Holonomy runs in-process inside your existing Jupyter notebooks, Airflow workers, or Kubernetes jobs, passing native Arrow data to Python while you keep full ownership of your S3 buckets, KMS keys, and IdP.
+                    Holonomy runs right inside your notebooks, pipelines, and jobs with streaming writes and smart caching—no extra servers to maintain and no surprise KMS bills.
                 </p>
             </div>
         </div>
@@ -459,20 +606,36 @@
         <!-- LICENSING & CONTACT FOOTER -->
         <div class="block licensing-block" style="margin-top: 1rem;">
             <div class="content" style="align-items: center; text-align: center;">
-                <h2>Licensing</h2>
-                <p style="max-width: 900px; margin: 0 auto 1.5rem auto; font-size: 1.25rem;">
-                    Holonomy is licensed under the <a href="https://github.com/kpruntov/holonomy-source/blob/main/LICENSE" style="color: var(--lapis); font-weight: 600;">Business Source License (BSL 1.1)</a> and converts to MIT on <strong>January 1, 2029</strong>.
-                </p>
-                <p style="max-width: 900px; margin: 0 auto 1.5rem auto; font-size: 1.15rem;">
-                    Our Additional Use Grant permits free use for development, testing, and internal production on unlimited nodes. Commercial licensing is available for third-party hosted services, embedding, or commercial support.
-                </p>
-                <p style="font-size: 1.4rem; font-family: 'Oswald', sans-serif; font-style: italic; margin-top: 1rem;">
-                    Commercial inquiries &amp; support: <br>
-                    <a href="mailto:license@holonomy.eu" style="color: var(--coral); text-decoration: none; font-size: 2rem; display: inline-block; margin-top: 0.5rem;">license@holonomy.eu</a>
+                <h2>Simple Licensing</h2>
+                <p style="max-width: 820px; margin: 0 auto; font-size: 1.1rem; color: #334155;">
+                    Licensed under the <a href="https://github.com/kpruntov/holonomy-source/blob/main/LICENSE" style="color: var(--lapis); font-weight: 600;">Business Source License (BSL 1.1)</a>. Every release converts automatically to <strong>MIT</strong> after 4 years (<code>v0.4.1</code> converts on <strong>December 31, 2030</strong>).
                 </p>
 
-                <div style="margin-top: 3rem; font-size: 0.9rem; font-family: monospace; color: #64748B;">
-                    &copy; 2026 Kirill Pruntov &middot; <a href="https://github.com/kpruntov/holonomy-source" style="color: var(--lapis); font-weight: 600;">GitHub</a> &middot; <a href="{{ base_url }}/trust_boundaries/" style="color: var(--lapis); font-weight: 600;">Trust Boundaries</a>
+                <div class="license-grid">
+                    <div class="license-card">
+                        <h3>Free Tier</h3>
+                        <ul>
+                            <li><strong>Everyone:</strong> Free for development, testing, and proof-of-concepts.</li>
+                            <li><strong>Small teams &amp; startups:</strong> Free internal production if you have <strong>fewer than 15 people</strong> and <strong>under &euro;2M annual revenue</strong> (no funding cap).</li>
+                        </ul>
+                    </div>
+                    <div class="license-card commercial">
+                        <h3>Commercial License</h3>
+                        <ul>
+                            <li><strong>Larger organizations:</strong> Required for production at 15+ people or &euro;2M+ annual revenue.</li>
+                            <li><strong>SaaS &amp; embedded:</strong> Required to offer Holonomy as a hosted service or inside a commercial product.</li>
+                            <li>Includes commercial terms and priority support.</li>
+                        </ul>
+                    </div>
+                </div>
+
+                <p style="font-size: 1.35rem; font-family: 'Oswald', sans-serif; font-style: italic; margin-top: 0.75rem;">
+                    Commercial licenses &amp; questions: <br>
+                    <a href="mailto:license@holonomy.eu" style="color: var(--coral); text-decoration: none; font-size: 1.9rem; display: inline-block; margin-top: 0.35rem;">license@holonomy.eu</a>
+                </p>
+
+                <div style="margin-top: 2.5rem; font-size: 0.9rem; font-family: monospace; color: #64748B;">
+                    &copy; 2026 Kirill Pruntov &middot; <a href="https://github.com/kpruntov/holonomy-source" style="color: var(--lapis); font-weight: 600;">GitHub</a> &middot; <a href="https://pypi.org/project/holonomy/" style="color: var(--lapis); font-weight: 600;">PyPI</a> &middot; <a href="{{ base_url }}/trust_boundaries/" style="color: var(--lapis); font-weight: 600;">Trust Boundaries</a>
                 </div>
             </div>
         </div>

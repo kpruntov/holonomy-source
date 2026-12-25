@@ -118,7 +118,7 @@ Returns a dictionary containing non-secret resolved configuration values (secret
 
 ### `holonomy.__version__`
 
-Package version string resolved via `importlib.metadata` (fallback `"0.4.0"`).
+Package version string resolved via `importlib.metadata` (fallback `"0.4.1"`).
 
 ### Typed Exception Hierarchy
 
