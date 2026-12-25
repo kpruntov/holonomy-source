@@ -16,7 +16,9 @@ use crate::local_kms::age_seal::AgeSealKmsAdapter;
 use crate::local_kms::expand_tilde;
 use crate::local_kms::keyfile::KeyfileKmsAdapter;
 use crate::local_kms::mock_guard::{GuardedMockKmsProvider, guard_mock_target};
-use crate::manager::crypto_manager::{CryptoManager, KmsProvider, NoneKmsProvider};
+use crate::manager::crypto_manager::{
+    CryptoManager, KmsProvider, KmsStatsSnapshot, NoneKmsProvider,
+};
 use crate::manager::governance_manager::{GovernanceManager, SchemaRegistryProvider};
 use crate::manager::license_manager::resolve_and_verify_license;
 use crate::manager::policy_manager::{PolicyManager, PolicyProvider};
@@ -63,6 +65,30 @@ impl EngineState {
 
     pub fn is_mock_auth(&self) -> bool {
         self.auth_provider == "mock"
+    }
+}
+
+/// Lightweight runtime state containing KMS and audit wiring without requiring a policy bucket.
+pub struct KmsAuditState {
+    pub audit_buffer: Arc<AuditRingBuffer>,
+    pub audit_sink: Option<SinkConfig>,
+    pub audit_flush_lock: Arc<std::sync::Mutex<()>>,
+    pub crypto_manager: Arc<CryptoManager>,
+    pub kms_provider_name: String,
+    pub default_kms_key_id: Option<String>,
+    pub storage_endpoint: Option<String>,
+    pub auth_provider: String,
+}
+
+impl KmsAuditState {
+    /// Synchronously drains buffered audit events to the configured local/stdout sink.
+    pub fn flush_audit(&self) -> Result<usize, String> {
+        match &self.audit_sink {
+            Some(sink) => {
+                flush_audit_buffer_sync_with_lock(&self.audit_buffer, sink, &self.audit_flush_lock)
+            }
+            None => Ok(0),
+        }
     }
 }
 
@@ -442,10 +468,12 @@ async fn build_fallback_adapter(
     Ok((family.to_string(), adapter))
 }
 
-/// Assembles a decoupled `EngineState` asynchronously from `ResolvedConfiguration`.
-pub async fn build_engine_state_async(
+/// Builds KMS, fallback KMS, DEK caches (honoring `dek_cache_ttl_secs`), and audit sink without
+/// requiring `HOLONOMY_POLICY_BUCKET`.
+pub async fn build_kms_audit_state_async(
     config: &ResolvedConfiguration,
-) -> Result<EngineState, String> {
+) -> Result<KmsAuditState, String> {
+    crate::config::resolver::validate_cache_ttl_env_vars().map_err(|e| e.to_string())?;
     validate_key_domain_separation(config)?;
 
     let auth_provider = normalize_identity_provider(&config.auth.provider)?.to_string();
@@ -480,14 +508,6 @@ pub async fn build_engine_state_async(
             Some(ep.to_string())
         }
     };
-    let storage_region = {
-        let reg = config.storage.region.trim();
-        if reg.is_empty() {
-            None
-        } else {
-            Some(reg.to_string())
-        }
-    };
 
     // Assemble KMS strictly from `[kms]` — NEVER coupled to `policy.central_bucket`.
     let primary_provider = normalize_primary_kms_name(&config.kms.provider);
@@ -511,16 +531,83 @@ pub async fn build_engine_state_async(
         fallbacks.push(build_fallback_adapter(fb, storage_endpoint.as_deref()).await?);
     }
 
-    let dek_cache = Arc::new(DekCache::default());
+    let dek_ttl_secs = config.kms.dek_cache_ttl_secs;
+    let dek_cache = Arc::new(DekCache::new(Duration::from_secs(dek_ttl_secs)));
     let crypto_manager = Arc::new(
-        CryptoManager::with_routing(
+        CryptoManager::with_routing_and_ttl(
             dek_cache,
             primary_adapter,
             kms_family_for_router(&primary_provider),
             fallbacks,
+            dek_ttl_secs,
         )
         .map_err(|e| format!("Failed to configure KMS routing: {}", e))?,
     );
+
+    let default_kms_key_id = {
+        let k = config.kms.key_id.trim();
+        if k.is_empty() {
+            None
+        } else {
+            Some(k.to_string())
+        }
+    };
+
+    Ok(KmsAuditState {
+        audit_buffer,
+        audit_sink,
+        audit_flush_lock,
+        crypto_manager,
+        kms_provider_name: primary_provider,
+        default_kms_key_id,
+        storage_endpoint,
+        auth_provider,
+    })
+}
+
+fn run_async_sync<T, F, Fut>(
+    config: &ResolvedConfiguration,
+    label: &'static str,
+    build: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(ResolvedConfiguration) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    let cfg_owned = config.clone();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(|| handle.block_on(build(cfg_owned)));
+        }
+        return std::thread::spawn(move || get_bg_runtime()?.block_on(build(cfg_owned)))
+            .join()
+            .map_err(|_| format!("{} initialization thread panicked", label))?;
+    }
+    let rt = get_bg_runtime()?;
+    rt.block_on(build(cfg_owned))
+}
+
+/// Synchronous wrapper around `build_kms_audit_state_async`.
+pub fn build_kms_audit_state(config: &ResolvedConfiguration) -> Result<KmsAuditState, String> {
+    run_async_sync(config, "KmsAuditState", |cfg| async move {
+        build_kms_audit_state_async(&cfg).await
+    })
+}
+
+/// Assembles a decoupled `EngineState` asynchronously from `ResolvedConfiguration`.
+pub async fn build_engine_state_async(
+    config: &ResolvedConfiguration,
+) -> Result<EngineState, String> {
+    let base = build_kms_audit_state_async(config).await?;
+    let storage_region = {
+        let reg = config.storage.region.trim();
+        if reg.is_empty() {
+            None
+        } else {
+            Some(reg.to_string())
+        }
+    };
 
     // Assemble policy provider and contract registry strictly from `[policy]`.
     let bucket = normalize_bucket_name(&config.policy.central_bucket);
@@ -542,6 +629,7 @@ pub async fn build_engine_state_async(
         );
     }
 
+    let policy_cache_ttl_secs = config.policy.cache_ttl_secs;
     let (policy_manager, schema_registry): (Arc<PolicyManager>, Arc<dyn SchemaRegistryProvider>) =
         if is_local_dir {
             let manager = if !config.policy.public_key.trim().is_empty() {
@@ -549,11 +637,17 @@ pub async fn build_engine_state_async(
                     parse_ed25519_public_key_hex(&config.policy.public_key, "HOLONOMY_PUBLIC_KEY")?;
                 let provider: Arc<dyn PolicyProvider> =
                     Arc::new(LocalPolicyProvider::from_uri_strict_signed(&bucket)?);
-                Arc::new(PolicyManager::with_public_key(provider, key_bytes))
+                Arc::new(
+                    PolicyManager::with_public_key(provider, key_bytes)
+                        .with_cache_ttl_secs(policy_cache_ttl_secs),
+                )
             } else if config.policy.allow_unsigned_local {
                 let provider: Arc<dyn PolicyProvider> =
                     Arc::new(LocalPolicyProvider::from_uri_explicit_unsigned(&bucket)?);
-                Arc::new(PolicyManager::new_explicit_unsigned_guardrail(provider))
+                Arc::new(
+                    PolicyManager::new_explicit_unsigned_guardrail(provider)
+                        .with_cache_ttl_secs(policy_cache_ttl_secs),
+                )
             } else {
                 return Err(
                     "HOLONOMY_PUBLIC_KEY configuration is required for local file:// policy verification (or set allow_unsigned_local=true with encryption.mode='guardrail_only')."
@@ -568,58 +662,44 @@ pub async fn build_engine_state_async(
                 parse_ed25519_public_key_hex(&config.policy.public_key, "HOLONOMY_PUBLIC_KEY")?;
             let provider: Arc<dyn PolicyProvider> = Arc::new(S3PolicyProvider::new(
                 bucket.clone(),
-                storage_endpoint.clone(),
+                base.storage_endpoint.clone(),
                 storage_region.clone(),
             ));
-            let manager = Arc::new(PolicyManager::with_public_key(provider, key_bytes));
-            let registry: Arc<dyn SchemaRegistryProvider> = Arc::new(
-                S3SchemaRegistryProvider::new(bucket, storage_endpoint.clone(), storage_region),
+            let manager = Arc::new(
+                PolicyManager::with_public_key(provider, key_bytes)
+                    .with_cache_ttl_secs(policy_cache_ttl_secs),
             );
+            let registry: Arc<dyn SchemaRegistryProvider> =
+                Arc::new(S3SchemaRegistryProvider::new(
+                    bucket,
+                    base.storage_endpoint.clone(),
+                    storage_region,
+                ));
             (manager, registry)
         };
 
     let governance_manager = Arc::new(GovernanceManager::new(schema_registry));
-    let default_kms_key_id = {
-        let k = config.kms.key_id.trim();
-        if k.is_empty() {
-            None
-        } else {
-            Some(k.to_string())
-        }
-    };
 
     Ok(EngineState {
-        audit_buffer,
-        audit_sink,
-        audit_flush_lock,
-        crypto_manager,
+        audit_buffer: base.audit_buffer,
+        audit_sink: base.audit_sink,
+        audit_flush_lock: base.audit_flush_lock,
+        crypto_manager: base.crypto_manager,
         policy_manager,
         governance_manager,
-        kms_provider_name: primary_provider,
-        default_kms_key_id,
+        kms_provider_name: base.kms_provider_name,
+        default_kms_key_id: base.default_kms_key_id,
         kms_key_aliases: config.kms.key_aliases.clone(),
-        storage_endpoint,
-        auth_provider,
+        storage_endpoint: base.storage_endpoint,
+        auth_provider: base.auth_provider,
     })
 }
 
 /// Synchronous wrapper around `build_engine_state_async`.
 pub fn build_engine_state(config: &ResolvedConfiguration) -> Result<EngineState, String> {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-            return tokio::task::block_in_place(|| {
-                handle.block_on(build_engine_state_async(config))
-            });
-        }
-        let cfg_owned = config.clone();
-        return std::thread::spawn(move || {
-            get_bg_runtime()?.block_on(build_engine_state_async(&cfg_owned))
-        })
-        .join()
-        .map_err(|_| "EngineState initialization thread panicked".to_string())?;
-    }
-    let rt = get_bg_runtime()?;
-    rt.block_on(build_engine_state_async(config))
+    run_async_sync(config, "EngineState", |cfg| async move {
+        build_engine_state_async(&cfg).await
+    })
 }
 
 /// Returns the lazily initialized global `EngineState` singleton.
@@ -644,6 +724,21 @@ pub fn flush_active_audit_sink() -> Result<usize, String> {
     match ENGINE_STATE.get() {
         Some(state) => state.flush_audit(),
         None => Ok(0),
+    }
+}
+
+/// Returns a non-secret snapshot of KMS call and cache counters on the active `EngineState`.
+pub fn get_kms_stats() -> KmsStatsSnapshot {
+    match ENGINE_STATE.get() {
+        Some(state) => state.crypto_manager.kms_stats(),
+        None => KmsStatsSnapshot::default(),
+    }
+}
+
+/// Resets KMS call and cache counters on the active `EngineState`.
+pub fn reset_kms_stats() {
+    if let Some(state) = ENGINE_STATE.get() {
+        state.crypto_manager.reset_kms_stats();
     }
 }
 

@@ -8,6 +8,7 @@ use holonomy_core::ingestion::s3_client::{
     DisabledIngestionProvider, IngestionProvider, Predicate, S3Client, VendedStorageCredentials,
     validate_http_endpoint_url,
 };
+use holonomy_core::linter::validator::Validator;
 use holonomy_core::manager::scan_orchestrator::ScanOrchestrator;
 use holonomy_core::manager::write_orchestrator::WriteOrchestrator;
 use holonomy_core::table::scan_task::{IcebergScanPlan, IcebergScanTask, IcebergTableWriteRequest};
@@ -443,6 +444,74 @@ pub fn iceberg_scan_planned(
     }
 }
 
+/// Pre-flight check ensuring no Iceberg partition source column is policy-encrypted.
+/// Performs zero KMS calls and zero storage writes.
+#[pyfunction]
+#[pyo3(signature = (table_identifier, table_location, partition_source_columns, contract_json=None))]
+pub fn iceberg_validate_partition_columns(
+    py: Python<'_>,
+    table_identifier: String,
+    table_location: String,
+    partition_source_columns: Vec<String>,
+    contract_json: Option<String>,
+) -> PyResult<()> {
+    if partition_source_columns.is_empty() {
+        return Ok(());
+    }
+    let state = holonomy_core::runtime::get_engine_state()
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+
+    let res: Result<(), PyErr> = py.detach(move || {
+        let contract_str = if let Some(canonical) = state
+            .governance_manager
+            .resolve_table_contract(&table_identifier, Some(&table_location))
+        {
+            canonical
+        } else if let Some(explicit) = contract_json {
+            explicit
+        } else if let Ok(local_file) = std::fs::read_to_string(".holonomy_contract.json") {
+            local_file
+        } else {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "Missing data contract. A valid contract must be provided via GovernanceManager, a local .holonomy_contract.json file, or explicitly passed.",
+            ));
+        };
+
+        let validator = Validator::from_json(&contract_str).map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("Invalid contract: {}", e))
+        })?;
+
+        let (merged_policy, _mode) = state
+            .policy_manager
+            .resolve_table_scoped_policy(&table_location, Some(&table_identifier))
+            .map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "Policy resolution failed: {}",
+                    e
+                ))
+            })?;
+
+        let encrypted_cols = state
+            .policy_manager
+            .resolve_columns_to_encrypt(&validator.contract, &merged_policy);
+
+        for col in &partition_source_columns {
+            let root = col.split('.').next().unwrap_or(col.as_str());
+            if encrypted_cols
+                .iter()
+                .any(|enc| enc.eq_ignore_ascii_case(col) || enc.eq_ignore_ascii_case(root))
+            {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Partition source column '{}' is policy-encrypted; refusing partitioned Iceberg write because partition values are exposed in Iceberg metadata and storage paths",
+                    col
+                )));
+            }
+        }
+        Ok(())
+    });
+    res
+}
+
 /// Validates, embeds `PARQUET:field_id` metadata, encrypts, and uploads a single Parquet data
 /// file from a streaming `RecordBatchReader` for an Apache Iceberg table commit,
 /// returning serialized `WrittenTableDataFile` JSON.
@@ -563,7 +632,7 @@ pub fn iceberg_write_data_file(
                     }
                 });
                 let (bucket, _key, endpoint) =
-                    crate::parse_target(&target_file_uri, effective_endpoint.clone());
+                    crate::parse_target(&target_file_uri, effective_endpoint.clone())?;
                 Arc::new(
                     S3MultipartUploader::new(bucket, endpoint, storage_region, None, None).await,
                 )

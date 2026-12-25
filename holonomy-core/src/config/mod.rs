@@ -49,6 +49,7 @@ pub struct KmsConfig {
     pub credential: Option<String>,
     pub key_file: Option<String>,
     pub key_dir: Option<String>,
+    pub dek_cache_ttl_secs: Option<u64>,
     pub key_aliases: Option<std::collections::HashMap<String, String>>,
     pub fallback_providers: Option<Vec<FallbackKmsConfig>>,
 }
@@ -64,6 +65,7 @@ pub struct StorageConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PolicyConfig {
     pub central_bucket: Option<String>,
+    pub cache_ttl_secs: Option<u64>,
     pub cache_ttl_hours: Option<u32>,
     pub hash_salt: Option<String>,
     pub public_key: Option<String>,

@@ -1,6 +1,6 @@
 [package]
 name = "holonomy-py"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "PyO3 bindings bridging Holonomy Rust governance and encryption into Python and Apache Arrow"
 license-file = "../LICENSE"
@@ -11,8 +11,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 async-trait = "0.1.83"
-holonomy-core = { version = "0.3.0", path = "../holonomy-core" }
-holonomy-cli = { version = "0.3.0", path = "../holonomy-cli" }
+holonomy-core = { version = "0.4.0", path = "../holonomy-core" }
+holonomy-cli = { version = "0.4.0", path = "../holonomy-cli" }
 pyo3 = { version = "0.29.0", features = ["extension-module", "abi3-py310"] }
 tokio = { version = "1.0", features = ["rt-multi-thread", "sync"] }
 arrow = { version = "59.0.0", features = ["pyarrow"] }

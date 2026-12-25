@@ -113,6 +113,7 @@ fn parse_fallback_providers(
     kms_token_file_path=None,
     kms_credential=None,
     policy_bucket=None,
+    policy_cache_ttl_secs=None,
     cache_ttl_hours=None,
     hash_salt=None,
     public_key=None,
@@ -127,6 +128,7 @@ fn parse_fallback_providers(
     auth_scope=None,
     kms_key_file=None,
     kms_key_dir=None,
+    dek_cache_ttl_secs=None,
     kms_key_aliases=None,
     kms_fallback_providers=None,
     allow_unsigned_local=None,
@@ -145,6 +147,7 @@ fn init(
     kms_token_file_path: Option<String>,
     kms_credential: Option<String>,
     policy_bucket: Option<String>,
+    policy_cache_ttl_secs: Option<u64>,
     cache_ttl_hours: Option<u32>,
     hash_salt: Option<String>,
     public_key: Option<String>,
@@ -159,6 +162,7 @@ fn init(
     auth_scope: Option<String>,
     kms_key_file: Option<String>,
     kms_key_dir: Option<String>,
+    dek_cache_ttl_secs: Option<u64>,
     kms_key_aliases: Option<HashMap<String, String>>,
     kms_fallback_providers: Option<Vec<HashMap<String, String>>>,
     allow_unsigned_local: Option<bool>,
@@ -179,6 +183,7 @@ fn init(
             || kms_credential.is_some()
             || kms_key_file.is_some()
             || kms_key_dir.is_some()
+            || dek_cache_ttl_secs.is_some()
             || kms_key_aliases.is_some()
             || parsed_fallbacks.is_some()
         {
@@ -191,6 +196,7 @@ fn init(
                 credential: kms_credential,
                 key_file: kms_key_file,
                 key_dir: kms_key_dir,
+                dek_cache_ttl_secs,
                 key_aliases: kms_key_aliases,
                 fallback_providers: parsed_fallbacks,
             })
@@ -198,6 +204,7 @@ fn init(
             None
         },
         policy: if policy_bucket.is_some()
+            || policy_cache_ttl_secs.is_some()
             || cache_ttl_hours.is_some()
             || hash_salt.is_some()
             || public_key.is_some()
@@ -205,6 +212,7 @@ fn init(
         {
             Some(PolicyConfig {
                 central_bucket: policy_bucket,
+                cache_ttl_secs: policy_cache_ttl_secs,
                 cache_ttl_hours,
                 hash_salt,
                 public_key,
@@ -274,6 +282,26 @@ fn _debug_config_json() -> String {
 #[pyfunction]
 fn flush_audit() -> PyResult<usize> {
     flush_active_audit_sink().map_err(pyo3::exceptions::PyRuntimeError::new_err)
+}
+
+/// Returns non-secret KMS call and read/write DEK cache counters for the active process.
+#[pyfunction]
+fn kms_stats() -> HashMap<&'static str, u64> {
+    let snap = holonomy_core::runtime::get_kms_stats();
+    HashMap::from([
+        ("wrap_calls", snap.wrap_calls),
+        ("unwrap_calls", snap.unwrap_calls),
+        ("read_cache_hits", snap.read_cache_hits),
+        ("read_cache_misses", snap.read_cache_misses),
+        ("write_cache_hits", snap.write_cache_hits),
+        ("write_cache_misses", snap.write_cache_misses),
+    ])
+}
+
+/// Resets process-lifetime KMS call and read/write DEK cache counters.
+#[pyfunction]
+fn reset_kms_stats() {
+    holonomy_core::runtime::reset_kms_stats();
 }
 
 /// Reads data implicitly using the globally resolved configuration.
@@ -467,32 +495,82 @@ fn scan(
 pub(crate) fn parse_target(
     target: &str,
     config_endpoint: Option<String>,
-) -> (String, String, Option<String>) {
-    let lower = target.to_ascii_lowercase();
+) -> Result<(String, String, Option<String>), String> {
+    let trimmed = target.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        let parts: Vec<&str> = target.split('/').collect();
-        if parts.len() >= 5 {
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if parts.len() >= 5 && !parts[3].is_empty() {
             let endpoint = format!("{}//{}", parts[0], parts[2]);
             let bucket = parts[3].to_string();
             let key = parts[4..].join("/");
-            return (bucket, key, Some(endpoint));
+            if !key.is_empty() {
+                return Ok((bucket, key, Some(endpoint)));
+            }
         }
-    } else if lower.starts_with("s3://")
-        || lower.starts_with("s3a://")
-        || lower.starts_with("r2://")
-    {
-        let parts: Vec<&str> = target.split('/').collect();
-        if parts.len() >= 4 {
+        return Err(format!("Invalid HTTP object target URI '{}'", trimmed));
+    }
+    if lower.starts_with("s3://") || lower.starts_with("s3a://") || lower.starts_with("r2://") {
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if parts.len() >= 4 && !parts[2].is_empty() {
             let bucket = parts[2].to_string();
             let key = parts[3..].join("/");
-            return (bucket, key, config_endpoint);
+            if !key.is_empty() {
+                return Ok((bucket, key, config_endpoint));
+            }
         }
+        return Err(format!("Invalid object target URI '{}'", trimmed));
     }
-    (
+    if trimmed.is_empty() {
+        return Err("Target URI cannot be empty".to_string());
+    }
+    Ok((
         "default-bucket".to_string(),
-        target.to_string(),
+        trimmed.to_string(),
         config_endpoint,
-    )
+    ))
+}
+
+/// Shared uploader builder for both `write()` and streaming `Writer`.
+pub(crate) async fn build_uploader(
+    target: &str,
+    config: &holonomy_core::config::resolver::ResolvedConfiguration,
+) -> Result<
+    (
+        Arc<dyn holonomy_core::crypto::pme_encrypt::StorageUploader>,
+        String,
+    ),
+    String,
+> {
+    if is_file_uri(target) {
+        let local_path = file_uri_to_local_path(target)?;
+        return Ok((
+            Arc::new(crate::writer::LocalFileUploader {
+                target_path: local_path,
+            }),
+            target.to_string(),
+        ));
+    }
+    let storage_endpoint = if config.storage.endpoint.is_empty() {
+        None
+    } else {
+        Some(config.storage.endpoint.clone())
+    };
+    let lower = target.trim().to_ascii_lowercase();
+    let storage_region = if config.storage.region.is_empty() {
+        if lower.starts_with("r2://") {
+            Some("auto".to_string())
+        } else {
+            None
+        }
+    } else {
+        Some(config.storage.region.clone())
+    };
+    let (bucket, key, endpoint) = parse_target(target, storage_endpoint)?;
+    Ok((
+        Arc::new(S3MultipartUploader::new(bucket, endpoint, storage_region, None, None).await),
+        key,
+    ))
 }
 
 /// Writes data implicitly using the globally resolved configuration.
@@ -514,30 +592,7 @@ fn write(
         rt.block_on(async {
             let user_ctx =
                 resolve_caller_context(user_context.as_deref(), Some(&target), config).await?;
-
-            let uploader: Arc<dyn holonomy_core::crypto::pme_encrypt::StorageUploader> =
-                if is_file_uri(&target) {
-                    let local_path = file_uri_to_local_path(&target)?;
-                    Arc::new(crate::writer::LocalFileUploader {
-                        target_path: local_path,
-                    })
-                } else {
-                    let storage_endpoint = if config.storage.endpoint.is_empty() {
-                        None
-                    } else {
-                        Some(config.storage.endpoint.clone())
-                    };
-                    let storage_region = if config.storage.region.is_empty() {
-                        None
-                    } else {
-                        Some(config.storage.region.clone())
-                    };
-                    let (bucket, _key, endpoint) = parse_target(&target, storage_endpoint);
-                    Arc::new(
-                        S3MultipartUploader::new(bucket, endpoint, storage_region, None, None)
-                            .await,
-                    )
-                };
+            let (uploader, _key) = build_uploader(&target, config).await?;
 
             let orchestrator = WriteOrchestrator::from_engine_state(state, uploader);
             orchestrator
@@ -729,10 +784,16 @@ fn _holonomy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<writer::Writer>()?;
     m.add_function(wrap_pyfunction!(init, m)?)?;
     m.add_function(wrap_pyfunction!(flush_audit, m)?)?;
+    m.add_function(wrap_pyfunction!(kms_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(reset_kms_stats, m)?)?;
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(scan, m)?)?;
     m.add_function(wrap_pyfunction!(write, m)?)?;
     m.add_function(wrap_pyfunction!(iceberg::iceberg_scan_planned, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        iceberg::iceberg_validate_partition_columns,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(iceberg::iceberg_write_data_file, m)?)?;
     m.add_function(wrap_pyfunction!(_get_active_config, m)?)?;
     m.add_function(wrap_pyfunction!(_debug_config_json, m)?)?;
@@ -762,6 +823,7 @@ mod tests {
             policy: ResolvedPolicyConfig {
                 central_bucket: "".to_string(),
                 hash_salt: "dummy_salt".to_string(),
+                cache_ttl_secs: 900,
                 cache_ttl_hours: 24,
                 public_key: "0000000000000000000000000000000000000000000000000000000000000000"
                     .to_string(),

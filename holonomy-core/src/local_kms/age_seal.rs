@@ -369,3 +369,21 @@ impl KmsProvider for AgeSealKmsAdapter {
         Ok(encrypted)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_write_only_age_adapter_returns_kms_failed_not_unavailable() {
+        let identity = age::x25519::Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let adapter = AgeSealKmsAdapter::new("age://team".to_string())
+            .with_recipient_str("age://team", &recipient)
+            .unwrap();
+
+        let wrapped = adapter.wrap_key(b"0123456789abcdef", None).await.unwrap();
+        let err = adapter.decrypt_dek(&wrapped, None).await.unwrap_err();
+        assert!(matches!(err, CryptoError::KmsFailed(_)));
+    }
+}

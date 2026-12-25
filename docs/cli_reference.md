@@ -15,7 +15,7 @@ holonomy inspect r2://my-cloudflare-bucket/dataset-v1/
 ```
 
 ### S3 / R2 Listing Behavior
-When pointing `holonomy inspect` at an S3/R2 prefix, directory listing uses unsigned `reqwest` `ListObjectsV2` HTTP requests (supporting public buckets or custom endpoints) in lexicographic order, sampling up to **50 Parquet files** for schema drift comparison. Footer metadata range reads use the configured storage endpoint (`AWS_ENDPOINT_URL`) and AWS SDK credentials for private Parquet files.
+When pointing `holonomy inspect` (schema/drift mode) at an S3/R2 prefix, directory listing uses unsigned `reqwest` `ListObjectsV2` HTTP requests (supporting public buckets or custom endpoints) in lexicographic order, sampling up to **50 Parquet files** for schema drift comparison. Footer metadata range reads use the configured storage endpoint (`AWS_ENDPOINT_URL`) and AWS SDK credentials for private Parquet files. The newer key-lifecycle commands (`holonomy inspect --keys`, `holonomy verify-erasure`, and `holonomy reencrypt`) use the authenticated AWS SDK `s3_client` for both prefix listing and footer reads.
 
 - `AWS_ACCESS_KEY_ID`: Your AWS or Cloudflare R2 Access Key (for private Parquet footer reads)
 - `AWS_SECRET_ACCESS_KEY`: Your AWS or Cloudflare R2 Secret Key
@@ -178,3 +178,40 @@ holonomy contract publish s3://warehouse/analytics/users --file users_contract.j
 holonomy contract publish analytics.users --file users_contract.json
 ```
 The CLI translates the target URI (or Iceberg table identifier) into the canonical URL-safe Base64 key (with SHA-256 fallback for long local paths `> 200` bytes) expected by `LocalSchemaRegistryProvider` and `S3SchemaRegistryProvider`. For Iceberg tables, `write_iceberg` checks `<table_location>`, `<table_location>/`, `<table_identifier>`, and `iceberg://<table_identifier>` in that order.
+
+## Key-Boundary Inspection (`holonomy inspect --keys`)
+Inspect column encryption state, key metadata format (`holonomy_v1`, `holonomy_v2`, `pkmt1`, or `plaintext`), and `master_key_id` from raw Parquet footers and optional sibling `_holonomy_keys.json` sidecars with **zero row downloads and zero KMS calls**:
+```bash
+# ASCII table (samples up to 50 Parquet files on directory prefixes)
+holonomy inspect s3://data-lake/sales/ --keys
+
+# Machine-readable JSON
+holonomy inspect file:///warehouse/users.parquet --keys --format json
+```
+On encrypted-footer (`PARE`) files, Holonomy reports the footer key boundary from `FileCryptoMetaData` and marks per-column boundaries as `opaque` without calling KMS.
+
+## Post-Erasure Verification (`holonomy verify-erasure`)
+After disabling, scheduling deletion, or destroying a key **externally** in AWS KMS, GCP KMS, HashiCorp Vault, or local key storage, attest cryptographic erasure without returning plaintext:
+```bash
+# Verify every Parquet file under a prefix (optional --key-id filter for mixed-key datasets)
+holonomy verify-erasure s3://data-lake/year=2024/month=01/ --purpose gdpr_erasure --format json
+holonomy verify-erasure file:///warehouse/users.parquet --key-id local://old_kek --purpose gdpr_erasure
+```
+- **Fail-closed semantics:** Returns non-zero exit code on zero encrypted columns, any still-decryptable column, or any inconclusive error (network outage, IAM `AccessDenied`, expired token, `kms.provider = "none"`, or write-only `age` recipient posture).
+- **Compliance audit:** Emits an `Action::Shred` (`SHRED`) audit event **strictly on verified PASS** and flushes the active local audit sink synchronously before CLI exit.
+- **No policy bucket required:** Runs using only `[kms]`, `[auth]`, and optional `[telemetry]` configuration.
+
+## Optional Zero-Disk Re-Encryption (`holonomy reencrypt`)
+Routine KMS key rotation never forces re-encryption (fallback providers keep historical files readable). When an operator explicitly wants to migrate historical Parquet files under the active primary key, run `reencrypt` in volatile memory with zero disk plaintext:
+```bash
+# Explicit destination (required by default; rejects self-overwrite)
+holonomy reencrypt file:///warehouse/old/ --out file:///warehouse/new/ --purpose key_rotation
+
+# Opt-in safe in-place replacement (atomic sibling rename on file://; verified .holonomy_reencrypt.tmp swap on S3/R2)
+holonomy reencrypt s3://data-lake/users.parquet --in-place --purpose key_rotation --key-material-format auto
+```
+- Preserves exact plaintext values (bypasses consumer masking, hashing, and sampling), Arrow/Parquet schema types, `PARQUET:field_id`, `holonomy.tags.*` metadata, unencrypted columns, encrypted-footer (`PARE`) mode (encrypting all columns), and source key format (`--key-material-format auto|holonomy|pkmt1`). Note: `auto` upgrades `holonomy_v1` to `holonomy_v2` and promotes mixed-format files containing any `pkmt1` metadata to `pkmt1`.
+- When `[policy] central_bucket` is configured, unions active policy-required columns and resolves `footer_key_alias`, `column_keys`, and `tag_keys`.
+- Refreshes sibling `_holonomy_keys.json` sidecars when present (removing stale prior-purpose entries for replaced columns) and flushes `WRITE` audit records synchronously before exit.
+- Local `file://` re-encryption streams row batches directly from source file to destination/temp file without buffering full files in RAM. Remote S3/R2 re-encryption buffers the output file in volatile memory before multipart upload, and remote `--in-place` uses single-shot `copy_object` (5 GiB AWS S3 limit).
+- Fails closed on `kms.provider = "none"`, files with zero encrypted columns, or canonical self-overwrite (or nested output directory) without `--in-place`.

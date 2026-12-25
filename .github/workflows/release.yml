@@ -43,7 +43,6 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: auto
           args: --release --out dist
-          manifest-path: holonomy-py/Cargo.toml
           working-directory: holonomy-py
 
       - name: Upload wheels
@@ -70,7 +69,6 @@ jobs:
         with:
           command: sdist
           args: --out dist
-          manifest-path: holonomy-py/Cargo.toml
           working-directory: holonomy-py
 
       - name: Upload sdist

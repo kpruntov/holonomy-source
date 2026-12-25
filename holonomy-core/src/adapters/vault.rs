@@ -36,6 +36,40 @@ struct DecryptRequest {
     context: Option<String>,
 }
 
+fn classify_vault_decrypt_http_error(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> crate::manager::crypto_manager::CryptoError {
+    use crate::manager::crypto_manager::CryptoError;
+
+    // Parse Vault's structured {"errors": [...]} envelope; bare HTTP 404 can mean wrong mount/proxy path.
+    let errors: Vec<String> = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("errors").and_then(|e| e.as_array()).cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|item| item.as_str().map(|s| s.to_ascii_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let is_key_retired = status == reqwest::StatusCode::BAD_REQUEST
+        && errors.iter().any(|msg| {
+            msg.contains("encryption key not found")
+                || msg.contains("key not found")
+                || msg.contains("key is disabled")
+                || msg.contains("ciphertext or signature version is disallowed by policy")
+        });
+
+    if is_key_retired {
+        CryptoError::KeyUnavailable(format!("Vault decrypt error: {} - {}", status, body))
+    } else if status == reqwest::StatusCode::BAD_REQUEST {
+        CryptoError::DecryptionFailed
+    } else {
+        CryptoError::KmsFailed(format!("Vault decrypt error: {} - {}", status, body))
+    }
+}
+
 impl VaultAdapter {
     pub fn new(endpoint: String, token: String, key_name: String) -> Self {
         Self {
@@ -93,7 +127,9 @@ impl crate::manager::crypto_manager::KmsProvider for VaultAdapter {
             .map_err(|e| crate::manager::crypto_manager::CryptoError::KmsFailed(e.to_string()))?;
 
         if !res.status().is_success() {
-            return Err(crate::manager::crypto_manager::CryptoError::DecryptionFailed);
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(classify_vault_decrypt_http_error(status, &body));
         }
 
         let resp_json: VaultResponse = res
@@ -194,5 +230,49 @@ mod tests {
         assert!(
             matches!(err, CryptoError::KmsFailed(ref msg) if msg.contains("encrypted with Mock KMS") && msg.contains("Vault KMS"))
         );
+    }
+
+    #[test]
+    fn test_classify_vault_decrypt_http_error() {
+        // Bare 404 (e.g. unmounted transit path or wrong endpoint) must NOT look like key retirement.
+        assert!(matches!(
+            classify_vault_decrypt_http_error(reqwest::StatusCode::NOT_FOUND, r#"{"errors":[]}"#),
+            CryptoError::KmsFailed(_)
+        ));
+        assert!(matches!(
+            classify_vault_decrypt_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"errors":["encryption key not found"]}"#
+            ),
+            CryptoError::KeyUnavailable(_)
+        ));
+        assert!(matches!(
+            classify_vault_decrypt_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"errors":["ciphertext or signature version is disallowed by policy"]}"#
+            ),
+            CryptoError::KeyUnavailable(_)
+        ));
+        assert!(matches!(
+            classify_vault_decrypt_http_error(
+                reqwest::StatusCode::FORBIDDEN,
+                r#"{"errors":["permission denied"]}"#
+            ),
+            CryptoError::KmsFailed(_)
+        ));
+        assert!(matches!(
+            classify_vault_decrypt_http_error(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"errors":["Vault is sealed"]}"#
+            ),
+            CryptoError::KmsFailed(_)
+        ));
+        assert!(matches!(
+            classify_vault_decrypt_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"errors":["invalid ciphertext"]}"#
+            ),
+            CryptoError::DecryptionFailed
+        ));
     }
 }

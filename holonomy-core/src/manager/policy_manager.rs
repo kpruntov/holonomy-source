@@ -14,7 +14,7 @@ pub enum TableEncryptionMode {
     GuardrailOnly,
 }
 
-#[derive(Error, Debug, PartialEq)]
+#[derive(Error, Debug, Clone, PartialEq)]
 pub enum PolicyError {
     #[error("Policy discovery failed for target: {0}")]
     DiscoveryFailed(String),
@@ -30,14 +30,71 @@ pub enum PolicyError {
     KeyRoutingError(String),
 }
 
+pub(crate) fn format_policy_cache_suffix(keys: &[(PolicyLevel, String)]) -> String {
+    keys.iter()
+        .map(|(lvl, k)| format!("{:?}\0{}", lvl, k))
+        .collect::<Vec<_>>()
+        .join("\0|\0")
+}
+
 pub trait PolicyProvider: Send + Sync {
     fn discover_policies(&self, target: &str) -> Result<Vec<(PolicyLevel, String)>, PolicyError>;
+
+    /// Returns a provider-instance-scoped cache key for the candidate policy layer paths of `target`.
+    /// Callers must not share cache entries across distinct provider instances (endpoints/regions).
+    fn cache_key_for_target(&self, target: &str) -> String {
+        target.to_string()
+    }
+}
+
+const DEFAULT_POLICY_CACHE_TTL_SECS: u64 = 900;
+const POLICY_CACHE_MAX_CAPACITY: u64 = 1024;
+
+#[derive(Clone)]
+struct CachedPolicyStack {
+    manifest: PolicyManifest,
+    earliest_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    is_empty: bool,
+}
+
+impl CachedPolicyStack {
+    fn is_expired(&self) -> bool {
+        self.earliest_expires_at
+            .is_some_and(|exp| exp <= chrono::Utc::now())
+    }
+}
+
+fn fold_verified_layers(mut parsed: Vec<(PolicyLevel, PolicyManifest)>) -> PolicyManifest {
+    // Sort policies by level (Local = 0, Domain = 1, Global = 2)
+    // We fold starting from Local, so Domain overwrites Local, and Global overwrites Domain.
+    parsed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut iter = parsed.into_iter();
+    let first = match iter.next() {
+        Some((_, m)) => m,
+        None => PolicyManifest::default(),
+    };
+    iter.fold(first, |acc, (_, m)| acc.merge(m))
+}
+
+fn build_policy_cache(ttl_secs: u64) -> Option<moka::sync::Cache<String, CachedPolicyStack>> {
+    if ttl_secs == 0 {
+        None
+    } else {
+        Some(
+            moka::sync::Cache::builder()
+                .max_capacity(POLICY_CACHE_MAX_CAPACITY)
+                .time_to_live(std::time::Duration::from_secs(ttl_secs))
+                .build(),
+        )
+    }
 }
 
 pub struct PolicyManager {
     provider: Arc<dyn PolicyProvider>,
     public_key: Option<[u8; 32]>,
     allow_unsigned_guardrail_only: bool,
+    cache_ttl_secs: u64,
+    cache: Option<moka::sync::Cache<String, CachedPolicyStack>>,
 }
 
 impl PolicyManager {
@@ -49,6 +106,8 @@ impl PolicyManager {
             provider,
             public_key: None,
             allow_unsigned_guardrail_only: false,
+            cache_ttl_secs: DEFAULT_POLICY_CACHE_TTL_SECS,
+            cache: build_policy_cache(DEFAULT_POLICY_CACHE_TTL_SECS),
         }
     }
 
@@ -62,6 +121,8 @@ impl PolicyManager {
             provider,
             public_key: None,
             allow_unsigned_guardrail_only: true,
+            cache_ttl_secs: DEFAULT_POLICY_CACHE_TTL_SECS,
+            cache: build_policy_cache(DEFAULT_POLICY_CACHE_TTL_SECS),
         }
     }
 
@@ -70,7 +131,20 @@ impl PolicyManager {
             provider,
             public_key: Some(public_key),
             allow_unsigned_guardrail_only: false,
+            cache_ttl_secs: DEFAULT_POLICY_CACHE_TTL_SECS,
+            cache: build_policy_cache(DEFAULT_POLICY_CACHE_TTL_SECS),
         }
+    }
+
+    /// Configures the verified policy stack cache TTL in seconds (`0` disables caching).
+    pub fn with_cache_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.cache_ttl_secs = ttl_secs;
+        self.cache = build_policy_cache(ttl_secs);
+        self
+    }
+
+    pub fn cache_ttl_secs(&self) -> u64 {
+        self.cache_ttl_secs
     }
 
     pub fn discover_policies(
@@ -139,22 +213,79 @@ impl PolicyManager {
         policies: &[(PolicyLevel, String)],
     ) -> Result<PolicyManifest, PolicyError> {
         // LF-028 & LF-029: Merge Layers and Conflict Resolution
-        let mut parsed_policies = self.verify_signatures(policies)?;
+        let parsed_policies = self.verify_signatures(policies)?;
+        Ok(fold_verified_layers(parsed_policies))
+    }
 
-        // Sort policies by level (Local = 0, Domain = 1, Global = 2)
-        // We fold starting from Local, so Domain overwrites Local, and Global overwrites Domain.
-        parsed_policies.sort_by(|a, b| a.0.cmp(&b.0));
+    fn fetch_verify_merge_with_expiry(
+        &self,
+        target: &str,
+    ) -> Result<CachedPolicyStack, PolicyError> {
+        let policies = self.discover_policies(target)?;
+        let is_empty = policies.is_empty();
+        let parsed = self.verify_signatures(&policies)?;
+        let earliest_expires_at = parsed
+            .iter()
+            .filter_map(|(_, m)| m.expires_at.as_deref())
+            .filter_map(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .min();
+        let manifest = fold_verified_layers(parsed);
+        Ok(CachedPolicyStack {
+            manifest,
+            earliest_expires_at,
+            is_empty,
+        })
+    }
 
-        let mut iter = parsed_policies.into_iter();
+    fn resolve_cached_inner(
+        &self,
+        target: &str,
+        require_non_empty: bool,
+    ) -> Result<PolicyManifest, PolicyError> {
+        let entry = match self.cache {
+            None => self.fetch_verify_merge_with_expiry(target)?,
+            Some(ref cache) => {
+                let key = self.provider.cache_key_for_target(target);
+                if let Some(cached) = cache.get(&key) {
+                    if !cached.is_expired() {
+                        if require_non_empty && cached.is_empty {
+                            return Err(PolicyError::DiscoveryFailed(format!(
+                                "No policy manifests discovered for '{}'",
+                                target
+                            )));
+                        }
+                        return Ok(cached.manifest);
+                    }
+                    cache.invalidate(&key);
+                }
 
-        let first = match iter.next() {
-            Some((_, m)) => m,
-            None => PolicyManifest::default(),
+                let fetched = cache
+                    .try_get_with(key.clone(), || self.fetch_verify_merge_with_expiry(target))
+                    .map_err(|arc_err| (*arc_err).clone())?;
+
+                if fetched.is_expired() {
+                    cache.invalidate(&key);
+                    self.fetch_verify_merge_with_expiry(target)?
+                } else {
+                    fetched
+                }
+            }
         };
 
-        let merged = iter.fold(first, |acc, (_, m)| acc.merge(m));
+        if require_non_empty && entry.is_empty {
+            return Err(PolicyError::DiscoveryFailed(format!(
+                "No policy manifests discovered for '{}'",
+                target
+            )));
+        }
+        Ok(entry.manifest)
+    }
 
-        Ok(merged)
+    /// Discovers, verifies, merges, and caches the policy stack using the provider's canonical key.
+    /// Live `expires_at` checks evict expired entries immediately; errors are never cached.
+    pub fn resolve_cached_policy_stack(&self, target: &str) -> Result<PolicyManifest, PolicyError> {
+        self.resolve_cached_inner(target, false)
     }
 
     /// Normalizes a table location or identifier into a synthetic child target so
@@ -304,27 +435,17 @@ impl PolicyManager {
         let loc_trimmed = table_location.trim();
         let tid_trimmed = table_identifier.map(str::trim).filter(|s| !s.is_empty());
 
-        let raw_policies = if loc_trimmed.is_empty() {
+        let merged = if loc_trimmed.is_empty() {
             let tid = tid_trimmed
                 .ok_or_else(|| PolicyError::DiscoveryFailed("Empty table target".to_string()))?;
-            self.discover_policies(&Self::table_policy_target(tid))?
+            self.resolve_cached_inner(&Self::table_policy_target(tid), true)?
         } else {
             let target = Self::table_policy_target(loc_trimmed);
-            match self.discover_policies(&target) {
-                Ok(policies) if !policies.is_empty() => policies,
-                Ok(_) => {
-                    if let Some(tid) = tid_trimmed {
-                        self.discover_policies(&Self::table_policy_target(tid))?
-                    } else {
-                        return Err(PolicyError::DiscoveryFailed(format!(
-                            "No policy manifests discovered for '{}'",
-                            target
-                        )));
-                    }
-                }
+            match self.resolve_cached_inner(&target, true) {
+                Ok(m) => m,
                 Err(PolicyError::DiscoveryFailed(err)) => {
                     if let Some(tid) = tid_trimmed {
-                        self.discover_policies(&Self::table_policy_target(tid))?
+                        self.resolve_cached_inner(&Self::table_policy_target(tid), true)?
                     } else {
                         return Err(PolicyError::DiscoveryFailed(err));
                     }
@@ -333,13 +454,6 @@ impl PolicyManager {
             }
         };
 
-        if raw_policies.is_empty() {
-            return Err(PolicyError::DiscoveryFailed(
-                "No signed policy manifests discovered for table".to_string(),
-            ));
-        }
-
-        let merged = self.merge_layers(&raw_policies)?;
         let mode = Self::classify_encryption_mode(&merged);
         Ok((merged, mode))
     }

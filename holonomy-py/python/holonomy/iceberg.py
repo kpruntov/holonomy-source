@@ -12,7 +12,15 @@ import pyarrow.compute as pc
 from ._errors import _raise_typed_runtime_error
 from ._holonomy import (
     iceberg_scan_planned as _rust_iceberg_scan_planned,
+    iceberg_validate_partition_columns as _rust_iceberg_validate_partition_columns,
     iceberg_write_data_file as _rust_iceberg_write_data_file,
+)
+from ._iceberg_partition import (
+    DEFAULT_MAX_PARTITIONS,
+    partition_source_columns,
+    route_partitioned_batches,
+    validate_max_partitions,
+    validate_partition_spec,
 )
 from ._internal import _resolve_credentials, _resolve_write_identity, serialize_filters
 
@@ -571,11 +579,6 @@ def _write_table_data_stream(
 ) -> tuple[dict, _RunningColumnStats]:
     from pyiceberg.io.pyarrow import schema_to_pyarrow
 
-    if not table.spec().is_unpartitioned():
-        raise NotImplementedError(
-            "Writing to partitioned Apache Iceberg tables is not yet supported"
-        )
-
     iceberg_schema = table.schema()
     target_arrow = schema_to_pyarrow(iceberg_schema, include_field_ids=False)
 
@@ -628,7 +631,9 @@ def _write_table_data_stream(
             storage_endpoint=storage_endpoint,
             storage_region=storage_region,
         )
-        return json.loads(result_json), stats
+        written = json.loads(result_json)
+        written["partition_path"] = None
+        return written, stats
     except RuntimeError as exc:
         _cleanup_uploaded_files(table, [target_uri])
         _raise_typed_runtime_error(exc)
@@ -639,7 +644,19 @@ def _write_table_data_stream(
 
 def _cleanup_uploaded_files(table, file_uris: list[str]) -> None:
     io_obj = getattr(table, "io", None)
+    table_root_path: Path | None = None
+    try:
+        loc = _normalize_storage_uri(table.location())
+        if loc.lower().startswith("file://"):
+            table_root_path = Path(unquote(urlparse(loc).path)).resolve()
+    except Exception:
+        table_root_path = None
+
     for uri in file_uris:
+        if uri.lower().startswith("file://"):
+            local_path = Path(unquote(urlparse(uri).path)).resolve()
+            if table_root_path is not None and not local_path.is_relative_to(table_root_path):
+                continue
         deleted = False
         if io_obj is not None and callable(getattr(io_obj, "delete", None)):
             try:
@@ -648,8 +665,9 @@ def _cleanup_uploaded_files(table, file_uris: list[str]) -> None:
             except Exception:
                 pass
         if not deleted and uri.lower().startswith("file://"):
-            parsed = urlparse(uri)
-            local_path = Path(unquote(parsed.path))
+            local_path = Path(unquote(urlparse(uri).path)).resolve()
+            if table_root_path is not None and not local_path.is_relative_to(table_root_path):
+                continue
             try:
                 if local_path.exists():
                     local_path.unlink()
@@ -657,7 +675,126 @@ def _cleanup_uploaded_files(table, file_uris: list[str]) -> None:
                 pass
 
 
-def _build_iceberg_data_file(table_metadata, written: dict, stats: _RunningColumnStats):
+def _write_table_data_files(
+    table,
+    data,
+    purpose: str | None,
+    user_context: str | None,
+    contract_json: str | None,
+    key_material_format: str,
+    master_key_id: str | None,
+    max_partitions: int = DEFAULT_MAX_PARTITIONS,
+) -> list[tuple[dict, _RunningColumnStats, object]]:
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    cap = validate_max_partitions(max_partitions)
+    spec = table.spec()
+    if spec.is_unpartitioned():
+        written, stats = _write_table_data_stream(
+            table=table,
+            data=data,
+            purpose=purpose,
+            user_context=user_context,
+            contract_json=contract_json,
+            key_material_format=key_material_format,
+            master_key_id=master_key_id,
+        )
+        return [(written, stats, None)]
+
+    iceberg_schema = table.schema()
+    # 1. Fail closed on unsupported transforms (incl. VoidTransform, nested cols) BEFORE policy/KMS.
+    field_specs = validate_partition_spec(spec, iceberg_schema)
+
+    table_identifier = _table_identifier_str(table)
+    table_location = _normalize_storage_uri(table.location())
+    part_cols = partition_source_columns(field_specs)
+
+    # 2. Fail closed if any partition source column is policy-encrypted (zero KMS calls).
+    try:
+        _rust_iceberg_validate_partition_columns(
+            table_identifier=table_identifier,
+            table_location=table_location,
+            partition_source_columns=part_cols,
+            contract_json=contract_json,
+        )
+    except RuntimeError as exc:
+        _raise_typed_runtime_error(exc)
+
+    # 3. Route batches into bounded partition groups (fails closed on 0-row or > max_partitions).
+    target_arrow = schema_to_pyarrow(iceberg_schema, include_field_ids=False)
+    groups = route_partitioned_batches(
+        table=table,
+        data=data,
+        target_arrow=target_arrow,
+        iter_batches_fn=_iter_raw_batches,
+        align_fn=_align_batch_to_table_write_schema,
+        stats_cls=_RunningColumnStats,
+        table_location=table_location,
+        max_partitions=cap,
+        field_specs=field_specs,
+    )
+
+    user_identity = _resolve_write_identity(user_context)
+    field_id_map = {field.name: int(field.field_id) for field in iceberg_schema.fields}
+    field_id_map_json = json.dumps(field_id_map)
+    vended_creds = extract_vended_s3_config(table)
+    vended_json = json.dumps(vended_creds) if vended_creds is not None else None
+    storage_endpoint, storage_region = (
+        (None, None) if vended_creds is not None else _extract_io_s3_hints(table)
+    )
+
+    part_cols_lower = {c.lower() for c in part_cols}
+    staged_uris: list[str] = []
+    results: list[tuple[dict, _RunningColumnStats, object]] = []
+    try:
+        for group in groups:
+            staged_uris.append(group.target_uri)
+            batch_reader = pa.RecordBatchReader.from_batches(
+                group.batches[0].schema,
+                group.batches,
+            )
+            result_json = _rust_iceberg_write_data_file(
+                batch_reader=batch_reader,
+                table_identifier=table_identifier,
+                table_location=table_location,
+                target_file_uri=group.target_uri,
+                field_id_map_json=field_id_map_json,
+                user_context=user_identity,
+                purpose=purpose,
+                contract_json=contract_json,
+                key_material_format=key_material_format,
+                master_key_id=master_key_id,
+                vended_credentials_json=vended_json,
+                storage_endpoint=storage_endpoint,
+                storage_region=storage_region,
+            )
+            written = json.loads(result_json)
+            # Defense-in-depth TOCTOU check: if policy changed mid-write and encrypted a
+            # partition column, abort and clean up all staged files before snapshot commit.
+            overlap = {
+                c for c in (written.get("encrypted_columns") or []) if c.lower() in part_cols_lower
+            }
+            if overlap:
+                raise ValueError(
+                    f"Partition source column(s) {sorted(overlap)} became policy-encrypted during write; aborting commit"
+                )
+            written["partition_path"] = group.partition_path
+            results.append((written, group.stats, group.partition_record))
+        return results
+    except RuntimeError as exc:
+        _cleanup_uploaded_files(table, staged_uris)
+        _raise_typed_runtime_error(exc)
+    except Exception:
+        _cleanup_uploaded_files(table, staged_uris)
+        raise
+
+
+def _build_iceberg_data_file(
+    table_metadata,
+    written: dict,
+    stats: _RunningColumnStats,
+    partition_record=None,
+):
     from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
     from pyiceberg.typedef import Record
 
@@ -667,7 +804,7 @@ def _build_iceberg_data_file(table_metadata, written: dict, stats: _RunningColum
         "content": DataFileContent.DATA,
         "file_path": written["file_uri"],
         "file_format": FileFormat.PARQUET,
-        "partition": Record(),
+        "partition": partition_record if partition_record is not None else Record(),
         "record_count": int(written["record_count"]),
         "file_size_in_bytes": int(written["file_size_in_bytes"]),
         "spec_id": table_metadata.default_spec_id,
@@ -692,9 +829,20 @@ def _ensure_default_name_mapping(tx) -> None:
 
 
 def _is_definite_precommit_error(exc: Exception) -> bool:
-    from pyiceberg.exceptions import CommitFailedException, ValidationException
+    from pyiceberg import exceptions as ice_exc
 
-    return isinstance(exc, (CommitFailedException, ValidationException, ValueError, TypeError, NotImplementedError))
+    definite_types = [
+        ice_exc.CommitFailedException,
+        ice_exc.ValidationException,
+        ValueError,
+        TypeError,
+        NotImplementedError,
+    ]
+    for name in ("BadRequestError", "ForbiddenError", "NoSuchTableError", "UnauthorizedError"):
+        cls = getattr(ice_exc, name, None)
+        if isinstance(cls, type):
+            definite_types.append(cls)
+    return isinstance(exc, tuple(definite_types))
 
 
 def _resolve_write_payload(data, batch):
@@ -716,14 +864,15 @@ def append(
     master_key_id: str | None = None,
     snapshot_properties: dict[str, str] | None = None,
     batch=None,
+    max_partitions: int = DEFAULT_MAX_PARTITIONS,
 ) -> dict:
-    """Validates data, streams an encrypted Parquet file, and atomically appends an Iceberg snapshot."""
+    """Validates data, streams encrypted Parquet file(s), and atomically appends one Iceberg snapshot."""
     _require_pyiceberg()
     from pyiceberg.table import TableProperties
     from pyiceberg.utils.properties import property_as_bool
 
     payload = _resolve_write_payload(data, batch)
-    written_file, stats = _write_table_data_stream(
+    staged = _write_table_data_files(
         table=table,
         data=payload,
         purpose=purpose,
@@ -731,7 +880,9 @@ def append(
         contract_json=contract_json,
         key_material_format=key_material_format,
         master_key_id=master_key_id,
+        max_partitions=max_partitions,
     )
+    staged_uris = [w["file_uri"] for w, _, _ in staged]
     props = {str(k): str(v) for k, v in (snapshot_properties or {}).items()}
 
     try:
@@ -745,20 +896,27 @@ def append(
             updater = tx.update_snapshot(snapshot_properties=props)
             producer = updater.merge_append() if manifest_merge_enabled else updater.fast_append()
             with producer as append_files:
-                append_files.append_data_file(
-                    _build_iceberg_data_file(tx.table_metadata, written_file, stats)
-                )
+                for written_file, stats, partition_record in staged:
+                    append_files.append_data_file(
+                        _build_iceberg_data_file(
+                            tx.table_metadata,
+                            written_file,
+                            stats,
+                            partition_record=partition_record,
+                        )
+                    )
     except Exception as exc:
         if _is_definite_precommit_error(exc):
-            _cleanup_uploaded_files(table, [written_file["file_uri"]])
+            _cleanup_uploaded_files(table, staged_uris)
         raise
 
     current_snap = table.current_snapshot()
+    files = [w for w, _, _ in staged]
     return {
         "operation": "append",
         "snapshot_id": current_snap.snapshot_id if current_snap is not None else None,
-        "files": [written_file],
-        "total_records": written_file["record_count"],
+        "files": files,
+        "total_records": sum(int(w["record_count"]) for w in files),
     }
 
 
@@ -772,13 +930,14 @@ def overwrite(
     master_key_id: str | None = None,
     snapshot_properties: dict[str, str] | None = None,
     batch=None,
+    max_partitions: int = DEFAULT_MAX_PARTITIONS,
 ) -> dict:
-    """Validates data, streams an encrypted Parquet file, and commits one atomic OVERWRITE snapshot."""
+    """Validates data, streams encrypted Parquet file(s), and commits one full-table OVERWRITE snapshot."""
     _require_pyiceberg()
     from pyiceberg.manifest import DataFileContent, ManifestContent
 
     payload = _resolve_write_payload(data, batch)
-    written_file, stats = _write_table_data_stream(
+    staged = _write_table_data_files(
         table=table,
         data=payload,
         purpose=purpose,
@@ -786,7 +945,9 @@ def overwrite(
         contract_json=contract_json,
         key_material_format=key_material_format,
         master_key_id=master_key_id,
+        max_partitions=max_partitions,
     )
+    staged_uris = [w["file_uri"] for w, _, _ in staged]
     props = {str(k): str(v) for k, v in (snapshot_properties or {}).items()}
 
     try:
@@ -805,20 +966,27 @@ def overwrite(
                                     DataFileContent.EQUALITY_DELETES,
                                 ):
                                     overwrite_files.delete_data_file(entry.data_file)
-                overwrite_files.append_data_file(
-                    _build_iceberg_data_file(tx.table_metadata, written_file, stats)
-                )
+                for written_file, stats, partition_record in staged:
+                    overwrite_files.append_data_file(
+                        _build_iceberg_data_file(
+                            tx.table_metadata,
+                            written_file,
+                            stats,
+                            partition_record=partition_record,
+                        )
+                    )
     except Exception as exc:
         if _is_definite_precommit_error(exc):
-            _cleanup_uploaded_files(table, [written_file["file_uri"]])
+            _cleanup_uploaded_files(table, staged_uris)
         raise
 
     current_snap = table.current_snapshot()
+    files = [w for w, _, _ in staged]
     return {
         "operation": "overwrite",
         "snapshot_id": current_snap.snapshot_id if current_snap is not None else None,
-        "files": [written_file],
-        "total_records": written_file["record_count"],
+        "files": files,
+        "total_records": sum(int(w["record_count"]) for w in files),
     }
 
 

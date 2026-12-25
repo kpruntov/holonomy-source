@@ -96,6 +96,48 @@ fn load_provider_from_file(
     }
 }
 
+fn classify_gcp_decrypt_http_error(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> crate::manager::crypto_manager::CryptoError {
+    use crate::manager::crypto_manager::CryptoError;
+
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    let err_status = parsed
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(|e| e.get("status"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    let err_msg = parsed
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .unwrap_or(body);
+    let lower_msg = err_msg.to_ascii_lowercase();
+
+    // Require a parsed Google API error envelope so bare proxy/endpoint 404s never look like retirement.
+    let is_not_found = err_status == "NOT_FOUND";
+    let is_retired_precondition = status == reqwest::StatusCode::BAD_REQUEST
+        && err_status == "FAILED_PRECONDITION"
+        && (lower_msg.contains("disabled")
+            || lower_msg.contains("destroyed")
+            || lower_msg.contains("scheduled for destruction")
+            || lower_msg.contains("destroy_scheduled")
+            || lower_msg.contains("destroy scheduled")
+            || lower_msg.contains("not enabled"));
+
+    if is_not_found || is_retired_precondition {
+        CryptoError::KeyUnavailable(format!("GCP KMS decrypt error: {} - {}", status, body))
+    } else {
+        CryptoError::KmsFailed(format!(
+            "GCP KMS decrypt failed. Are you logged in? Try 'gcloud auth application-default login'. Underlying error: {} - {}",
+            status, body
+        ))
+    }
+}
+
 impl GcpAdapter {
     pub async fn new(
         key_id: String,
@@ -204,12 +246,14 @@ impl GcpAdapter {
         Ok(ciphertext)
     }
 
-    pub async fn decrypt(
+    async fn decrypt_crypto(
         &self,
         key_name: &str,
         ciphertext: &str,
         encryption_context: Option<&std::collections::BTreeMap<String, String>>,
-    ) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
+        use crate::manager::crypto_manager::CryptoError;
+
         let url = format!("{}/v1/{}:decrypt", self.endpoint_url, key_name);
 
         let context_str = encryption_context.map(|ctx| {
@@ -222,7 +266,12 @@ impl GcpAdapter {
             additional_authenticated_data: context_str,
         };
 
-        let token = self.get_token().await?;
+        let token = self.get_token().await.map_err(|e| {
+            CryptoError::KmsFailed(format!(
+                "GCP KMS decrypt failed. Are you logged in? Try 'gcloud auth application-default login'. Underlying error: {}",
+                e
+            ))
+        })?;
 
         let res = self
             .client
@@ -230,21 +279,38 @@ impl GcpAdapter {
             .bearer_auth(token.as_str())
             .json(&req_body)
             .send()
-            .await?;
+            .await
+            .map_err(|e| {
+                CryptoError::KmsFailed(format!("GCP KMS decrypt transport error: {}", e))
+            })?;
 
         if !res.status().is_success() {
             let status = res.status();
             let body = res.text().await.unwrap_or_default();
-            return Err(format!("GCP KMS decrypt error: {} - {}", status, body).into());
+            return Err(classify_gcp_decrypt_http_error(status, &body));
         }
 
-        let resp_json: DecryptResponse = res.json().await?;
-        let b64_plaintext = resp_json
-            .plaintext
-            .ok_or("Missing plaintext in GCP response")?;
+        let resp_json: DecryptResponse = res.json().await.map_err(|e| {
+            CryptoError::KmsFailed(format!("GCP KMS invalid decrypt response: {}", e))
+        })?;
+        let b64_plaintext = resp_json.plaintext.ok_or_else(|| {
+            CryptoError::KmsFailed("Missing plaintext in GCP response".to_string())
+        })?;
 
-        let decoded = base64_standard.decode(&b64_plaintext)?;
-        Ok(decoded)
+        base64_standard
+            .decode(&b64_plaintext)
+            .map_err(|e| CryptoError::KmsFailed(format!("Invalid base64 plaintext: {}", e)))
+    }
+
+    pub async fn decrypt(
+        &self,
+        key_name: &str,
+        ciphertext: &str,
+        encryption_context: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+        self.decrypt_crypto(key_name, ciphertext, encryption_context)
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
     }
 }
 
@@ -255,19 +321,8 @@ impl crate::manager::crypto_manager::KmsProvider for GcpAdapter {
         wrapped_dek_ciphertext: &[u8],
         context: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
-        crate::manager::crypto_manager::check_not_mock_kms_ciphertext(
-            wrapped_dek_ciphertext,
-            "GCP KMS",
-        )?;
-        let ciphertext_str = String::from_utf8(wrapped_dek_ciphertext.to_vec()).map_err(|_| {
-            crate::manager::crypto_manager::CryptoError::KmsFailed("Invalid ciphertext".to_string())
-        })?;
-
-        let decrypted = self
-            .decrypt(&self.key_id, &ciphertext_str, context)
+        self.decrypt_dek_with_key_id(wrapped_dek_ciphertext, context, None)
             .await
-            .map_err(|e| crate::manager::crypto_manager::CryptoError::KmsFailed(format!("GCP KMS decrypt failed. Are you logged in? Try 'gcloud auth application-default login'. Underlying error: {}", e)))?;
-        Ok(decrypted)
     }
 
     async fn wrap_key(
@@ -292,11 +347,8 @@ impl crate::manager::crypto_manager::KmsProvider for GcpAdapter {
             crate::manager::crypto_manager::CryptoError::KmsFailed("Invalid ciphertext".to_string())
         })?;
         let target_key_id = master_key_id.unwrap_or(&self.key_id);
-        let decrypted = self
-            .decrypt(target_key_id, &ciphertext_str, context)
+        self.decrypt_crypto(target_key_id, &ciphertext_str, context)
             .await
-            .map_err(|e| crate::manager::crypto_manager::CryptoError::KmsFailed(format!("GCP KMS decrypt failed. Are you logged in? Try 'gcloud auth application-default login'. Underlying error: {}", e)))?;
-        Ok(decrypted)
     }
 
     async fn wrap_key_with_key_id(
@@ -348,5 +400,65 @@ mod tests {
         assert!(
             matches!(err_with_kid, CryptoError::KmsFailed(ref msg) if msg.contains("encrypted with Mock KMS"))
         );
+    }
+
+    #[test]
+    fn test_classify_gcp_decrypt_http_error() {
+        assert!(matches!(
+            classify_gcp_decrypt_http_error(
+                reqwest::StatusCode::NOT_FOUND,
+                r#"{"error":{"status":"NOT_FOUND","message":"CryptoKey not found"}}"#
+            ),
+            CryptoError::KeyUnavailable(_)
+        ));
+        assert!(matches!(
+            classify_gcp_decrypt_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"status":"FAILED_PRECONDITION","message":"CryptoKeyVersion is DISABLED"}}"#
+            ),
+            CryptoError::KeyUnavailable(_)
+        ));
+        assert!(matches!(
+            classify_gcp_decrypt_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"status":"FAILED_PRECONDITION","message":"CryptoKeyVersion is destroyed"}}"#
+            ),
+            CryptoError::KeyUnavailable(_)
+        ));
+        assert!(matches!(
+            classify_gcp_decrypt_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"status":"FAILED_PRECONDITION","message":"CryptoKeyVersion is scheduled for destruction"}}"#
+            ),
+            CryptoError::KeyUnavailable(_)
+        ));
+        assert!(matches!(
+            classify_gcp_decrypt_http_error(
+                reqwest::StatusCode::NOT_FOUND,
+                "<html>404 Not Found</html>"
+            ),
+            CryptoError::KmsFailed(_)
+        ));
+        assert!(matches!(
+            classify_gcp_decrypt_http_error(
+                reqwest::StatusCode::FORBIDDEN,
+                r#"{"error":{"status":"PERMISSION_DENIED","message":"denied"}}"#
+            ),
+            CryptoError::KmsFailed(_)
+        ));
+        assert!(matches!(
+            classify_gcp_decrypt_http_error(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":{"status":"INTERNAL","message":"boom"}}"#
+            ),
+            CryptoError::KmsFailed(_)
+        ));
+        assert!(matches!(
+            classify_gcp_decrypt_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"status":"INVALID_ARGUMENT","message":"Decryption failed"}}"#
+            ),
+            CryptoError::KmsFailed(_)
+        ));
     }
 }

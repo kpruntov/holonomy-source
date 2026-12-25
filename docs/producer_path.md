@@ -60,9 +60,9 @@ with holonomy.Writer("s3://my-bucket/huge_dataset.parquet", purpose="etl_job") a
 2. The `WriteOrchestrator` consumes the memory pointer.
 3. **Audit Binding & Identity Verification**: Every write accepts a verified `UserContext` resolved via the shared runtime (`holonomy-core::runtime::resolve_caller_context`) across `declared`, `signed_token` (enforcing Ed25519 signature, expiration, `allowed_purposes`, and policy `max_credential_ttl_secs`), `aws_iam`, `gcp_iam`, `oidc`, and guarded `mock` (refusing non-localhost targets via `guard_mock_target`). Both `user_ctx.identity()` and `user_ctx.trust_level` are recorded on every `WRITE` audit record.
 4. **Target Resolution**: The `target` URI (e.g., `https://<account>.r2.cloudflarestorage.com/bucket/dataset.parquet`) allows dynamic multipart uploader routing without mutating environment variables.
-5. The dataset is chunked and processed securely.
-6. **Concurrent Multipart Uploads**: Encrypted chunks are flushed directly to the target location via the `S3MultipartUploader`. Rather than sequentially awaiting each multi-megabyte chunk to reach S3/R2 over the network, `S3MultipartUploader` uses `tokio::spawn` to orchestrate massive parallel ingestion asynchronously, dramatically reducing network IO bottlenecks for large datasets.
-7. **Graceful Drop Guard**: In the event that the Python process crashes, the `write` orchestrator panics, or the upload stream is cancelled prematurely, an RAII `Drop` guard automatically catches the dropped future and issues an `abort_multipart_upload` request to S3/R2 in the background. This prevents orphaned chunk accumulation and storage leakage on the target bucket.
+5. The dataset is serialized incrementally with `131,072`-row groups and flushed in exact uniform `8 MiB` chunks (`>= 5 MiB` S3/R2 multipart minimum) with a single tail chunk on close.
+6. **Concurrent Multipart Uploads & Sidecar Emission**: Encrypted chunks stream directly through `S3MultipartUploader` (concurrent bounded `upload_part` requests) or `LocalFileUploader` (atomic `.holonomy_tmp` rename). On clean `__exit__`, encrypted streams emit (and merge on local/in-process directories) a sibling `_holonomy_keys.json` sidecar and record a `WRITE` audit event.
+7. **Deterministic Abort Cleanup**: On an early exception, batch-2+ contract lint failure, or dropped stream, `ChannelWriter::abort_and_join()` deterministically awaits background serialization and upload cleanup so multipart uploads are aborted (`abort_multipart_upload`) or local `.holonomy_tmp` files are unlinked with zero orphan objects.
 
 ### Identity Resolution & Auditability
 Data ingestion writes are authorized by your KMS credentials (e.g., AWS IAM, `GOOGLE_APPLICATION_CREDENTIALS`, or Vault token), while the Python SDK records an immutable writer identity for audit logs and KMS encryption context based on the active `[auth] provider`:
@@ -92,7 +92,7 @@ holonomy inspect s3://my-bucket/dataset.parquet --generate-contract > .holonomy_
 This inspects the metadata footprint of the target URI and scaffolds a structurally perfect dummy contract based on the underlying PyArrow data types.
 
 - **Structural Constraints**: The validator strictly checks the PyArrow schema against the resolved JSON definitions.
-- **Failure Mode**: If an unexpected column is present, or if an integer field is passed as a string, the ingestion process is immediately aborted (`Err`), returning a `PyRuntimeError`. This ensures that downstream consumers are never exposed to malformed structures.
+- **Failure Mode**: If an unexpected column is present, or if an integer field is passed as a string, the ingestion process is immediately aborted (`holonomy.write()` raises `RuntimeError`; `holonomy.Writer` raises `ValueError("LintFailed: ...")` and locks out the writer instance). This ensures that downstream consumers are never exposed to malformed structures.
 
 ## Parquet Modular Encryption (PME)
 Holonomy does not encrypt the entire Parquet file as a single blob. Instead, it leverages Parquet Modular Encryption (PME) via its `pme_encrypt.rs` module.
@@ -115,10 +115,10 @@ To mitigate this, Holonomy implements a `WriteDekCache` that operates inside `Pm
 
 - When a write is initiated, Holonomy generates a raw cryptographically secure DEK in-memory.
 - It calls the KMS to wrap this key *once*.
-- Both the plaintext key (`Zeroizing`) and the wrapped key are stored in a `moka::future::Cache` keyed by the SHA-256 of length-prefixed `(format, concrete master_key_id, dataset, purpose, column, user_ctx)` (plus `target_uri` when using guarded mock KMS so mock targets cannot collide).
+- Both the plaintext key (`Zeroizing`) and the wrapped key are stored in a `moka::future::Cache` keyed by the SHA-256 of length-prefixed `(format, concrete master_key_id, dataset, purpose, column, user_ctx)`. Under guarded mock KMS, `guard_mock_target` runs *before* cache lookup so mock and real KMS share identical table-scoped cross-partition reuse.
 - Future continuous writes to the same target/purpose combination reuse this cached DEK seamlessly.
 
-**Recommendation for Users:** DEKs are automatically rotated (flushed from the cache) based on a default 15-minute Time-To-Live (TTL). This ensures optimal performance without sacrificing security. For most streaming architectures, the default 15-minute TTL provides the best balance of throughput and cryptographic rotation.
+**Recommendation for Users:** DEKs are automatically rotated (flushed from the cache) based on `kms.dek_cache_ttl_secs` / `HOLONOMY_DEK_CACHE_TTL_SECS` (default **900 seconds / 15 minutes**; `0` disables caching and enforces per-file keys). For most streaming and partitioned architectures, the default 15-minute TTL provides the best balance of throughput, KMS cost control, and cryptographic rotation.
 
 ## Writing to Apache Iceberg Tables (`holonomy[iceberg]`)
 
@@ -144,8 +144,8 @@ commit = holonomy.write_iceberg(
 **Key Iceberg Write Guarantees:**
 - **Fail-Closed Upstream Quarantine:** Every batch is validated against the table contract and `field_id` map before finalizing the Parquet stream or committing a catalog snapshot. Invalid streams abort before catalog commitment and clean up staged files on definite non-commit errors.
 - **Privacy-Preserving Manifest Statistics:** Committed Iceberg `DataFile` entries preserve `value_counts`, `null_value_counts`, `lower_bounds`, and `upper_bounds` for non-encrypted columns (enabling native Iceberg file-level pruning) while strictly omitting bounds on encrypted columns.
-- **Atomic `append` & Single-Snapshot `overwrite`:** `append()` stages a single append snapshot; `overwrite()` replaces active `DATA` entries in a single atomic `OVERWRITE` snapshot.
+- **Atomic `append` & Single-Snapshot `overwrite`:** `append()` stages a single append snapshot; `overwrite()` replaces active `DATA`, `POSITION_DELETES`, and `EQUALITY_DELETES` entries in a single atomic `OVERWRITE` snapshot.
 - **Spark / PyArrow `PKMT1` `master_key_id` Tip:** When configuring external Spark (`parquet-mr`) or PyArrow (`parquet-cpp`) `column_keys` writers alongside Holonomy, prefer colon-free KMS identifiers (bare key ID or `alias/...`) rather than full AWS ARNs, because Parquet's `column_keys` property parser splits keys from column lists on `:`.
-- **Current Scope:** Partitioned Iceberg table writes fail closed with `NotImplementedError` (unpartitioned tables supported).
+- **Current Scope:** Supports unpartitioned and partitioned Apache Iceberg v2 writes across all 7 standard transforms (`identity`, `year`, `month`, `day`, `hour`, `bucket`, `truncate`) with `max_partitions=1000` default cap and full-table atomic `overwrite()`. Unsupported transforms (including `void`) and policy-encrypted partition source columns fail closed before KMS/staging.
 
 See [Cookbook: Apache Iceberg & Catalogs](cookbook_iceberg_catalogs.md) for catalog setup examples, registry contract binding, and cross-engine `PKMT1` recipes.

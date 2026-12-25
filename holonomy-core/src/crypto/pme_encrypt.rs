@@ -23,16 +23,22 @@ pub struct CachedDek {
 }
 
 pub struct WriteDekCache {
-    pub cache: Cache<String, CachedDek>,
+    pub ttl_secs: u64,
+    pub cache: Option<Cache<String, CachedDek>>,
 }
 
 impl WriteDekCache {
     pub fn new(ttl_secs: u64) -> Self {
-        Self {
-            cache: Cache::builder()
-                .time_to_live(Duration::from_secs(ttl_secs))
-                .build(),
-        }
+        let cache = if ttl_secs == 0 {
+            None
+        } else {
+            Some(
+                Cache::builder()
+                    .time_to_live(Duration::from_secs(ttl_secs))
+                    .build(),
+            )
+        };
+        Self { ttl_secs, cache }
     }
 }
 
@@ -53,6 +59,7 @@ pub struct PmeEncryptor {
     pub column_master_key_ids: std::collections::HashMap<String, String>,
     pub max_row_group_row_count: Option<usize>,
     pub pkmt1_utf8_wire_dek: bool,
+    pub encrypt_footer: bool,
 }
 
 impl PmeEncryptor {
@@ -74,7 +81,14 @@ impl PmeEncryptor {
             column_master_key_ids: std::collections::HashMap::new(),
             max_row_group_row_count: Some(100),
             pkmt1_utf8_wire_dek: false,
+            encrypt_footer: false,
         }
+    }
+
+    /// Configures whether the Parquet footer itself is encrypted (`PARE`) instead of plaintext (`PAR1`).
+    pub fn with_encrypt_footer(mut self, encrypt_footer: bool) -> Self {
+        self.encrypt_footer = encrypt_footer;
+        self
     }
 
     /// Sets the footer (and default column) `master_key_id` embedded in Holonomy v2 metadata.
@@ -160,7 +174,7 @@ impl PmeEncryptor {
         // bypassing the `Zeroizing` pattern. We accept this known limitation.
         // The DEK is briefly exposed in Parquet's memory but remains protected in our DekCache.
         let mut builder = FileEncryptionProperties::builder(self.footer_dek.as_slice().to_vec())
-            .with_plaintext_footer(true)
+            .with_plaintext_footer(!self.encrypt_footer)
             .with_footer_key_metadata(footer_metadata);
 
         for (col, dek) in &self.column_deks {
@@ -244,6 +258,54 @@ impl PmeEncryptor {
             )));
         }
 
+        // Validate mock target containment BEFORE cache lookup so per-file URIs never bust table-scoped reuse.
+        if crypto_manager.requires_target_uri_guard() {
+            crate::local_kms::mock_guard::guard_mock_target(
+                target_uri,
+                crypto_manager.mock_guard_endpoint(),
+                "Write",
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+        }
+
+        let wrap_new = || async {
+            let mut raw_key = Zeroizing::new(vec![0u8; 16]);
+            rand::rng().fill_bytes(raw_key.as_mut_slice());
+
+            let wrapped = match format {
+                KeyMaterialFormat::Pkmt1 => {
+                    crypto_manager
+                        .wrap_key_for_target(raw_key.as_slice(), None, normalized_kid, target_uri)
+                        .await
+                }
+                KeyMaterialFormat::Holonomy => {
+                    let mut aad_context = std::collections::BTreeMap::new();
+                    aad_context.insert("tool".to_string(), "holonomy".to_string());
+                    aad_context.insert("dataset".to_string(), dataset_name.to_string());
+                    aad_context.insert("column".to_string(), column_name.to_string());
+                    crypto_manager
+                        .wrap_key_for_target(
+                            raw_key.as_slice(),
+                            Some(&aad_context),
+                            normalized_kid,
+                            target_uri,
+                        )
+                        .await
+                }
+            }
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+
+            Ok::<CachedDek, Box<dyn std::error::Error + Send + Sync>>(CachedDek {
+                plaintext: raw_key,
+                wrapped,
+            })
+        };
+
+        let Some(ref cache) = crypto_manager.write_dek_cache.cache else {
+            crypto_manager.record_write_cache_miss();
+            return wrap_new().await;
+        };
+
         let cache_key = {
             use sha2::{Digest, Sha256};
             let mut hasher = Sha256::new();
@@ -263,64 +325,27 @@ impl PmeEncryptor {
                 hasher.update((field.len() as u64).to_be_bytes());
                 hasher.update(field.as_bytes());
             }
-            if crypto_manager.requires_target_uri_guard() {
-                match target_uri.map(str::trim).filter(|s| !s.is_empty()) {
-                    None => hasher.update([0u8]),
-                    Some(uri) => {
-                        hasher.update([1u8]);
-                        hasher.update((uri.len() as u64).to_be_bytes());
-                        hasher.update(uri.as_bytes());
-                    }
-                }
-            }
             hex::encode(hasher.finalize())
         };
 
-        let dek = crypto_manager
-            .write_dek_cache
-            .cache
-            .try_get_with(cache_key, async {
-                let mut raw_key = Zeroizing::new(vec![0u8; 16]);
-                rand::rng().fill_bytes(raw_key.as_mut_slice());
-
-                let wrapped = match format {
-                    KeyMaterialFormat::Pkmt1 => {
-                        crypto_manager
-                            .wrap_key_for_target(
-                                raw_key.as_slice(),
-                                None,
-                                normalized_kid,
-                                target_uri,
-                            )
-                            .await
-                    }
-                    KeyMaterialFormat::Holonomy => {
-                        let mut aad_context = std::collections::BTreeMap::new();
-                        aad_context.insert("tool".to_string(), "holonomy".to_string());
-                        aad_context.insert("dataset".to_string(), dataset_name.to_string());
-                        aad_context.insert("column".to_string(), column_name.to_string());
-                        crypto_manager
-                            .wrap_key_for_target(
-                                raw_key.as_slice(),
-                                Some(&aad_context),
-                                normalized_kid,
-                                target_uri,
-                            )
-                            .await
-                    }
-                }
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-
-                Ok::<CachedDek, Box<dyn std::error::Error + Send + Sync>>(CachedDek {
-                    plaintext: raw_key,
-                    wrapped,
-                })
+        let did_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let did_init_flag = did_init.clone();
+        let cm_for_miss = crypto_manager.clone();
+        let dek = cache
+            .try_get_with(cache_key, async move {
+                did_init_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                cm_for_miss.record_write_cache_miss();
+                wrap_new().await
             })
             .await
             .map_err(|e| {
                 Box::new(std::io::Error::other(e.to_string()))
                     as Box<dyn std::error::Error + Send + Sync>
             })?;
+
+        if !did_init.load(std::sync::atomic::Ordering::Relaxed) {
+            crypto_manager.record_write_cache_hit();
+        }
 
         Ok(dek)
     }
@@ -343,15 +368,17 @@ impl Drop for MultipartUploadGuard {
             let key = self.key.clone();
             let upload_id = self.upload_id.clone();
 
-            tokio::spawn(async move {
-                let _ = client
-                    .abort_multipart_upload()
-                    .bucket(&bucket)
-                    .key(&key)
-                    .upload_id(&upload_id)
-                    .send()
-                    .await;
-            });
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = client
+                        .abort_multipart_upload()
+                        .bucket(&bucket)
+                        .key(&key)
+                        .upload_id(&upload_id)
+                        .send()
+                        .await;
+                });
+            }
         }
     }
 }
@@ -404,6 +431,15 @@ impl S3MultipartUploader {
             client,
             bucket: crate::config::resolver::normalize_bucket_name(&bucket),
             chunk_size,
+        }
+    }
+
+    /// Constructs an uploader reusing an existing configured `S3Client`.
+    pub fn from_client(client: S3Client, bucket: String, chunk_size: Option<usize>) -> Self {
+        Self {
+            client,
+            bucket: crate::config::resolver::normalize_bucket_name(&bucket),
+            chunk_size: chunk_size.unwrap_or(5 * 1024 * 1024),
         }
     }
 
@@ -547,24 +583,27 @@ impl S3MultipartUploader {
 
 pub(crate) fn normalize_s3_object_key(raw_key: &str) -> &str {
     let trimmed = raw_key.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-    {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let off = if lower.starts_with("https://") { 8 } else { 7 };
+        let rest = &trimmed[off..];
         if let Some((_, after_host)) = rest.split_once('/')
             && let Some((_, obj_key)) = after_host.split_once('/')
             && !obj_key.is_empty()
         {
             return obj_key;
         }
-    } else if let Some(rest) = trimmed
-        .strip_prefix("s3://")
-        .or_else(|| trimmed.strip_prefix("s3a://"))
-        .or_else(|| trimmed.strip_prefix("r2://"))
-        && let Some((_, obj_key)) = rest.split_once('/')
-        && !obj_key.is_empty()
+    } else if lower.starts_with("s3://")
+        || lower.starts_with("s3a://")
+        || lower.starts_with("r2://")
     {
-        return obj_key;
+        let off = if lower.starts_with("s3a://") { 6 } else { 5 };
+        let rest = &trimmed[off..];
+        if let Some((_, obj_key)) = rest.split_once('/')
+            && !obj_key.is_empty()
+        {
+            return obj_key;
+        }
     }
     trimmed
 }
@@ -706,6 +745,22 @@ impl StorageUploader for S3MultipartUploader {
         }
 
         if !success_signal_received || upload_error.is_some() {
+            // Prevent redundant second abort attempt inside `MultipartUploadGuard::drop`.
+            guard.completed = true;
+            if let Err(abort_err) = self
+                .client
+                .abort_multipart_upload()
+                .bucket(&self.bucket)
+                .key(key)
+                .upload_id(&upload_id)
+                .send()
+                .await
+            {
+                eprintln!(
+                    "WARNING: Explicit abort_multipart_upload failed for '{}': {:?}",
+                    key, abort_err
+                );
+            }
             if let Some(err) = upload_error {
                 return Err(err);
             } else {

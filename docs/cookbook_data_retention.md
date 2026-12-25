@@ -15,9 +15,19 @@ This technique is known as **Crypto-Shredding**.
 ### The Architecture
 1. **Partition-Level Encryption:** When your ETL pipeline writes the Parquet files to S3, it partitions them by time (e.g., monthly). Crucially, Holonomy encrypts the sensitive columns (like `email`) for that specific partition using a KEK unique to that month. The non-sensitive columns (like `transaction_amount`) are left unencrypted.
 2. **The Expiration:** When the retention period for that month expires, you do not touch the Parquet files in S3. Instead, you log into your AWS KMS or GCP KMS and **permanently delete the KEK for that month**.
+3. **Verify Erasure (Optional Audit Evidence):** Inspect which keys wrap each column (zero KMS calls) and attest unavailability across every Parquet file in the partition:
+
+```bash
+# Metadata-only key boundary check (zero KMS calls)
+holonomy inspect s3://data-lake/year=2024/month=01/ --keys
+
+# Bypass local caches, confirm authoritative KMS retirement, and emit SHRED audit event on PASS
+holonomy verify-erasure s3://data-lake/year=2024/month=01/ --purpose gdpr_erasure --format json
+```
+*(Key creation, disablement, and deletion remain strictly inside your external KMS.)*
 
 ### Reading Unencrypted Columns After Crypto-Shredding
-Once the KMS key wrapping an encrypted column is permanently destroyed, reading that encrypted column fails closed with a KMS decryption error. Project **only** the unencrypted columns via `holonomy.scan(...)` so Holonomy never attempts to unwrap the destroyed key:
+On plaintext-footer (`PAR1`) files, once the KMS key wrapping an encrypted column is permanently destroyed, reading that encrypted column fails closed with a KMS decryption error. Project **only** the unencrypted columns via `holonomy.scan(...)` so Holonomy never attempts to unwrap the destroyed key *(encrypted-footer `PARE` files protect the footer metadata itself, so unencrypted-column projection is not possible once the footer key is shredded)*:
 
 ```python
 import holonomy

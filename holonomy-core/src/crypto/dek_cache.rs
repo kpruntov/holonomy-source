@@ -44,8 +44,12 @@ impl DekCache {
     }
 
     /// Inserts a new plaintext key into the cache.
-    /// The key will automatically be considered expired after the `default_ttl` duration.
+    /// When `default_ttl` is zero, skips insertion so the key is zeroized immediately.
     pub fn insert(&self, dek_id: String, raw_key: Vec<u8>) {
+        if self.default_ttl.is_zero() {
+            let _ = PlaintextKey::new(raw_key);
+            return;
+        }
         let key = Arc::new(PlaintextKey::new(raw_key));
         let expires_at = Instant::now() + self.default_ttl;
 
@@ -55,6 +59,9 @@ impl DekCache {
     /// Attempts to retrieve a key from the cache.
     /// If the key exists but its TTL has expired, it is lazily removed and `None` is returned.
     pub fn get(&self, dek_id: &str) -> Option<Arc<PlaintextKey>> {
+        if self.default_ttl.is_zero() {
+            return None;
+        }
         let mut expired = false;
 
         // Block to scope the read reference
@@ -87,11 +94,16 @@ impl DekCache {
         let now = Instant::now();
         self.cache.retain(|_, entry| now < entry.expires_at);
     }
+
+    /// Removes and zeroizes every cached plaintext key immediately.
+    pub fn clear(&self) {
+        self.cache.clear();
+    }
 }
 
 impl Default for DekCache {
     fn default() -> Self {
-        // Default TTL of 5 minutes if not specified
-        Self::new(Duration::from_secs(300))
+        // Default TTL of 15 minutes (900s) if not specified
+        Self::new(Duration::from_secs(900))
     }
 }

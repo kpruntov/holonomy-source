@@ -2389,8 +2389,9 @@ dependencies = [
 
 [[package]]
 name = "holonomy-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "arrow",
  "assert_cmd",
  "aws-config",
  "aws-sdk-s3",
@@ -2412,11 +2413,12 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]
 name = "holonomy-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "age",
@@ -2470,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "holonomy-py"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arrow",
  "async-trait",

@@ -66,6 +66,7 @@ pub struct ResolvedKmsConfig {
     pub credential: String,
     pub key_file: String,
     pub key_dir: String,
+    pub dek_cache_ttl_secs: u64,
     pub key_aliases: HashMap<String, String>,
     pub fallback_providers: Vec<ResolvedFallbackKmsConfig>,
 }
@@ -103,6 +104,7 @@ impl fmt::Debug for ResolvedKmsConfig {
             .field("credential", &"<REDACTED>")
             .field("key_file", &"<REDACTED>")
             .field("key_dir", &self.key_dir)
+            .field("dek_cache_ttl_secs", &self.dek_cache_ttl_secs)
             .field("key_aliases_count", &self.key_aliases.len())
             .field("fallback_providers", &self.fallback_providers)
             .finish()
@@ -112,6 +114,7 @@ impl fmt::Debug for ResolvedKmsConfig {
 #[derive(Clone, Zeroize, Default)]
 pub struct ResolvedPolicyConfig {
     pub central_bucket: String,
+    pub cache_ttl_secs: u64,
     pub cache_ttl_hours: u32,
     pub hash_salt: String,
     pub public_key: String,
@@ -122,6 +125,7 @@ impl fmt::Debug for ResolvedPolicyConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedPolicyConfig")
             .field("central_bucket", &self.central_bucket)
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
             .field("cache_ttl_hours", &self.cache_ttl_hours)
             .field("hash_salt", &"<REDACTED>")
             .field("public_key", &self.public_key)
@@ -232,7 +236,37 @@ pub fn init_overrides(programmatic: Configuration) -> Result<(), ConfigInitError
     init_overrides_with_options(programmatic, false)
 }
 
+/// Validates cache TTL environment variables fail-closed so unparseable values never silently fall back.
+pub fn validate_cache_ttl_env_vars() -> Result<(), super::ConfigError> {
+    for var in [
+        "HOLONOMY_POLICY_CACHE_TTL_SECS",
+        "HOLONOMY_DEK_CACHE_TTL_SECS",
+    ] {
+        if let Ok(raw) = env::var(var) {
+            let trimmed = raw.trim();
+            if trimmed.parse::<u64>().is_err() {
+                return Err(super::ConfigError::SemanticError(format!(
+                    "Invalid {} value '{}': expected a non-negative integer (seconds)",
+                    var, raw
+                )));
+            }
+        }
+    }
+    if let Ok(raw) = env::var("HOLONOMY_CACHE_TTL_HOURS") {
+        let trimmed = raw.trim();
+        if trimmed.parse::<u32>().is_err() {
+            return Err(super::ConfigError::SemanticError(format!(
+                "Invalid HOLONOMY_CACHE_TTL_HOURS value '{}': expected a non-negative integer (hours)",
+                raw
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Allows programmatic overrides and optional config-file suppression before the first read.
+/// Cache TTL environment variables are validated fail-closed via `validate_cache_ttl_env_vars()`
+/// during engine-state initialization (`build_engine_state*` / `build_kms_audit_state*`).
 pub fn init_overrides_with_options(
     programmatic: Configuration,
     ignore_config_files: bool,
@@ -293,9 +327,11 @@ pub fn get_config_debug_json() -> String {
         "kms.credential",
         "kms.key_file",
         "kms.key_dir",
+        "kms.dek_cache_ttl_secs",
         "kms.key_aliases",
         "kms.fallback_providers",
         "policy.central_bucket",
+        "policy.cache_ttl_secs",
         "policy.cache_ttl_hours",
         "policy.hash_salt",
         "policy.public_key",
@@ -329,11 +365,13 @@ pub fn get_config_debug_json() -> String {
             "credential": redact_str(&cfg.kms.credential),
             "key_file": redact_str(&cfg.kms.key_file),
             "key_dir": cfg.kms.key_dir,
+            "dek_cache_ttl_secs": cfg.kms.dek_cache_ttl_secs,
             "key_aliases_count": cfg.kms.key_aliases.len(),
             "fallback_providers": fallback_entries,
         },
         "policy": {
             "central_bucket": cfg.policy.central_bucket,
+            "cache_ttl_secs": cfg.policy.cache_ttl_secs,
             "cache_ttl_hours": cfg.policy.cache_ttl_hours,
             "hash_salt": redact_str(&cfg.policy.hash_salt),
             "public_key": cfg.policy.public_key,
@@ -411,6 +449,10 @@ fn merge_config_with_source(
             b.key_dir = k.key_dir;
             sources.insert("kms.key_dir".to_string(), source.to_string());
         }
+        if k.dek_cache_ttl_secs.is_some() {
+            b.dek_cache_ttl_secs = k.dek_cache_ttl_secs;
+            sources.insert("kms.dek_cache_ttl_secs".to_string(), source.to_string());
+        }
         if let Some(aliases) = k.key_aliases {
             let mut merged_aliases = b.key_aliases.take().unwrap_or_default();
             merged_aliases.extend(aliases);
@@ -429,9 +471,21 @@ fn merge_config_with_source(
             b.central_bucket = p.central_bucket;
             sources.insert("policy.central_bucket".to_string(), source.to_string());
         }
+        if p.cache_ttl_secs.is_some() {
+            b.cache_ttl_secs = p.cache_ttl_secs;
+            sources.insert("policy.cache_ttl_secs".to_string(), source.to_string());
+        }
         if p.cache_ttl_hours.is_some() {
+            let clears_secs = p.cache_ttl_secs.is_none() && b.cache_ttl_secs.is_some();
             b.cache_ttl_hours = p.cache_ttl_hours;
             sources.insert("policy.cache_ttl_hours".to_string(), source.to_string());
+            if clears_secs {
+                b.cache_ttl_secs = None;
+                sources.insert(
+                    "policy.cache_ttl_secs".to_string(),
+                    format!("cleared_by:{source}"),
+                );
+            }
         }
         if p.hash_salt.is_some() {
             b.hash_salt = p.hash_salt;
@@ -715,14 +769,24 @@ pub fn resolve_configuration_with_sources(
     if let Ok(v) = env::var("HOLONOMY_KMS_KEY_DIR") {
         env_kms.key_dir = Some(v);
     }
+    if let Ok(v) = env::var("HOLONOMY_DEK_CACHE_TTL_SECS")
+        && let Ok(n) = v.trim().parse::<u64>()
+    {
+        env_kms.dek_cache_ttl_secs = Some(n);
+    }
     env_cfg.kms = Some(env_kms);
 
     let mut env_pol = super::PolicyConfig::default();
     if let Ok(v) = env::var("HOLONOMY_POLICY_BUCKET") {
         env_pol.central_bucket = Some(v);
     }
+    if let Ok(v) = env::var("HOLONOMY_POLICY_CACHE_TTL_SECS")
+        && let Ok(n) = v.trim().parse::<u64>()
+    {
+        env_pol.cache_ttl_secs = Some(n);
+    }
     if let Ok(v) = env::var("HOLONOMY_CACHE_TTL_HOURS")
-        && let Ok(n) = v.parse()
+        && let Ok(n) = v.trim().parse::<u32>()
     {
         env_pol.cache_ttl_hours = Some(n);
     }
@@ -878,6 +942,11 @@ pub fn resolve_configuration_with_sources(
                     .as_ref()
                     .and_then(|k| k.key_dir.clone())
                     .unwrap_or_default(),
+                dek_cache_ttl_secs: merged
+                    .kms
+                    .as_ref()
+                    .and_then(|k| k.dek_cache_ttl_secs)
+                    .unwrap_or(900),
                 key_aliases: merged
                     .kms
                     .as_ref()
@@ -887,6 +956,13 @@ pub fn resolve_configuration_with_sources(
             },
             policy: ResolvedPolicyConfig {
                 central_bucket,
+                cache_ttl_secs: match merged.policy.as_ref() {
+                    Some(p) if p.cache_ttl_secs.is_some() => p.cache_ttl_secs.unwrap(),
+                    Some(p) if p.cache_ttl_hours.is_some() => {
+                        u64::from(p.cache_ttl_hours.unwrap()).saturating_mul(3600)
+                    }
+                    _ => 900,
+                },
                 cache_ttl_hours: merged
                     .policy
                     .as_ref()

@@ -7,6 +7,7 @@ pub mod governance_manager;
 pub mod license_manager;
 pub mod policy_manager;
 pub mod read_orchestrator;
+pub mod reencrypt;
 #[rustfmt::skip]
 pub mod scan_orchestrator;
 pub mod sidecar;

@@ -52,6 +52,22 @@ pub fn parse_symmetric_key_material(raw: &str) -> Result<Zeroizing<[u8; 32]>, Cr
     Ok(key)
 }
 
+fn read_env_key_var(var_name: &str) -> Result<Zeroizing<String>, CryptoError> {
+    let trimmed = var_name.trim();
+    std::env::var(trimmed)
+        .map(Zeroizing::new)
+        .map_err(|e| match e {
+            std::env::VarError::NotPresent => CryptoError::KeyUnavailable(format!(
+                "Environment variable '{}' for local KMS key is not set",
+                trimmed
+            )),
+            std::env::VarError::NotUnicode(_) => CryptoError::KmsFailed(format!(
+                "Environment variable '{}' contains non-UTF-8 data",
+                trimmed
+            )),
+        })
+}
+
 fn validate_key_stem(stem: &str) -> Result<&str, CryptoError> {
     if stem.is_empty()
         || stem == "."
@@ -203,25 +219,14 @@ impl KeyfileKmsAdapter {
                         default_key_id, raw
                     )));
                 }
-                let env_val = Zeroizing::new(std::env::var(var_name.trim()).map_err(|_| {
-                    CryptoError::KmsFailed(format!(
-                        "Environment variable '{}' for local KMS key is not set",
-                        var_name.trim()
-                    ))
-                })?);
+                let env_val = read_env_key_var(var_name)?;
                 parse_symmetric_key_material(&env_val)?
             } else {
                 parse_symmetric_key_material(raw)?
             };
             adapter = adapter.with_key(default_key_id, key);
         } else if let Some(var_name) = adapter.default_key_id.strip_prefix("env://") {
-            let var_name = var_name.trim();
-            let env_val = Zeroizing::new(std::env::var(var_name).map_err(|_| {
-                CryptoError::KmsFailed(format!(
-                    "Environment variable '{}' for local KMS key is not set",
-                    var_name
-                ))
-            })?);
+            let env_val = read_env_key_var(var_name)?;
             let key = parse_symmetric_key_material(&env_val)?;
             adapter = adapter.with_key(default_key_id, key);
         }
@@ -296,12 +301,7 @@ impl KeyfileKmsAdapter {
                     effective_id
                 )));
             }
-            let env_val = Zeroizing::new(std::env::var(var_name).map_err(|_| {
-                CryptoError::KmsFailed(format!(
-                    "Environment variable '{}' for local KMS key is not set",
-                    var_name
-                ))
-            })?);
+            let env_val = read_env_key_var(var_name)?;
             let key = parse_symmetric_key_material(&env_val)?;
             return Ok((effective_id.to_string(), key));
         }
@@ -317,14 +317,23 @@ impl KeyfileKmsAdapter {
 
         if let Some(ref dir) = self.key_dir {
             let candidate = dir.join(format!("{}.key", stem));
-            if candidate.is_file() {
-                let raw = read_keyfile_checked(&candidate)?;
-                let key = parse_symmetric_key_material(&raw)?;
-                return Ok((effective_id.to_string(), key));
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(_) => {
+                    let raw = read_keyfile_checked(&candidate)?;
+                    let key = parse_symmetric_key_material(&raw)?;
+                    return Ok((effective_id.to_string(), key));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(CryptoError::KmsFailed(format!(
+                        "Failed to inspect local key file {:?}: {}",
+                        candidate, e
+                    )));
+                }
             }
         }
 
-        Err(CryptoError::KmsFailed(format!(
+        Err(CryptoError::KeyUnavailable(format!(
             "Local KMS key '{}' not found",
             effective_id
         )))
@@ -415,5 +424,45 @@ impl KmsProvider for KeyfileKmsAdapter {
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ciphertext);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_key_classifies_unavailable_vs_policy_error() {
+        let adapter = KeyfileKmsAdapter {
+            default_key_id: "local://default".to_string(),
+            keys: HashMap::new(),
+            key_dir: None,
+            allow_env_lookup: true,
+            allowed_env_vars: HashSet::from(["HOLONOMY_TEST_MISSING_KEY_XYZ_12345".to_string()]),
+        };
+
+        assert!(matches!(
+            adapter.resolve_key(Some("local://missing_key")),
+            Err(CryptoError::KeyUnavailable(_))
+        ));
+        assert!(matches!(
+            adapter.resolve_key(Some("env://HOLONOMY_TEST_MISSING_KEY_XYZ_12345")),
+            Err(CryptoError::KeyUnavailable(_))
+        ));
+        assert!(matches!(
+            adapter.resolve_key(Some("env://NOT_ALLOWLISTED_VAR")),
+            Err(CryptoError::KmsFailed(_))
+        ));
+        assert!(matches!(
+            adapter.resolve_key(Some("local://../escape")),
+            Err(CryptoError::KmsFailed(_))
+        ));
+        assert!(matches!(
+            KeyfileKmsAdapter::from_env(
+                "env://HOLONOMY_TEST_MISSING_KEY_XYZ_12345".to_string(),
+                Some("env://HOLONOMY_TEST_MISSING_KEY_XYZ_12345"),
+            ),
+            Err(CryptoError::KeyUnavailable(_))
+        ));
     }
 }

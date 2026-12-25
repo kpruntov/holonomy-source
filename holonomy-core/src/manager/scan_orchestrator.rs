@@ -294,46 +294,16 @@ impl ScanOrchestrator {
 
 
 
-        let policies = self
-
-            ._policy_manager
-
-            .discover_policies(first_target)
-
-            .map_err(|e| e.to_string())?;
-
-
-
-        self._policy_manager
-
-            .verify_signatures(&policies)
-
-            .map_err(|e| e.to_string())?;
-
-
-
         let merged_policy = self
-
             ._policy_manager
-
-            .merge_layers(&policies)
-
+            .resolve_cached_policy_stack(first_target)
             .map_err(|e| e.to_string())?;
 
         // Enforce homogeneous policy boundary across all targets in a multi-target scan
         for other_target in targets.iter().skip(1) {
-            let other_policies = self
-                ._policy_manager
-                .discover_policies(other_target)
-                .map_err(|e| e.to_string())?;
-
-            self._policy_manager
-                .verify_signatures(&other_policies)
-                .map_err(|e| e.to_string())?;
-
             let other_merged = self
                 ._policy_manager
-                .merge_layers(&other_policies)
+                .resolve_cached_policy_stack(other_target)
                 .map_err(|e| e.to_string())?;
 
             if other_merged != merged_policy {

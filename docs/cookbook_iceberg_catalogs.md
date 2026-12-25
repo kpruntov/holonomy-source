@@ -386,9 +386,18 @@ By default, `write_iceberg(..., key_material_format="pkmt1")` writes plaintext P
 
 ---
 
+### Partitioned Encrypted Iceberg Writes
+
+`holonomy.write_iceberg` (`append` and `overwrite`) supports partitioned Apache Iceberg v2 tables across all **7 standard transforms**: `identity`, `year`, `month`, `day`, `hour`, `bucket(N)`, and `truncate(W)`.
+
+- **Pre-flight fail-closed checks (zero KMS calls / zero staging):** Unsupported transforms (including `void` and nested struct partition columns), policy-encrypted partition source columns, `max_partitions <= 0`, empty/0-row inputs, and writes exceeding `max_partitions` (default **`1000`**) fail before staging any file or invoking KMS.
+- **Standard partition paths & privacy-preserving manifests:** Output paths use `spec.partition_to_path(record, schema)` (handling `NULL` as `col=null` and Hive URL-escaping; note that local `file://` URIs decode `%2F` into nested subdirectories whereas S3/R2 keep literal `%2F` keys). Partitioned writes buffer partition slices in memory prior to contract linting and staging. Encrypted column `lower_bounds`/`upper_bounds` are omitted from manifest entries while non-encrypted column bounds are preserved.
+- **Table-scoped DEK reuse:** Partition files written inside the `kms.dek_cache_ttl_secs` window (default `900s`) reuse the same table-scoped write DEK — verify wrap/hit ratios via `holonomy.kms_stats()`.
+- **Full-table atomic `overwrite()` & cleanup:** `mode="overwrite"` atomically replaces all active `DATA`, `POSITION_DELETES`, and `EQUALITY_DELETES` entries in a single `OVERWRITE` snapshot (dynamic partition overwrite is deferred). Definite pre-commit errors (`CommitFailedException`, `ValidationException`, `BadRequestError`, `ForbiddenError`, `UnauthorizedError`, `NoSuchTableError`, `ValueError`, `TypeError`, `NotImplementedError`) delete all staged partition files; ambiguous catalog errors (`CommitStateUnknownException`, timeouts) skip deletion so committed data is never orphaned.
+
 ## Production Guardrails & Current Scope Checklist
 
-- **Unpartitioned write scope:** `holonomy.write_iceberg` (`append` / `overwrite`) currently supports unpartitioned Iceberg tables and fails closed with `NotImplementedError` on partitioned tables; `scan_iceberg` and `read_iceberg` support both partitioned and unpartitioned tables.
+- **Partitioned write scope:** `holonomy.write_iceberg` (`append` / `overwrite`) supports all 7 standard Iceberg v2 transforms (`identity`, `year`, `month`, `day`, `hour`, `bucket`, `truncate`) with a configurable `max_partitions=1000` cap and full-table atomic `overwrite`. Unsupported transforms (including `void`) and policy-encrypted partition columns fail closed before KMS/staging. `scan_iceberg` and `read_iceberg` support both partitioned and unpartitioned tables.
 - **Privacy-preserving manifest stats:** Committed Iceberg `DataFile` entries keep `value_counts`, `null_value_counts`, `lower_bounds`, and `upper_bounds` for non-encrypted columns and omit bounds on encrypted columns.
 - **Storage URIs:** Supported schemes are `s3://`, `s3a://`, `r2://`, and `file://`. Mixing local and remote URIs in a scan or write is rejected.
 - **Required runtime parameters:** Always supply a non-empty `purpose`; when `key_material_format="pkmt1"` encrypts columns, provide `master_key_id` (or configure `kms.key_id`).

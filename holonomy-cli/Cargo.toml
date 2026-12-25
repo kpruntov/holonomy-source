@@ -1,6 +1,6 @@
 [package]
 name = "holonomy-cli"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Holonomy CLI for schema inspection, contract publishing, policy signing, and authentication"
 license-file = "../LICENSE"
@@ -8,7 +8,7 @@ license-file = "../LICENSE"
 [dependencies]
 clap = { version = "4.6.1", features = ["derive"] }
 hex = "0.4.3"
-holonomy-core = { version = "0.3.0", path = "../holonomy-core" }
+holonomy-core = { version = "0.4.0", path = "../holonomy-core" }
 tokio = { version = "1.52.3", features = ["full"] }
 parquet = "59.0.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2", "macos-system-configuration", "json"] }
@@ -23,6 +23,7 @@ sha2 = "0.11.0"
 rand = { version = "0.10.1", features = ["std"] }
 
 [dev-dependencies]
+arrow = "59.0.0"
 assert_cmd = "2.2.2"
 ed25519-dalek = "3.0.0"
 hex = "0.4.3"
@@ -30,3 +31,4 @@ predicates = "3.1.4"
 tempfile = "3.27.0"
 wiremock = "0.6.0"
 serial_test = "3.1.1"
+zeroize = "1.9.0"
