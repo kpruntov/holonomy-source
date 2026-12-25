@@ -17,18 +17,21 @@ from ._holonomy import (
     write as _rust_write,
     init as _rust_init,
     flush_audit as _rust_flush_audit,
+    kms_stats as _rust_kms_stats,
+    reset_kms_stats as _rust_reset_kms_stats,
     _debug_config_json,
     _get_active_config,
     Writer as _rust_Writer,
 )
 from ._holonomy import scan as _rust_scan
 from ._internal import _resolve_credentials, _resolve_write_identity, serialize_filters
+from ._iceberg_partition import DEFAULT_MAX_PARTITIONS
 from . import iceberg
 
 try:
     __version__ = _pkg_version("holonomy")
 except PackageNotFoundError:
-    __version__ = "0.3.0"
+    __version__ = "0.4.0"
 
 
 def init(*args, **kwargs):
@@ -50,6 +53,16 @@ def flush_audit() -> int:
         return _rust_flush_audit()
     except RuntimeError as exc:
         _raise_typed_runtime_error(exc)
+
+
+def kms_stats() -> dict[str, int]:
+    """Return non-secret process-lifetime KMS call and read/write DEK cache counters."""
+    return _rust_kms_stats()
+
+
+def reset_kms_stats() -> None:
+    """Reset process-lifetime KMS call and read/write DEK cache counters to zero."""
+    _rust_reset_kms_stats()
 
 
 def _atexit_flush_audit() -> None:
@@ -151,6 +164,7 @@ def write_iceberg(
     master_key_id=None,
     snapshot_properties=None,
     batch=None,
+    max_partitions=DEFAULT_MAX_PARTITIONS,
 ):
     if mode == "append":
         return iceberg.append(
@@ -163,6 +177,7 @@ def write_iceberg(
             master_key_id=master_key_id,
             snapshot_properties=snapshot_properties,
             batch=batch,
+            max_partitions=max_partitions,
         )
     if mode == "overwrite":
         return iceberg.overwrite(
@@ -175,6 +190,7 @@ def write_iceberg(
             master_key_id=master_key_id,
             snapshot_properties=snapshot_properties,
             batch=batch,
+            max_partitions=max_partitions,
         )
     raise ValueError(f"Unsupported Iceberg write mode '{mode}': expected 'append' or 'overwrite'")
 
@@ -186,6 +202,8 @@ __all__ = [
     "init",
     "debug_config",
     "flush_audit",
+    "kms_stats",
+    "reset_kms_stats",
     "scan",
     "_get_active_config",
     "Writer",

@@ -83,7 +83,7 @@ A Python context manager class for streaming multiple `RecordBatch` objects to a
 - `contract_json` (*str, optional*): Data contract override.
 
 **Methods:**
-- `write_batch(batch: pyarrow.RecordBatch)`: Encrypts and uploads the batch asynchronously.
+- `write_batch(batch: pyarrow.RecordBatch)`: Validates `batch` synchronously (raising `ValueError("LintFailed: ...")` on contract violations, whereas `holonomy.write()` raises `RuntimeError`) and streams it with GIL released under bounded-channel backpressure.
 
 **Example:**
 ```python
@@ -93,9 +93,9 @@ with holonomy.Writer("s3://bucket/data.parquet", purpose="etl") as writer:
 ```
 
 **Recommendations & Limitations:**
-- **Buffering note:** The current `Writer` streams batches into a background Parquet serializer (`ChannelWriter`) that buffers the completed Parquet file in memory before uploading on `__exit__`. For very large datasets, partition outputs into multiple smaller Parquet files.
-- **Validation & Abort Lockout:** Schema/contract lint failures raise `ValueError` (`LintFailed`) and permanently abort the `Writer` instance so subsequent `write_batch()` calls fail with `RuntimeError` and `__exit__` skips upload and audit emission.
-- Always use the context manager (`with ...`) to ensure resources are cleaned up safely on exit. If an exception occurs inside the `with` block, the upload is aborted to prevent corrupt data.
+- **Bounded-memory streaming:** `Writer` streams batches incrementally through `WriteOrchestrator` with `131,072`-row groups and exact uniform `8 MiB` multipart chunks (one tail chunk on close), compatible with AWS S3 and Cloudflare R2. On clean `__exit__`, encrypted streams emit a sibling `_holonomy_keys.json` sidecar and record a `WRITE` audit event.
+- **Validation & Abort Lockout:** Schema/contract lint failures raise `ValueError` (`LintFailed`) and permanently abort the `Writer` instance so subsequent `write_batch()` calls fail with `RuntimeError`. Exiting with an exception or after a lint failure deterministically awaits multipart abort or removes local `.holonomy_tmp` files, emitting no sidecar and no audit record.
+- Always use the context manager (`with ...`) to ensure resources are cleaned up safely on exit.
 
 ### `holonomy.flush_audit() -> int`
 
@@ -103,13 +103,22 @@ Synchronously drains and flushes buffered audit events for `LocalFile` (JSONL) o
 
 > **Automatic exit flush:** Holonomy registers an `atexit` hook (`_atexit_flush_audit`) that automatically calls `flush_audit()` before normal Python interpreter exit (logging any flush errors to `stderr`).
 
+### `holonomy.kms_stats() -> dict[str, int]`
+
+Returns a non-secret snapshot of process-lifetime KMS RPC attempts and read/write DEK cache counters:
+`wrap_calls`, `unwrap_calls`, `read_cache_hits`, `read_cache_misses`, `write_cache_hits`, `write_cache_misses`.
+
+### `holonomy.reset_kms_stats() -> None`
+
+Resets all process-lifetime KMS call and cache counters returned by `kms_stats()` to zero.
+
 ### `holonomy.debug_config() -> dict`
 
 Returns a dictionary containing non-secret resolved configuration values (secrets redacted as `"<REDACTED>"`) and a `sources` map showing the winning tier (`default`, `system_toml:...`, `user_toml:...`, `project_toml:...`, `env`, `init()`, or `cleared_by:...`) for each configuration key.
 
 ### `holonomy.__version__`
 
-Package version string resolved via `importlib.metadata` (fallback `"0.3.0"`).
+Package version string resolved via `importlib.metadata` (fallback `"0.4.0"`).
 
 ### Typed Exception Hierarchy
 
@@ -120,7 +129,7 @@ All Holonomy-specific exceptions subclass `RuntimeError` for backwards compatibi
 - `HolonomyKmsError(HolonomyError)`: KMS initialization, key wrapping/unwrapping, or decryption failures.
 - `HolonomyPolicyError(HolonomyError)`: Policy discovery, signature verification, merging, or contract errors.
 
-### `holonomy.init(kms_provider=None, kms_endpoint=None, kms_key_id=None, kms_region=None, kms_token_file_path=None, kms_credential=None, policy_bucket=None, cache_ttl_hours=None, hash_salt=None, public_key=None, identity_provider=None, jwks_url=None, audience=None, issuer=None, client_id=None, telemetry_endpoint=None, telemetry_token=None, client_secret=None, auth_scope=None, kms_key_file=None, kms_key_dir=None, kms_key_aliases=None, kms_fallback_providers=None, allow_unsigned_local=None, auth_public_key=None, credential_file=None, storage_endpoint=None, storage_region=None, ignore_config_files=None)`
+### `holonomy.init(kms_provider=None, kms_endpoint=None, kms_key_id=None, kms_region=None, kms_token_file_path=None, kms_credential=None, policy_bucket=None, policy_cache_ttl_secs=None, cache_ttl_hours=None, hash_salt=None, public_key=None, identity_provider=None, jwks_url=None, audience=None, issuer=None, client_id=None, telemetry_endpoint=None, telemetry_token=None, client_secret=None, auth_scope=None, kms_key_file=None, kms_key_dir=None, dek_cache_ttl_secs=None, kms_key_aliases=None, kms_fallback_providers=None, allow_unsigned_local=None, auth_public_key=None, credential_file=None, storage_endpoint=None, storage_region=None, ignore_config_files=None)`
 
 Explicitly configures Holonomy programmatically before the first `read()`, `scan()`, `write()`, or `Writer()` call.
 
@@ -133,11 +142,13 @@ Explicitly configures Holonomy programmatically before the first `read()`, `scan
 - `kms_credential` (*str, optional*): Inline KMS credential, Vault token string, or `age1...` write-only recipient key.
 - `kms_key_file` (*str, optional*): Path to a single `0600`/`0400` local symmetric key file (`keyfile`) or private `age` identity file (`age`).
 - `kms_key_dir` (*str, optional*): Path to a directory containing `0600`/`0400` local key files (`<name>.key`).
+- `dek_cache_ttl_secs` (*int, optional*): TTL in seconds for volatile read/write DEK caches (`DekCache` and `WriteDekCache`). Defaults to `900` (15 minutes); `0` disables caching and forces per-operation/per-file KMS calls.
 - `kms_key_aliases` (*dict[str, str], optional*): Logical policy alias map (e.g., `{"pii": "local://pii-v1"}`).
 - `kms_fallback_providers` (*list[dict[str, str]], optional*): Read-only historical KMS fallback definitions. Allowed keys per entry: `provider`, `key_id`, `key_file`, `key_dir`, `endpoint`, `region`, `token_file_path`, `credential`. Unknown keys raise `ValueError`; `"mock"` and `"none"` are rejected.
 - `policy_bucket` (*str, optional*): Central S3/R2 bucket URI or local `file://` directory for signed policies and data contracts.
+- `policy_cache_ttl_secs` (*int, optional*): TTL in seconds for the bounded in-memory verified policy cache (default `900`, `0` disables caching). Takes precedence over legacy `cache_ttl_hours`.
 - `allow_unsigned_local` (*bool, optional*): Permits unsigned local `file://` manifests **only** when `public_key` is unset and the policy declares `encryption.mode = "guardrail_only"`.
-- `cache_ttl_hours` (*int, optional*): Reserved configuration field (defaults to `24`; not currently enforced as an in-memory policy cache TTL).
+- `cache_ttl_hours` (*int, optional*): Legacy fallback for `policy_cache_ttl_secs` when `policy_cache_ttl_secs` is unset (defaults to `24` in debug config; `policy_cache_ttl_secs` defaults to `900`).
 - `hash_salt` (*str, optional*): Salt string for deterministic `HASH` masking (override the built-in placeholder in production).
 - `public_key` (*str, optional*): 64-hex-character Ed25519 public key for policy signature verification.
 - `identity_provider` (*str, optional*): Identity verification mode (`"oidc"` *(default)*, `"aws_iam"`, `"gcp_iam"`, `"signed_token"`, `"declared"`, or `"mock"`). See [Authentication & Identity Providers](../infrastructure.md#authentication--identity-providers).
@@ -182,19 +193,19 @@ Eagerly materializes `holonomy.iceberg.scan(...)` into a `pyarrow.Table`.
 
 **Returns:** `pyarrow.Table`
 
-### `holonomy.iceberg.append(table, data=None, purpose=None, user_context=None, contract_json=None, key_material_format="pkmt1", master_key_id=None, snapshot_properties=None, batch=None)`
+### `holonomy.iceberg.append(table, data=None, purpose=None, user_context=None, contract_json=None, key_material_format="pkmt1", master_key_id=None, snapshot_properties=None, batch=None, max_partitions=1000)`
 
-Validates `data` / `batch` (`pyarrow.RecordBatch`, `pyarrow.Table`, `pyarrow.RecordBatchReader`, or `.to_arrow()`), embeds `PARQUET:field_id` metadata, encrypts protected columns using `key_material_format` (`"pkmt1"` or `"holonomy"`), publishes non-encrypted column manifest statistics, and atomically appends a snapshot.
+Validates `data` / `batch` (`pyarrow.RecordBatch`, `pyarrow.Table`, `pyarrow.RecordBatchReader`, or `.to_arrow()`), routes rows across supported Iceberg v2 partition specs (default cap `max_partitions=1000`), embeds `PARQUET:field_id` metadata, encrypts protected columns using `key_material_format` (`"pkmt1"` or `"holonomy"`), publishes non-encrypted column manifest statistics, and atomically appends a snapshot.
 
 **Returns:** `dict` — `{"operation": "append", "snapshot_id": int | None, "files": list[dict], "total_records": int}`
 
-### `holonomy.iceberg.overwrite(table, data=None, purpose=None, user_context=None, contract_json=None, key_material_format="pkmt1", master_key_id=None, snapshot_properties=None, batch=None)`
+### `holonomy.iceberg.overwrite(table, data=None, purpose=None, user_context=None, contract_json=None, key_material_format="pkmt1", master_key_id=None, snapshot_properties=None, batch=None, max_partitions=1000)`
 
-Atomically replaces active table data entries in a single Iceberg `OVERWRITE` snapshot transaction.
+Atomically replaces all active table data entries (full-table overwrite) in a single Iceberg `OVERWRITE` snapshot transaction.
 
 **Returns:** `dict` — `{"operation": "overwrite", "snapshot_id": int | None, "files": list[dict], "total_records": int}`
 
-### `holonomy.write_iceberg(table, data=None, mode="append", purpose=None, user_context=None, contract_json=None, key_material_format="pkmt1", master_key_id=None, snapshot_properties=None, batch=None)`
+### `holonomy.write_iceberg(table, data=None, mode="append", purpose=None, user_context=None, contract_json=None, key_material_format="pkmt1", master_key_id=None, snapshot_properties=None, batch=None, max_partitions=1000)`
 
 Top-level Iceberg write helper dispatching to `holonomy.iceberg.append` (`mode="append"`) or `holonomy.iceberg.overwrite` (`mode="overwrite"`).
 
@@ -203,8 +214,8 @@ Top-level Iceberg write helper dispatching to `holonomy.iceberg.append` (`mode="
 Inspection utilities returning sanitized vended S3 credentials (`dict | None`) from `table.io.properties` and the serialized Rust `IcebergScanPlan` inputs `(table_identifier, table_location, table_schema, tasks)`.
 
 **Runtime Constraints & Exceptions:**
-- **Raises:** `ImportError` (missing `holonomy[iceberg]` extra), `ValueError` (invalid URI scheme, conflicting arguments, unknown `snapshot_id`, duplicate column names, null required fields), `NotImplementedError` (partitioned table writes, unsupported `row_filter` residual expressions, non-Parquet formats), and `RuntimeError` (missing `purpose`, access/contract/encryption failures).
+- **Raises:** `ImportError` (missing `holonomy[iceberg]` extra), `ValueError` (invalid URI scheme, conflicting arguments, unknown `snapshot_id`, duplicate column names, null required fields, policy-encrypted partition columns, `max_partitions <= 0`, or exceeding `max_partitions`), `NotImplementedError` (unsupported Iceberg partition transforms including `void`, unsupported `row_filter` residual expressions, non-Parquet formats), and `RuntimeError` (missing `purpose`, access/contract/encryption failures).
 - **Required `purpose`:** Although `purpose=None` in signatures for symmetry with legacy APIs, the Rust governance and write engines require a non-empty `purpose` at runtime.
 - **Required `master_key_id` for `pkmt1`:** When `key_material_format="pkmt1"` (the default) and at least one column is encrypted by policy, `master_key_id` (or `config.kms.key_id`) must be non-empty.
 - **Supported `row_filter` Residuals:** Task residual expressions forwarded by PyIceberg `plan_files()` support `AlwaysTrue`, `AlwaysFalse`, `And`, and `EqualTo` / `NotEqualTo` / `GreaterThan` / `LessThan` over `str` and `int64` literals; any other unpruned residual expression fails closed with `NotImplementedError`.
-- **Unpartitioned Write Scope:** Partitioned Iceberg writes currently fail closed with `NotImplementedError`.
+- **Partitioned Write Scope:** Supports all 7 standard Iceberg v2 transforms (`identity`, `year`, `month`, `day`, `hour`, `bucket`, `truncate`) with `max_partitions=1000` default cap, `spec.partition_to_path` escaping (note: local `file://` decodes `%2F` into nested subdirectories), and full-table atomic `overwrite()`. Partitioned writes buffer partition slices in memory before upload, and `files[i]["partition_path"]` is `None` for unpartitioned writes. Unsupported transforms (including `void` and nested struct partition columns) and policy-encrypted partition source columns fail closed before KMS/staging.

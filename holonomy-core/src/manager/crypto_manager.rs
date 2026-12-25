@@ -7,12 +7,59 @@ use hex;
 use parquet::encryption::decrypt::KeyRetriever;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+use zeroize::Zeroizing;
+
+/// Non-secret snapshot of KMS RPC attempts and read/write DEK cache counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KmsStatsSnapshot {
+    pub wrap_calls: u64,
+    pub unwrap_calls: u64,
+    pub read_cache_hits: u64,
+    pub read_cache_misses: u64,
+    pub write_cache_hits: u64,
+    pub write_cache_misses: u64,
+}
+
+#[derive(Default)]
+struct KmsStats {
+    wrap_calls: AtomicU64,
+    unwrap_calls: AtomicU64,
+    read_cache_hits: AtomicU64,
+    read_cache_misses: AtomicU64,
+    write_cache_hits: AtomicU64,
+    write_cache_misses: AtomicU64,
+}
+
+impl KmsStats {
+    fn snapshot(&self) -> KmsStatsSnapshot {
+        KmsStatsSnapshot {
+            wrap_calls: self.wrap_calls.load(Ordering::Relaxed),
+            unwrap_calls: self.unwrap_calls.load(Ordering::Relaxed),
+            read_cache_hits: self.read_cache_hits.load(Ordering::Relaxed),
+            read_cache_misses: self.read_cache_misses.load(Ordering::Relaxed),
+            write_cache_hits: self.write_cache_hits.load(Ordering::Relaxed),
+            write_cache_misses: self.write_cache_misses.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        self.wrap_calls.store(0, Ordering::Relaxed);
+        self.unwrap_calls.store(0, Ordering::Relaxed);
+        self.read_cache_hits.store(0, Ordering::Relaxed);
+        self.read_cache_misses.store(0, Ordering::Relaxed);
+        self.write_cache_hits.store(0, Ordering::Relaxed);
+        self.write_cache_misses.store(0, Ordering::Relaxed);
+    }
+}
 
 #[derive(Error, Debug, PartialEq)]
 pub enum CryptoError {
     #[error("KMS Authentication/Handshake failed: {0}")]
     KmsFailed(String),
+    #[error("KMS key unavailable (disabled, pending deletion, or not found): {0}")]
+    KeyUnavailable(String),
     #[error("Decryption failed")]
     DecryptionFailed,
 }
@@ -152,6 +199,7 @@ pub struct CryptoManager {
     primary_provider_name: Option<String>,
     fallback_providers: std::collections::HashMap<String, Vec<Arc<dyn KmsProvider>>>,
     pub write_dek_cache: Arc<WriteDekCache>,
+    stats: Arc<KmsStats>,
 }
 
 impl CryptoManager {
@@ -162,6 +210,7 @@ impl CryptoManager {
             primary_provider_name: None,
             fallback_providers: std::collections::HashMap::new(),
             write_dek_cache: Arc::new(WriteDekCache::new(900)),
+            stats: Arc::new(KmsStats::default()),
         }
     }
 
@@ -172,6 +221,23 @@ impl CryptoManager {
         kms_provider: Arc<dyn KmsProvider>,
         primary_provider_name: impl Into<String>,
         fallback_providers: Vec<(String, Arc<dyn KmsProvider>)>,
+    ) -> Result<Self, CryptoError> {
+        Self::with_routing_and_ttl(
+            dek_cache,
+            kms_provider,
+            primary_provider_name,
+            fallback_providers,
+            900,
+        )
+    }
+
+    /// Creates a `CryptoManager` with prefix routing and a configurable `WriteDekCache` TTL (`0` disables).
+    pub fn with_routing_and_ttl(
+        dek_cache: Arc<DekCache>,
+        kms_provider: Arc<dyn KmsProvider>,
+        primary_provider_name: impl Into<String>,
+        fallback_providers: Vec<(String, Arc<dyn KmsProvider>)>,
+        write_dek_ttl_secs: u64,
     ) -> Result<Self, CryptoError> {
         let primary = normalize_kms_family(&primary_provider_name.into());
         let mut fallbacks: std::collections::HashMap<String, Vec<Arc<dyn KmsProvider>>> =
@@ -191,8 +257,29 @@ impl CryptoManager {
             kms_provider,
             primary_provider_name: Some(primary),
             fallback_providers: fallbacks,
-            write_dek_cache: Arc::new(WriteDekCache::new(900)),
+            write_dek_cache: Arc::new(WriteDekCache::new(write_dek_ttl_secs)),
+            stats: Arc::new(KmsStats::default()),
         })
+    }
+
+    /// Returns a non-secret snapshot of cumulative KMS call and cache counters.
+    pub fn kms_stats(&self) -> KmsStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Resets all KMS call and cache counters to zero.
+    pub fn reset_kms_stats(&self) {
+        self.stats.reset();
+    }
+
+    pub(crate) fn record_write_cache_hit(&self) {
+        self.stats.write_cache_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_write_cache_miss(&self) {
+        self.stats
+            .write_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns ordered decrypt candidates for `master_key_id`: primary (if matching family)
@@ -381,27 +468,18 @@ impl CryptoManager {
         let hash = hex::encode(hasher.finalize());
 
         if let Some(key) = self.dek_cache.get(&hash) {
+            self.stats.read_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(key.clone());
         }
+        self.stats.read_cache_misses.fetch_add(1, Ordering::Relaxed);
 
         let candidates = self.resolve_kms_candidates_for_key_id(master_key_id)?;
         let mut last_err = CryptoError::DecryptionFailed;
         let mut new_key_opt = None;
         for adapter in candidates {
-            let ciphertext_bytes = if format == crate::crypto::pkmt1::KeyMaterialFormat::Pkmt1
-                && adapter.wrapped_dek_is_utf8_wire_string()
-            {
-                // PKMT1 embeds single-encoded wrappedDEK directly; UTF-8 wire providers (GCP/Vault)
-                // consume the wire string as-is without a redundant Base64 decode layer.
-                wrapped_dek_str.as_bytes().to_vec()
-            } else {
-                use base64::Engine;
-                match base64::engine::general_purpose::STANDARD.decode(wrapped_dek_str) {
-                    Ok(b) => b,
-                    Err(_) => return Err(CryptoError::DecryptionFailed),
-                }
-            };
+            let ciphertext_bytes = Self::decode_wrapped_dek(format, &adapter, wrapped_dek_str)?;
 
+            self.stats.unwrap_calls.fetch_add(1, Ordering::Relaxed);
             match adapter
                 .decrypt_dek_with_key_id(&ciphertext_bytes, context, master_key_id)
                 .await
@@ -419,6 +497,71 @@ impl CryptoManager {
         let arc_key = Arc::new(PlaintextKey::new(new_key.clone()));
         self.dek_cache.insert(hash, new_key);
         Ok(arc_key)
+    }
+
+    fn decode_wrapped_dek(
+        format: crate::crypto::pkmt1::KeyMaterialFormat,
+        adapter: &Arc<dyn KmsProvider>,
+        wrapped_dek_str: &str,
+    ) -> Result<Vec<u8>, CryptoError> {
+        if format == crate::crypto::pkmt1::KeyMaterialFormat::Pkmt1
+            && adapter.wrapped_dek_is_utf8_wire_string()
+        {
+            // PKMT1 embeds single-encoded wrappedDEK directly; UTF-8 wire providers (GCP/Vault)
+            // consume the wire string as-is without a redundant Base64 decode layer.
+            Ok(wrapped_dek_str.as_bytes().to_vec())
+        } else {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(wrapped_dek_str)
+                .map_err(|_| CryptoError::DecryptionFailed)
+        }
+    }
+
+    /// Clears the local `DekCache` and probes candidate KMS adapters directly without exposing
+    /// or caching plaintext. Returns `Ok(())` if the key is still decryptable,
+    /// `Err(CryptoError::KeyUnavailable(_))` ONLY if every candidate confirms key retirement,
+    /// or `Err(CryptoError::KmsFailed(_))` / `DecryptionFailed` for inconclusive errors.
+    pub async fn probe_key_unavailability(
+        &self,
+        format: crate::crypto::pkmt1::KeyMaterialFormat,
+        wrapped_dek_str: &str,
+        context: Option<&std::collections::BTreeMap<String, String>>,
+        master_key_id: Option<&str>,
+    ) -> Result<(), CryptoError> {
+        self.dek_cache.clear();
+        let candidates = self.resolve_kms_candidates_for_key_id(master_key_id)?;
+        let mut unavailable_err: Option<CryptoError> = None;
+        let mut inconclusive_err: Option<CryptoError> = None;
+
+        for adapter in candidates {
+            let ciphertext_bytes = Self::decode_wrapped_dek(format, &adapter, wrapped_dek_str)?;
+
+            self.stats.unwrap_calls.fetch_add(1, Ordering::Relaxed);
+            match adapter
+                .decrypt_dek_with_key_id(&ciphertext_bytes, context, master_key_id)
+                .await
+            {
+                Ok(raw_plaintext) => {
+                    // Drop via Zeroizing immediately; never expose plaintext.
+                    let _scrub = Zeroizing::new(raw_plaintext);
+                    return Ok(());
+                }
+                Err(e @ CryptoError::KeyUnavailable(_)) => {
+                    unavailable_err = Some(e);
+                }
+                Err(e) => {
+                    inconclusive_err = Some(e);
+                }
+            }
+        }
+
+        if let Some(err) = inconclusive_err {
+            return Err(err);
+        }
+        Err(unavailable_err.unwrap_or_else(|| {
+            CryptoError::KmsFailed("No KMS candidate configured to probe key".to_string())
+        }))
     }
 
     // @trace TASK-123
@@ -466,6 +609,7 @@ impl CryptoManager {
         key: &[u8],
         context: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, CryptoError> {
+        self.stats.wrap_calls.fetch_add(1, Ordering::Relaxed);
         self.kms_provider.wrap_key(key, context).await
     }
 
@@ -475,6 +619,7 @@ impl CryptoManager {
         context: Option<&std::collections::BTreeMap<String, String>>,
         master_key_id: Option<&str>,
     ) -> Result<Vec<u8>, CryptoError> {
+        self.stats.wrap_calls.fetch_add(1, Ordering::Relaxed);
         self.kms_provider
             .wrap_key_with_key_id(key, context, master_key_id)
             .await
@@ -489,6 +634,7 @@ impl CryptoManager {
         master_key_id: Option<&str>,
         target_uri: Option<&str>,
     ) -> Result<Vec<u8>, CryptoError> {
+        self.stats.wrap_calls.fetch_add(1, Ordering::Relaxed);
         if self.kms_provider.requires_target_uri_guard() {
             let mut guarded_ctx = context.cloned().unwrap_or_default();
             if let Some(uri) = target_uri.map(str::trim).filter(|s| !s.is_empty()) {

@@ -36,7 +36,7 @@ RLS and data masking are evaluated *post-decryption* in the analyst's local RAM.
 These controls are designed as guardrails to prevent well-intentioned data scientists from accidentally viewing or leaking sensitive data, not to thwart malicious insiders with root access to the execution environment.
 
 ### Cryptographic Material Lifecycle (DEKs)
-To optimize performance, Holonomy maintains an internal `DekCache` of unwrapped Data Encryption Keys (DEKs) with a strict 5-minute Time-To-Live (TTL). When a DEK expires from this cache, Holonomy guarantees the memory is mathematically zeroized (`ZeroizeOnDrop`).
+To optimize performance and reduce KMS costs, Holonomy maintains an internal `DekCache` of unwrapped Data Encryption Keys (DEKs) with a configurable Time-To-Live (`kms.dek_cache_ttl_secs` / `HOLONOMY_DEK_CACHE_TTL_SECS`, default **900 seconds / 15 minutes**, `0` disables caching). Entries zeroize (`ZeroizeOnDrop`) on eviction, next access after expiry, explicit `clear()`, or drop.
 
 However, passing the DEK into the upstream Apache Parquet Rust library requires copying it into a standard `Vec<u8>` vector. Because the Parquet library takes ownership of this vector and relies on the global system allocator to drop it, Holonomy cannot actively zeroize this specific copy without triggering Use-After-Free (UAF) corruption. 
 **The Limitation:** This means a copy of the plaintext DEK may linger in the process heap until the OS allocator reuses the memory. Consequently, if a process crash occurs, the plaintext DEK could be exposed in the resulting crash dump.

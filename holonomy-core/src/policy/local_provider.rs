@@ -219,6 +219,21 @@ fn resolve_local_dir_uri(uri: &str) -> Result<PathBuf, String> {
 }
 
 impl PolicyProvider for LocalPolicyProvider {
+    fn cache_key_for_target(&self, target: &str) -> String {
+        let norm_dir = self
+            .directory
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_string();
+        if self.mode == LocalPolicyMode::LegacyEphemeralAutoSign {
+            return format!("local\0{:?}\0{}", self.mode, norm_dir);
+        }
+        let suffix = crate::manager::policy_manager::format_policy_cache_suffix(
+            &S3PolicyProvider::policy_keys_for_target(target),
+        );
+        format!("local\0{:?}\0{}\0{}", self.mode, norm_dir, suffix)
+    }
+
     fn discover_policies(&self, target: &str) -> Result<Vec<(PolicyLevel, String)>, PolicyError> {
         if self.mode != LocalPolicyMode::LegacyEphemeralAutoSign {
             return self.discover_hierarchical(target);
@@ -271,5 +286,26 @@ impl PolicyProvider for LocalPolicyProvider {
         }
 
         Ok(policies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_local_cache_key_groups_same_directory_and_separates_modes() {
+        let strict = LocalPolicyProvider::new_strict_signed(PathBuf::from("/tmp/pol"));
+        let unsigned =
+            LocalPolicyProvider::new_explicit_unsigned_guardrail(PathBuf::from("/tmp/pol"));
+
+        let k1 = strict.cache_key_for_target("file:///data/analytics/part-1.parquet");
+        let k2 = strict.cache_key_for_target("file:///data/analytics/part-2.parquet");
+        let k3 = strict.cache_key_for_target("file:///data/finance/part-1.parquet");
+        let k4 = unsigned.cache_key_for_target("file:///data/analytics/part-1.parquet");
+
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k1, k4);
     }
 }

@@ -123,6 +123,13 @@ impl S3PolicyProvider {
 }
 
 impl PolicyProvider for S3PolicyProvider {
+    fn cache_key_for_target(&self, target: &str) -> String {
+        let suffix = crate::manager::policy_manager::format_policy_cache_suffix(
+            &Self::policy_keys_for_target(target),
+        );
+        format!("s3\0{}\0{}", self.bucket, suffix)
+    }
+
     fn discover_policies(&self, target: &str) -> Result<Vec<(PolicyLevel, String)>, PolicyError> {
         let bucket = self.bucket.clone();
         let client = self.client.clone();
@@ -181,5 +188,33 @@ impl PolicyProvider for S3PolicyProvider {
                 .map_err(|e| PolicyError::ParseError(format!("Runtime error: {}", e)))?;
             rt.block_on(do_async)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_provider(bucket: &str) -> S3PolicyProvider {
+        let cfg = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .build();
+        S3PolicyProvider::from_client(bucket.to_string(), Client::from_conf(cfg))
+    }
+
+    #[test]
+    fn test_s3_cache_key_groups_same_partition_and_separates_buckets() {
+        let p_a = dummy_provider("policy-a");
+        let p_b = dummy_provider("policy-b");
+
+        let k1 = p_a.cache_key_for_target("s3://data/analytics/dt=2026-01-01/part-1.parquet");
+        let k2 = p_a.cache_key_for_target("s3://data/analytics/dt=2026-01-01/part-2.parquet");
+        let k3 = p_a.cache_key_for_target("s3://data/analytics/dt=2026-01-02/part-1.parquet");
+        let k4 = p_b.cache_key_for_target("s3://data/analytics/dt=2026-01-01/part-1.parquet");
+
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k1, k4);
     }
 }

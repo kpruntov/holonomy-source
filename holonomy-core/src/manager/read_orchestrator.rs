@@ -94,9 +94,7 @@ impl ReadOrchestrator {
         };
 
         // Governance / Policy Checks
-        let policies = self.policy_manager.discover_policies(target)?;
-        self.policy_manager.verify_signatures(&policies)?;
-        let merged_policy = self.policy_manager.merge_layers(&policies)?;
+        let merged_policy = self.policy_manager.resolve_cached_policy_stack(target)?;
 
         GovernanceManager::check_credential_constraints(
             user_ctx,

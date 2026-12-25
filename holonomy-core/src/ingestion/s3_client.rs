@@ -991,9 +991,162 @@ impl parquet::arrow::async_reader::AsyncFileReader for S3AsyncFileReader {
     }
 }
 
+/// Parses an `s3://`, `s3a://`, or `r2://` URI into `(bucket, key)`, rejecting empty components.
+pub fn parse_s3_bucket_key(uri: &str) -> Result<(String, String), IngestionError> {
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("s3://") || lower.starts_with("r2://") {
+        &trimmed[5..]
+    } else if lower.starts_with("s3a://") {
+        &trimmed[6..]
+    } else {
+        return Err(IngestionError::ParseFailed(format!(
+            "Unsupported S3/R2 URI scheme in '{}'",
+            trimmed
+        )));
+    };
+    let (bucket, key) = rest.split_once('/').ok_or_else(|| {
+        IngestionError::ParseFailed(format!("Missing object key in '{}'", trimmed))
+    })?;
+    if bucket.is_empty() || key.is_empty() {
+        return Err(IngestionError::ParseFailed(format!(
+            "Empty bucket or key in '{}'",
+            trimmed
+        )));
+    }
+    Ok((bucket.to_string(), key.to_string()))
+}
+
+fn percent_encode_copy_source(bucket: &str, key: &str) -> String {
+    let mut out = String::with_capacity(bucket.len() + 1 + key.len());
+    out.push_str(bucket);
+    out.push('/');
+    for byte in key.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    out
+}
+
+/// Deletes a local file or remote S3/R2 object by URI (expects raw unencoded S3/R2 keys).
+pub async fn delete_object(
+    s3_client: Option<&aws_sdk_s3::Client>,
+    uri: &str,
+) -> Result<(), IngestionError> {
+    let trimmed = uri.trim();
+    if crate::ingestion::local_file_provider::is_local_uri_or_path(trimmed) {
+        return crate::ingestion::local_file_provider::delete_local_file(trimmed);
+    }
+    let (bucket, key) = parse_s3_bucket_key(trimmed)?;
+    let client = s3_client.ok_or_else(|| {
+        IngestionError::ParseFailed("S3 client required to delete remote object".to_string())
+    })?;
+    client
+        .delete_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .map_err(|e| IngestionError::ParseFailed(format!("S3 delete_object failed: {:?}", e)))?;
+    Ok(())
+}
+
+/// Replaces `dest_uri` from `staged_uri` (expects raw unencoded S3/R2 keys).
+///
+/// Local `file://` uses atomic `rename` (moves `staged_uri`, same filesystem required).
+/// S3/R2 uses single-shot `copy_object` (leaves `staged_uri` behind; 5 GiB AWS limit).
+/// Refuses self-replacement (`staged_uri == dest_uri`).
+pub async fn copy_or_replace_object(
+    s3_client: Option<&aws_sdk_s3::Client>,
+    staged_uri: &str,
+    dest_uri: &str,
+) -> Result<(), IngestionError> {
+    let staged = staged_uri.trim();
+    let dest = dest_uri.trim();
+    let staged_is_local = crate::ingestion::local_file_provider::is_local_uri_or_path(staged);
+    let dest_is_local = crate::ingestion::local_file_provider::is_local_uri_or_path(dest);
+    if staged_is_local && dest_is_local {
+        return crate::ingestion::local_file_provider::atomic_replace_local_file(staged, dest);
+    }
+    if staged_is_local != dest_is_local {
+        return Err(IngestionError::ParseFailed(
+            "Cannot replace across local and remote storage schemes".to_string(),
+        ));
+    }
+    let (src_bucket, src_key) = parse_s3_bucket_key(staged)?;
+    let (dst_bucket, dst_key) = parse_s3_bucket_key(dest)?;
+    if src_bucket == dst_bucket && src_key == dst_key {
+        return Err(IngestionError::ParseFailed(format!(
+            "Refusing self-copy for s3://{}/{}",
+            dst_bucket, dst_key
+        )));
+    }
+    let client = s3_client.ok_or_else(|| {
+        IngestionError::ParseFailed("S3 client required to copy remote object".to_string())
+    })?;
+    let copy_source = percent_encode_copy_source(&src_bucket, &src_key);
+    client
+        .copy_object()
+        .bucket(dst_bucket)
+        .key(dst_key)
+        .copy_source(copy_source)
+        .send()
+        .await
+        .map_err(|e| IngestionError::ParseFailed(format!("S3 copy_object failed: {:?}", e)))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_s3_bucket_key() {
+        assert_eq!(
+            parse_s3_bucket_key("s3://my-bucket/dir/file.parquet").unwrap(),
+            ("my-bucket".to_string(), "dir/file.parquet".to_string())
+        );
+        assert_eq!(
+            parse_s3_bucket_key("r2://bkt/a/b.parquet").unwrap(),
+            ("bkt".to_string(), "a/b.parquet".to_string())
+        );
+        assert_eq!(
+            parse_s3_bucket_key("s3a://bkt/x.parquet").unwrap(),
+            ("bkt".to_string(), "x.parquet".to_string())
+        );
+        assert!(parse_s3_bucket_key("s3://only-bucket").is_err());
+        assert!(parse_s3_bucket_key("s3://bucket/").is_err());
+        assert!(parse_s3_bucket_key("file:///tmp/x.parquet").is_err());
+        assert_eq!(
+            percent_encode_copy_source("bkt", "dt=2026-01-01/a b.parquet"),
+            "bkt/dt%3D2026-01-01/a%20b.parquet"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_and_replace_dispatch_local_and_reject_mixed_schemes() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("s.tmp");
+        let dest = dir.path().join("d.parquet");
+        std::fs::write(&staged, b"payload").unwrap();
+        let s_uri = format!("file://{}", staged.display());
+        let d_uri = format!("file://{}", dest.display());
+
+        copy_or_replace_object(None, &s_uri, &d_uri).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"payload");
+        delete_object(None, &d_uri).await.unwrap();
+        assert!(!dest.exists());
+
+        assert!(
+            copy_or_replace_object(None, &s_uri, "s3://bkt/k.parquet")
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn test_vended_creds_debug_redacts_secrets() {

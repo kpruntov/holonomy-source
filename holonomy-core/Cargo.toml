@@ -2,7 +2,7 @@
 # @trace TASK-091
 [package]
 name = "holonomy-core"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Core Parquet Modular Encryption, policy governance, and cloud IAM/OIDC engine for Holonomy"
 license-file = "../LICENSE"
@@ -12,7 +12,7 @@ arrow = "59.0.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 crossbeam-queue = "0.3.12"
 dashmap = "6.2.1"
-moka = { version = "0.12", features = ["future"] }
+moka = { version = "0.12", features = ["future", "sync"] }
 serde = { version = "1.0.228", features = ["derive"] }
 toml = "0.8.20"
 tokio = { version = "1.52.3", features = ["full"] }

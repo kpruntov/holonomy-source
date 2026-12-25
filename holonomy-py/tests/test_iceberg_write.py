@@ -309,14 +309,14 @@ assert out.column("email").to_pylist() == ["ok@x.com", "two@x.com"]
     _run_py_isolated(script, cwd=tmp_path)
 
 
-def test_iceberg_write_rejects_partitioned_table_fail_closed(tmp_path):
+def test_iceberg_write_rejects_void_partition_transform_fail_closed(tmp_path):
     script = f"""
 from pathlib import Path
 import pyarrow as pa
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import VoidTransform
 from pyiceberg.types import LongType, NestedField, StringType
 import holonomy
 
@@ -332,13 +332,13 @@ schema = Schema(
     NestedField(field_id=1, name="id", field_type=LongType(), required=True),
     NestedField(field_id=2, name="region", field_type=StringType(), required=True),
 )
-spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="region"))
-table = catalog.create_table("analytics.partitioned", schema=schema, partition_spec=spec)
+spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=VoidTransform(), name="region_void"))
+table = catalog.create_table("analytics.void_partitioned", schema=schema, partition_spec=spec)
 
 batch = pa.record_batch({{"id": [1], "region": ["us"]}})
 try:
     holonomy.iceberg.append(table, batch, purpose="etl", user_context="admin")
-    raise AssertionError("Expected NotImplementedError for partitioned table write")
+    raise AssertionError("Expected NotImplementedError for VoidTransform partitioned table write")
 except NotImplementedError:
     pass
 """

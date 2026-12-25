@@ -17,9 +17,12 @@ Inside the `S3Client`, Holonomy avoids downloading the entire multi-gigabyte Par
 2. **Column Extraction**: By analyzing the footer, it calculates the exact byte offsets of the requested `columns_to_read`.
 3. **Bounded Concurrency**: It issues highly concurrent HTTP requests (strictly bounded to `100` max in-flight requests to prevent TCP port exhaustion) to pull down only those specific chunks. 
 
-### DEK Caching (`DekCache`)
+### DEK Caching (`DekCache` & `WriteDekCache`)
 Every encrypted Parquet file requires a KMS round-trip to unwrap its DEK. Doing this for 1,000 partition files would cripple performance.
-The `dek_cache.rs` module leverages a concurrent TTL cache (`moka`) with a 5-minute TTL on reads (15-minute TTL for `WriteDekCache` on writes) keyed by wrapped DEK material / encryption context. If a subsequent read reuses the exact same wrapped DEK, the KMS unwrap call is bypassed until the entry expires and is zeroized (`ZeroizeOnDrop`).
+Both the read `DekCache` (`DashMap`) and write `WriteDekCache` (`moka`) share the configurable `kms.dek_cache_ttl_secs` / `HOLONOMY_DEK_CACHE_TTL_SECS` setting (default **900 seconds / 15 minutes**; set to `0` to disable caching and zeroize immediately). If a subsequent read or write reuses the exact same wrapped DEK/context (or table/column/KEK tuple on write), the KMS call is bypassed until the entry expires, after which it is zeroized (`ZeroizeOnDrop`) lazily on eviction, next access, `clear()`, or drop.
+
+### Policy Stack Caching
+`PolicyManager` caches verified, composed `Global > Domain > Local` policy stacks inside a bounded `moka` cache (`1024` entries) keyed by the provider's canonical layer paths for `policy.cache_ttl_secs` / `HOLONOMY_POLICY_CACHE_TTL_SECS` (default **900 seconds / 15 minutes**; `0` disables; legacy `cache_ttl_hours` fallback supported). Every lookup re-checks signed `expires_at` timestamps live and evicts expired entries immediately. Fetch errors, invalid signatures, and expired manifests are never cached.
 
 ## The CLI Toolbelt: `holonomy inspect`
 Holonomy bundles a powerful, standalone CLI binary designed for DevSecOps and Platform teams to inspect structural schemas without touching raw data.

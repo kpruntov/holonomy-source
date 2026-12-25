@@ -16,6 +16,7 @@ nav:
   - Security & Trust Boundaries: trust_boundaries.md
   - Cookbooks:
     - Apache Iceberg & Catalogs: cookbook_iceberg_catalogs.md
+    - Arrow Flight & Edge Streaming: cookbook_arrow_flight.md
     - Pseudonymization for Analytics: cookbook_pseudonymization.md
     - Purpose-Based Access: cookbook_purpose_based_access.md
     - Crypto-Shredding & Retention: cookbook_data_retention.md

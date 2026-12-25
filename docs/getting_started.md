@@ -75,7 +75,8 @@ Holonomy lets you choose KMS, identity, policy storage, contract registry, and a
 | Policy Bucket / Dir | `[policy] central_bucket` | `HOLONOMY_POLICY_BUCKET` | `""` (required; `s3://`, `r2://`, or `file://`) |
 | Policy Public Key | `[policy] public_key` | `HOLONOMY_PUBLIC_KEY` | `""` (64-hex Ed25519) |
 | Unsigned Local Opt-In | `[policy] allow_unsigned_local` | `HOLONOMY_ALLOW_UNSIGNED_LOCAL` | `false` (`file://` + no `public_key` + `guardrail_only` only) |
-| Policy Cache TTL | `[policy] cache_ttl_hours` | `HOLONOMY_CACHE_TTL_HOURS` | `24` (note: reserved; not yet enforced as cache TTL in runtime) |
+| Policy Cache TTL | `[policy] cache_ttl_secs` | `HOLONOMY_POLICY_CACHE_TTL_SECS` | `900` (`0` disables; legacy `cache_ttl_hours` / `HOLONOMY_CACHE_TTL_HOURS` supported as fallback) |
+| DEK Cache TTL | `[kms] dek_cache_ttl_secs` | `HOLONOMY_DEK_CACHE_TTL_SECS` | `900` (`0` disables both read `DekCache` and write `WriteDekCache`) |
 | Mask Hash Salt | `[policy] hash_salt` | `HOLONOMY_HASH_SALT` | Default placeholder exists — **always override in production!** |
 | Auth Provider | `[auth] provider` | `HOLONOMY_IDENTITY_PROVIDER` (alias `HOLONOMY_AUTH_PROVIDER`) | `"oidc"` (`oidc`, `aws_iam`, `gcp_iam`, `signed_token`, `declared`, `mock`) |
 | Auth Public Key | `[auth] public_key` | `HOLONOMY_AUTH_PUBLIC_KEY` | `""` (must differ from `[policy] public_key`) |
@@ -184,7 +185,7 @@ The configuration engine resolves parameters implicitly and exactly once. The ex
 3. **Project Config:** Reading from `./.holonomy.toml` in the current working directory (crawling upward to find the project config).
 4. **User Config:** Reading from `~/.config/holonomy/config.toml` (or the OS-specific user config directory).
 5. **System Global Config:** Reading from `/etc/holonomy/config.toml` (or the OS-specific system config directory).
-6. **System Fail-Safe Defaults:** Automatic fallbacks (e.g., `cache_ttl_hours = 24`).
+6. **System Fail-Safe Defaults:** Automatic fallbacks (e.g., `policy.cache_ttl_secs = 900`, `kms.dek_cache_ttl_secs = 900`).
 
 ### Where to Put Configuration vs. Credentials
 

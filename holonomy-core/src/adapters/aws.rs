@@ -9,8 +9,45 @@ use thiserror::Error;
 pub enum AwsError {
     #[error("KMS error: {0}")]
     KmsError(String),
+    #[error("KMS key unavailable: {0}")]
+    KeyUnavailable(String),
     #[error("S3 error: {0}")]
     S3Error(String),
+}
+
+fn classify_aws_decrypt_error(
+    e: aws_sdk_kms::error::SdkError<aws_sdk_kms::operation::decrypt::DecryptError>,
+) -> AwsError {
+    use aws_sdk_kms::error::SdkError;
+    use aws_sdk_kms::operation::decrypt::DecryptError;
+
+    if let SdkError::ServiceError(ctx) = &e {
+        let err = ctx.err();
+        let code = err.meta().code();
+        let msg = match err {
+            DecryptError::KmsInvalidStateException(inner) => inner
+                .message()
+                .or_else(|| err.meta().message())
+                .unwrap_or(""),
+            _ => err.meta().message().unwrap_or(""),
+        }
+        .to_ascii_lowercase();
+        let is_retired_invalid_state = (matches!(err, DecryptError::KmsInvalidStateException(_))
+            || code == Some("KMSInvalidStateException"))
+            && (msg.contains("pending deletion")
+                || msg.contains("pendingdeletion")
+                || msg.contains("disabled")
+                || msg.contains("deleted"));
+        let is_unavailable = matches!(
+            err,
+            DecryptError::DisabledException(_) | DecryptError::NotFoundException(_)
+        ) || matches!(code, Some("DisabledException" | "NotFoundException"))
+            || is_retired_invalid_state;
+        if is_unavailable {
+            return AwsError::KeyUnavailable(format!("{:?}", err));
+        }
+    }
+    AwsError::KmsError(format!("{:?}", e))
 }
 
 pub struct AwsAdapter {
@@ -58,10 +95,7 @@ impl AwsAdapter {
             }
         }
 
-        let response = builder
-            .send()
-            .await
-            .map_err(|e| AwsError::KmsError(e.to_string()))?;
+        let response = builder.send().await.map_err(classify_aws_decrypt_error)?;
 
         response
             .plaintext()
@@ -138,15 +172,8 @@ impl crate::manager::crypto_manager::KmsProvider for AwsAdapter {
         wrapped_dek_ciphertext: &[u8],
         context: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Vec<u8>, crate::manager::crypto_manager::CryptoError> {
-        crate::manager::crypto_manager::check_not_mock_kms_ciphertext(
-            wrapped_dek_ciphertext,
-            "AWS KMS",
-        )?;
-        let decrypted = self
-            .decrypt(wrapped_dek_ciphertext, context)
+        self.decrypt_dek_with_key_id(wrapped_dek_ciphertext, context, None)
             .await
-            .map_err(|e| crate::manager::crypto_manager::CryptoError::KmsFailed(format!("AWS KMS decrypt failed. Are you logged in? Try 'aws sso login'. Underlying error: {}", e)))?;
-        Ok(decrypted)
     }
 
     async fn wrap_key(
@@ -167,11 +194,17 @@ impl crate::manager::crypto_manager::KmsProvider for AwsAdapter {
             wrapped_dek_ciphertext,
             "AWS KMS",
         )?;
-        let decrypted = self
-            .decrypt_with_key_id(wrapped_dek_ciphertext, context, master_key_id)
+        self.decrypt_with_key_id(wrapped_dek_ciphertext, context, master_key_id)
             .await
-            .map_err(|e| crate::manager::crypto_manager::CryptoError::KmsFailed(format!("AWS KMS decrypt failed. Are you logged in? Try 'aws sso login'. Underlying error: {}", e)))?;
-        Ok(decrypted)
+            .map_err(|e| match e {
+                AwsError::KeyUnavailable(msg) => {
+                    crate::manager::crypto_manager::CryptoError::KeyUnavailable(msg)
+                }
+                other => crate::manager::crypto_manager::CryptoError::KmsFailed(format!(
+                    "AWS KMS decrypt failed. Are you logged in? Try 'aws sso login'. Underlying error: {}",
+                    other
+                )),
+            })
     }
 
     async fn wrap_key_with_key_id(
@@ -186,5 +219,89 @@ impl crate::manager::crypto_manager::KmsProvider for AwsAdapter {
             .await
             .map_err(|e| crate::manager::crypto_manager::CryptoError::KmsFailed(format!("AWS KMS encrypt failed. Are you logged in? Try 'aws sso login'. Underlying error: {}", e)))?;
         Ok(encrypted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_kms::error::{ErrorMetadata, SdkError};
+    use aws_sdk_kms::operation::decrypt::DecryptError;
+    use aws_sdk_kms::types::error::{
+        DisabledException, InvalidCiphertextException, KeyUnavailableException,
+        KmsInvalidStateException, NotFoundException,
+    };
+
+    fn make_service_err(err: DecryptError) -> SdkError<DecryptError> {
+        SdkError::service_error(
+            err,
+            aws_smithy_runtime_api::http::Response::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(400).unwrap(),
+                aws_smithy_types::body::SdkBody::empty(),
+            ),
+        )
+    }
+
+    #[test]
+    fn test_classify_aws_decrypt_error_maps_authoritative_retirement() {
+        let disabled = DecryptError::DisabledException(DisabledException::builder().build());
+        assert!(matches!(
+            classify_aws_decrypt_error(make_service_err(disabled)),
+            AwsError::KeyUnavailable(_)
+        ));
+
+        let invalid_state = DecryptError::KmsInvalidStateException(
+            KmsInvalidStateException::builder()
+                .message("arn:aws:kms:... is pending deletion.")
+                .build(),
+        );
+        assert!(matches!(
+            classify_aws_decrypt_error(make_service_err(invalid_state)),
+            AwsError::KeyUnavailable(_)
+        ));
+
+        let not_found = DecryptError::NotFoundException(NotFoundException::builder().build());
+        assert!(matches!(
+            classify_aws_decrypt_error(make_service_err(not_found)),
+            AwsError::KeyUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn test_classify_aws_decrypt_error_keeps_auth_and_ciphertext_as_kms_error() {
+        let access_denied = DecryptError::generic(
+            ErrorMetadata::builder()
+                .code("AccessDeniedException")
+                .message("not authorized")
+                .build(),
+        );
+        assert!(matches!(
+            classify_aws_decrypt_error(make_service_err(access_denied)),
+            AwsError::KmsError(_)
+        ));
+
+        let bad_ct =
+            DecryptError::InvalidCiphertextException(InvalidCiphertextException::builder().build());
+        assert!(matches!(
+            classify_aws_decrypt_error(make_service_err(bad_ct)),
+            AwsError::KmsError(_)
+        ));
+
+        let pending_import = DecryptError::KmsInvalidStateException(
+            KmsInvalidStateException::builder()
+                .message("arn:aws:kms:... is pending import.")
+                .build(),
+        );
+        assert!(matches!(
+            classify_aws_decrypt_error(make_service_err(pending_import)),
+            AwsError::KmsError(_)
+        ));
+
+        let transient_unavailable =
+            DecryptError::KeyUnavailableException(KeyUnavailableException::builder().build());
+        assert!(matches!(
+            classify_aws_decrypt_error(make_service_err(transient_unavailable)),
+            AwsError::KmsError(_)
+        ));
     }
 }

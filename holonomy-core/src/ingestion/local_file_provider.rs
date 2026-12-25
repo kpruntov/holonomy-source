@@ -68,7 +68,7 @@ pub fn file_uri_to_local_path(uri: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(trimmed))
 }
 
-fn is_local_uri_or_path(value: &str) -> bool {
+pub(crate) fn is_local_uri_or_path(value: &str) -> bool {
     let trimmed = value.trim();
     (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://")) || !trimmed.contains("://")
 }
@@ -85,6 +85,76 @@ pub fn data_file_paths_match(a: &str, b: &str) -> bool {
         return pa == pb;
     }
     false
+}
+
+/// Deletes a local file by `file://` URI or path. Succeeds if the file is already absent.
+/// Rejects empty URIs. Callers handling untrusted paths must enforce directory confinement.
+pub fn delete_local_file(uri: &str) -> Result<(), IngestionError> {
+    if uri.trim().is_empty() {
+        return Err(IngestionError::ParseFailed(
+            "Cannot delete empty local file URI".to_string(),
+        ));
+    }
+    let path = file_uri_to_local_path(uri).map_err(IngestionError::ParseFailed)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(IngestionError::ParseFailed(format!(
+            "Failed to delete local file {:?}: {}",
+            path, e
+        ))),
+    }
+}
+
+/// Atomically replaces `dest_uri` with `staged_uri` using `std::fs::rename`.
+/// Requires both paths to reside on the same filesystem (`EXDEV` fails) and rejects symlinks.
+pub fn atomic_replace_local_file(staged_uri: &str, dest_uri: &str) -> Result<(), IngestionError> {
+    if staged_uri.trim().is_empty() || dest_uri.trim().is_empty() {
+        return Err(IngestionError::ParseFailed(
+            "Staged and destination local file URIs must be non-empty".to_string(),
+        ));
+    }
+    let staged = file_uri_to_local_path(staged_uri).map_err(IngestionError::ParseFailed)?;
+    let dest = file_uri_to_local_path(dest_uri).map_err(IngestionError::ParseFailed)?;
+    if staged == dest {
+        return Err(IngestionError::ParseFailed(format!(
+            "Refusing to replace {:?} with itself",
+            dest
+        )));
+    }
+    let meta = std::fs::symlink_metadata(&staged).map_err(|e| {
+        IngestionError::ParseFailed(format!("Failed to stat staged file {:?}: {}", staged, e))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(IngestionError::ParseFailed(format!(
+            "Staged path {:?} must be a regular non-symlink file",
+            staged
+        )));
+    }
+    if let Ok(dest_meta) = std::fs::symlink_metadata(&dest)
+        && dest_meta.is_dir()
+    {
+        return Err(IngestionError::ParseFailed(format!(
+            "Destination path {:?} is a directory",
+            dest
+        )));
+    }
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            IngestionError::ParseFailed(format!(
+                "Failed to create destination directory {:?}: {}",
+                parent, e
+            ))
+        })?;
+    }
+    std::fs::rename(&staged, &dest).map_err(|e| {
+        IngestionError::ParseFailed(format!(
+            "Failed to atomically replace {:?} with {:?}: {}",
+            dest, staged, e
+        ))
+    })
 }
 
 pub struct LocalFileProvider;
@@ -197,5 +267,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{:?}", err).contains("Invalid byte range"));
+    }
+
+    #[test]
+    fn test_atomic_replace_and_delete_local_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged.tmp");
+        let dest = dir.path().join("nested/final.parquet");
+        std::fs::write(&staged, b"new-bytes").unwrap();
+
+        let staged_uri = format!("file://{}", staged.display());
+        let dest_uri = format!("file://{}", dest.display());
+
+        atomic_replace_local_file(&staged_uri, &dest_uri).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-bytes");
+
+        delete_local_file(&dest_uri).unwrap();
+        assert!(!dest.exists());
+        // Deleting an already-absent file is idempotent.
+        delete_local_file(&dest_uri).unwrap();
     }
 }

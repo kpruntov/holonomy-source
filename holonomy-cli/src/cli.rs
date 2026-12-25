@@ -12,7 +12,9 @@
 // @trace TASK-085
 // Command Line Interface for Holonomy
 
-use crate::formatter::{extract_columns, format_ascii_table};
+use crate::formatter::{
+    extract_columns, format_ascii_table, format_erasure_report, format_key_boundary_report,
+};
 use clap::{Parser, Subcommand};
 use holonomy_core::policy::manifest::{
     EncryptionBlock, PolicyEnvelope, PolicyManifest, PrincipalPolicy,
@@ -48,6 +50,19 @@ pub enum AuthFlowArg {
     Auto,
     Browser,
     Device,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormatArg {
+    Table,
+    Json,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyMaterialFormatArg {
+    Auto,
+    Holonomy,
+    Pkmt1,
 }
 
 #[derive(Subcommand)]
@@ -174,6 +189,47 @@ pub enum Commands {
         /// Write the generated policy JSON to the specified file
         #[arg(short = 'o', long = "output")]
         output: Option<String>,
+
+        /// Inspect encryption key boundaries (metadata only, zero KMS calls)
+        #[arg(long = "keys", conflicts_with_all = ["generate_contract", "output"])]
+        keys: bool,
+
+        /// Output format for --keys reports
+        #[arg(long = "format", value_enum, default_value_t = OutputFormatArg::Table)]
+        format: OutputFormatArg,
+    },
+    /// Verify cryptographic erasure after external KMS key retirement (zero plaintext returned)
+    #[command(name = "verify-erasure", after_long_help = STORAGE_ENV_HELP)]
+    VerifyErasure {
+        /// Target Parquet file or directory prefix URI
+        target_uri: String,
+        /// Mandatory business purpose for compliance audit attribution
+        #[arg(long = "purpose")]
+        purpose: String,
+        /// Optional master_key_id filter for mixed-key datasets
+        #[arg(long = "key-id")]
+        key_id: Option<String>,
+        /// Output format
+        #[arg(long = "format", value_enum, default_value_t = OutputFormatArg::Table)]
+        format: OutputFormatArg,
+    },
+    /// Optionally re-encrypt protected Parquet files in volatile memory under the active primary key
+    #[command(after_long_help = STORAGE_ENV_HELP)]
+    Reencrypt {
+        /// Source Parquet file or directory prefix URI
+        target_uri: String,
+        /// Explicit destination file or directory URI (required unless --in-place is set)
+        #[arg(short = 'o', long = "out", conflicts_with = "in_place")]
+        out: Option<String>,
+        /// Replace source files safely in place (atomic local rename / verified remote swap)
+        #[arg(long = "in-place", conflicts_with = "out")]
+        in_place: bool,
+        /// Mandatory business purpose for compliance audit attribution
+        #[arg(long = "purpose")]
+        purpose: String,
+        /// Key material format emitted on re-encrypted outputs
+        #[arg(long = "key-material-format", value_enum, default_value_t = KeyMaterialFormatArg::Auto)]
+        key_material_format: KeyMaterialFormatArg,
     },
     /// Manage master policies
     Policy {
@@ -630,25 +686,39 @@ where
             target_uri,
             generate_contract,
             output,
+            keys,
+            format,
         } => {
             let mut target = target_uri.clone();
             let reqwest_client = reqwest::Client::new();
             let config = holonomy_core::config::resolver::get_config();
+            let s3_client = build_cli_s3_client_if_needed(config, &[&target]).await;
 
-            let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-            if !config.storage.endpoint.is_empty() {
-                loader = loader.endpoint_url(&config.storage.endpoint);
+            if keys {
+                match holonomy_core::schema::key_boundaries::inspect_key_boundaries(
+                    s3_client.as_ref(),
+                    Some(&reqwest_client),
+                    &target,
+                )
+                .await
+                {
+                    Ok(reports) => {
+                        match format_key_boundary_report(&reports, format == OutputFormatArg::Json)
+                        {
+                            Ok(rendered) => println!("{}", rendered),
+                            Err(e) => {
+                                eprintln!("Error formatting key boundary report: {}", e);
+                                process::exit(1);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Error inspecting key boundaries: {}", e);
+                        process::exit(1);
+                    }
+                }
+                return;
             }
-            if !config.storage.region.is_empty() {
-                loader = loader.region(aws_config::Region::new(config.storage.region.clone()));
-            } else if target.starts_with("r2://") {
-                loader = loader.region(aws_config::Region::new("auto"));
-            }
-            let aws_config = loader.load().await;
-            let s3_config = aws_sdk_s3::config::Builder::from(&aws_config)
-                .force_path_style(true)
-                .build();
-            let s3_client = aws_sdk_s3::Client::from_conf(s3_config);
 
             let endpoint_override = if !config.storage.endpoint.is_empty() {
                 Some(config.storage.endpoint.as_str())
@@ -702,7 +772,7 @@ where
                 }
             }
 
-            match fetch_parquet_metadata(Some(&s3_client), Some(&reqwest_client), &target).await {
+            match fetch_parquet_metadata(s3_client.as_ref(), Some(&reqwest_client), &target).await {
                 Ok(metadata) => {
                     let columns = extract_columns(&metadata);
 
@@ -731,6 +801,188 @@ where
                 }
             }
         }
+        Commands::VerifyErasure {
+            target_uri,
+            purpose,
+            key_id,
+            format,
+        } => {
+            let config = holonomy_core::config::resolver::get_config();
+            let state = match holonomy_core::runtime::build_kms_audit_state_async(config).await {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Error initializing KMS/audit state: {}", e);
+                    process::exit(1);
+                }
+            };
+            let user_ctx = match holonomy_core::runtime::resolve_caller_context(
+                None,
+                Some(&target_uri),
+                config,
+            )
+            .await
+            {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    eprintln!("Error resolving caller identity: {}", e);
+                    process::exit(1);
+                }
+            };
+            let reqwest_client = reqwest::Client::new();
+            let s3_client = build_cli_s3_client_if_needed(config, &[&target_uri]).await;
+            let result = holonomy_core::schema::verify_erasure::verify_post_erasure_unavailability(
+                s3_client.as_ref(),
+                Some(&reqwest_client),
+                &state.crypto_manager,
+                &state.audit_buffer,
+                &user_ctx,
+                &target_uri,
+                &purpose,
+                key_id.as_deref(),
+            )
+            .await;
+            if let Err(flush_err) = state.flush_audit() {
+                eprintln!("WARNING: Failed to flush audit sink: {}", flush_err);
+            }
+            match result {
+                Ok(report) => {
+                    match format_erasure_report(&report, format == OutputFormatArg::Json) {
+                        Ok(rendered) => println!("{}", rendered),
+                        Err(e) => {
+                            eprintln!("Error formatting erasure report: {}", e);
+                            process::exit(1);
+                        }
+                    }
+                    if !report.passed {
+                        process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error running verify-erasure: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        Commands::Reencrypt {
+            target_uri,
+            out,
+            in_place,
+            purpose,
+            key_material_format,
+        } => {
+            let config = holonomy_core::config::resolver::get_config();
+            let reqwest_client = reqwest::Client::new();
+            let s3_uris: Vec<&str> = match out.as_deref() {
+                Some(o) => vec![target_uri.as_str(), o],
+                None => vec![target_uri.as_str()],
+            };
+            let s3_client = build_cli_s3_client_if_needed(config, &s3_uris).await;
+            let user_ctx = match holonomy_core::runtime::resolve_caller_context(
+                None,
+                Some(&target_uri),
+                config,
+            )
+            .await
+            {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    eprintln!("Error resolving caller identity: {}", e);
+                    process::exit(1);
+                }
+            };
+            let out_fmt = match key_material_format {
+                KeyMaterialFormatArg::Auto => {
+                    holonomy_core::manager::reencrypt::OutputKeyMaterialFormat::Auto
+                }
+                KeyMaterialFormatArg::Holonomy => {
+                    holonomy_core::manager::reencrypt::OutputKeyMaterialFormat::Holonomy
+                }
+                KeyMaterialFormatArg::Pkmt1 => {
+                    holonomy_core::manager::reencrypt::OutputKeyMaterialFormat::Pkmt1
+                }
+            };
+            let has_r2_uri = s3_uris
+                .iter()
+                .any(|u| extract_object_scheme(u) == Some("r2://"));
+            let opts = holonomy_core::manager::reencrypt::ReencryptOptions {
+                target_uri: target_uri.clone(),
+                output_uri: out,
+                in_place,
+                purpose,
+                key_material_format: out_fmt,
+            };
+            let storage_region = if config.storage.region.is_empty() {
+                if has_r2_uri { Some("auto") } else { None }
+            } else {
+                Some(config.storage.region.as_str())
+            };
+            let res = if !config.policy.central_bucket.trim().is_empty() {
+                match holonomy_core::runtime::build_engine_state_async(config).await {
+                    Ok(state) => {
+                        let ctx = holonomy_core::manager::reencrypt::ReencryptContext {
+                            s3_client: s3_client.as_ref(),
+                            reqwest_client: Some(&reqwest_client),
+                            crypto_manager: &state.crypto_manager,
+                            policy_manager: Some(&state.policy_manager),
+                            audit_buffer: &state.audit_buffer,
+                            user_ctx: &user_ctx,
+                            default_kms_key_id: state.default_kms_key_id.as_deref(),
+                            kms_key_aliases: &state.kms_key_aliases,
+                            storage_endpoint: state.storage_endpoint.as_deref(),
+                            storage_region,
+                            is_mock_kms: state.is_mock_kms(),
+                            is_mock_auth: state.is_mock_auth(),
+                        };
+                        let r =
+                            holonomy_core::manager::reencrypt::reencrypt_dataset(&ctx, &opts).await;
+                        if let Err(flush_err) = state.flush_audit() {
+                            eprintln!("WARNING: Failed to flush audit sink: {}", flush_err);
+                        }
+                        r
+                    }
+                    Err(e) => Err(format!("Error initializing engine state: {}", e)),
+                }
+            } else {
+                match holonomy_core::runtime::build_kms_audit_state_async(config).await {
+                    Ok(state) => {
+                        let ctx = holonomy_core::manager::reencrypt::ReencryptContext {
+                            s3_client: s3_client.as_ref(),
+                            reqwest_client: Some(&reqwest_client),
+                            crypto_manager: &state.crypto_manager,
+                            policy_manager: None,
+                            audit_buffer: &state.audit_buffer,
+                            user_ctx: &user_ctx,
+                            default_kms_key_id: state.default_kms_key_id.as_deref(),
+                            kms_key_aliases: &config.kms.key_aliases,
+                            storage_endpoint: state.storage_endpoint.as_deref(),
+                            storage_region,
+                            is_mock_kms: state.kms_provider_name == "mock",
+                            is_mock_auth: state.auth_provider == "mock",
+                        };
+                        let r =
+                            holonomy_core::manager::reencrypt::reencrypt_dataset(&ctx, &opts).await;
+                        if let Err(flush_err) = state.flush_audit() {
+                            eprintln!("WARNING: Failed to flush audit sink: {}", flush_err);
+                        }
+                        r
+                    }
+                    Err(e) => Err(format!("Error initializing KMS/audit state: {}", e)),
+                }
+            };
+            match res {
+                Ok(summary) => match serde_json::to_string_pretty(&summary) {
+                    Ok(rendered) => println!("{}", rendered),
+                    Err(e) => {
+                        eprintln!("Error serializing reencrypt summary: {}", e);
+                        process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error running reencrypt: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
         Commands::Contract { command } => match command {
             ContractCommands::Publish {
                 target_uri,
@@ -745,6 +997,42 @@ where
             },
         },
     }
+}
+
+async fn build_cli_s3_client(
+    config: &holonomy_core::config::resolver::ResolvedConfiguration,
+    target: &str,
+) -> aws_sdk_s3::Client {
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    if !config.storage.endpoint.is_empty() {
+        loader = loader.endpoint_url(&config.storage.endpoint);
+    }
+    if !config.storage.region.is_empty() {
+        loader = loader.region(aws_config::Region::new(config.storage.region.clone()));
+    } else if extract_object_scheme(target) == Some("r2://") {
+        loader = loader.region(aws_config::Region::new("auto"));
+    }
+    let aws_config = loader.load().await;
+    let s3_config = aws_sdk_s3::config::Builder::from(&aws_config)
+        .force_path_style(true)
+        .build();
+    aws_sdk_s3::Client::from_conf(s3_config)
+}
+
+async fn build_cli_s3_client_if_needed(
+    config: &holonomy_core::config::resolver::ResolvedConfiguration,
+    uris: &[&str],
+) -> Option<aws_sdk_s3::Client> {
+    let remote_uri = uris
+        .iter()
+        .copied()
+        .find(|u| extract_object_scheme(u) == Some("r2://"))
+        .or_else(|| {
+            uris.iter()
+                .copied()
+                .find(|u| extract_object_scheme(u).is_some())
+        })?;
+    Some(build_cli_s3_client(config, remote_uri).await)
 }
 
 fn extract_object_scheme(uri: &str) -> Option<&'static str> {
@@ -894,20 +1182,8 @@ pub async fn perform_policy_publish(
     }
 
     let scheme = scheme.unwrap_or("s3://");
-    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-    if !config.storage.endpoint.is_empty() {
-        loader = loader.endpoint_url(&config.storage.endpoint);
-    }
-    if !config.storage.region.is_empty() {
-        loader = loader.region(aws_config::Region::new(config.storage.region.clone()));
-    } else if scheme == "r2://" {
-        loader = loader.region(aws_config::Region::new("auto"));
-    }
-    let aws_cfg = loader.load().await;
-    let s3_cfg = aws_sdk_s3::config::Builder::from(&aws_cfg)
-        .force_path_style(true)
-        .build();
-    let client = aws_sdk_s3::Client::from_conf(s3_cfg);
+    let target_for_client = format!("{}{}", scheme, resolved_bucket);
+    let client = build_cli_s3_client(config, &target_for_client).await;
 
     client
         .put_object()

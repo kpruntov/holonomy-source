@@ -12,9 +12,13 @@ use crate::crypto::pkmt1::KeyMaterialFormat;
 use crate::crypto::pme_encrypt::{PmeEncryptor, S3MultipartUploader, StorageUploader, StreamItem};
 use crate::linter::validator::{DataContract, LinterError, Validator};
 use crate::local_kms::mock_guard::guard_mock_target;
+use crate::manager::channel_writer::{
+    ChannelWriter, ChunkedStreamSink, STREAMING_CHUNK_SIZE, STREAMING_ROW_GROUP_ROWS,
+};
 use crate::manager::crypto_manager::CryptoManager;
 use crate::manager::governance_manager::GovernanceManager;
 use crate::manager::policy_manager::{PolicyManager, TableEncryptionMode};
+use crate::manager::sidecar::{SidecarKeyEntry, SidecarMetadata};
 use crate::table::field_mapping::embed_parquet_field_ids;
 use crate::table::scan_task::{IcebergTableWriteRequest, WrittenTableDataFile};
 use arrow::array::RecordBatchReader;
@@ -23,62 +27,8 @@ use chrono::Utc;
 use parquet::arrow::ArrowWriter;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use thiserror::Error;
-
-// @trace TASK-039
-struct ChannelWriter {
-    buffer: Vec<u8>,
-    chunk_size: usize,
-    tx: tokio::sync::mpsc::Sender<StreamItem>,
-    has_failed: bool,
-    failed_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-    bytes_written: Arc<AtomicU64>,
-}
-
-impl std::io::Write for ChannelWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.buffer.extend_from_slice(buf);
-        self.bytes_written
-            .fetch_add(buf.len() as u64, Ordering::Relaxed);
-        while self.buffer.len() >= self.chunk_size {
-            let remaining = self.buffer.split_off(self.chunk_size);
-            let chunk = std::mem::replace(&mut self.buffer, remaining);
-            if self.tx.blocking_send(StreamItem::Data(chunk)).is_err() {
-                self.has_failed = true;
-                return Err(std::io::Error::other("Channel closed"));
-            }
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        // Defer partial chunk flushing until `ChannelWriter::drop` after `ArrowWriter::close`,
-        // preventing undersized (< 5 MiB) non-final multipart S3 uploads during `flush()`.
-        Ok(())
-    }
-}
-
-impl ChannelWriter {
-    fn flush_final(&mut self) {
-        let externally_failed = self
-            .failed_flag
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Relaxed));
-        if !self.buffer.is_empty() && !self.has_failed && !externally_failed {
-            let chunk = std::mem::take(&mut self.buffer);
-            if self.tx.blocking_send(StreamItem::Data(chunk)).is_err() {
-                self.has_failed = true;
-            }
-        }
-    }
-}
-
-impl Drop for ChannelWriter {
-    fn drop(&mut self) {
-        self.flush_final();
-    }
-}
 
 #[derive(Error, Debug)]
 pub enum WriteError {
@@ -104,6 +54,138 @@ pub enum WriteError {
     AuditFailed,
     #[error("Parquet serialization error: {0}")]
     SerializationError(String),
+}
+
+struct PreparedWritePlan {
+    validator: Validator,
+    valid_purpose: String,
+    user_hash: String,
+    trust_level: IdentityTrustLevel,
+    props: parquet::file::properties::WriterProperties,
+    sidecar_entries: Vec<SidecarKeyEntry>,
+    needs_mock_guard: bool,
+}
+
+/// Stateful bounded-memory streaming write session backed by `ChannelWriter::spawn_streaming`.
+/// Emits `_holonomy_keys.json` sidecar and `Action::Write` audit record strictly on clean `close()`.
+pub struct StreamingWriteSession {
+    target: String,
+    validator: Validator,
+    channel_writer: Option<ChannelWriter>,
+    uploader: Arc<dyn StorageUploader>,
+    audit_buffer: Arc<AuditRingBuffer>,
+    user_hash: String,
+    trust_level: IdentityTrustLevel,
+    purpose: String,
+    sidecar_entries: Vec<SidecarKeyEntry>,
+    sidecar_uri: Option<String>,
+    sidecar_deks: Arc<dashmap::DashMap<String, SidecarMetadata>>,
+    aborted: bool,
+}
+
+impl StreamingWriteSession {
+    async fn abort_in_place(&mut self) {
+        self.aborted = true;
+        if let Some(writer) = self.channel_writer.take() {
+            writer.abort_and_join().await;
+        }
+    }
+
+    /// Validates and streams one `RecordBatch`. On lint or send error, deterministically aborts
+    /// and awaits background upload cleanup before returning `Err`.
+    pub async fn write_batch(&mut self, batch: RecordBatch) -> Result<(), WriteError> {
+        if self.aborted {
+            return Err(WriteError::UploadFailed(
+                "Writer aborted after a previous error and cannot accept further batches"
+                    .to_string(),
+            ));
+        }
+        let lint_errors = self.validator.validate(&batch);
+        if !lint_errors.is_empty() {
+            self.abort_in_place().await;
+            return Err(WriteError::LintFailed(lint_errors));
+        }
+        let send_res = match self.channel_writer.as_mut() {
+            Some(writer) => writer.send(batch).await,
+            None => Err("Writer channel is already closed".to_string()),
+        };
+        if let Err(err) = send_res {
+            self.abort_in_place().await;
+            return Err(WriteError::UploadFailed(err));
+        }
+        Ok(())
+    }
+
+    /// Aborts the stream and awaits cleanup of multipart uploads / local temp files.
+    pub async fn abort(mut self) {
+        self.abort_in_place().await;
+    }
+
+    /// Finalizes the Parquet stream, uploads `_holonomy_keys.json` if encrypted, and emits audit.
+    pub async fn close(mut self) -> Result<u64, WriteError> {
+        if self.aborted {
+            return Err(WriteError::UploadFailed(
+                "Writer aborted after a previous error".to_string(),
+            ));
+        }
+        let writer = self
+            .channel_writer
+            .take()
+            .ok_or_else(|| WriteError::UploadFailed("Writer already closed".to_string()))?;
+        let bytes = writer.finish().await.map_err(WriteError::UploadFailed)?;
+
+        if !self.sidecar_entries.is_empty()
+            && let Some(ref sidecar_uri) = self.sidecar_uri
+        {
+            // Merge into existing in-process / local directory sidecar so multiple sequential
+            // writers in the same directory do not drop earlier writers' entries.
+            let mut merged = self
+                .sidecar_deks
+                .get(sidecar_uri)
+                .map(|r| r.value().clone())
+                .unwrap_or_default();
+            if merged.keys.is_empty()
+                && crate::ingestion::local_file_provider::is_local_uri_or_path(sidecar_uri)
+                && let Ok(path) =
+                    crate::ingestion::local_file_provider::file_uri_to_local_path(sidecar_uri)
+                && let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(existing) = serde_json::from_str::<SidecarMetadata>(&raw)
+            {
+                merged = existing;
+            }
+            for entry in std::mem::take(&mut self.sidecar_entries) {
+                if !merged.keys.contains(&entry) {
+                    merged.keys.push(entry);
+                }
+            }
+            let json = serde_json::to_vec(&merged)
+                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            tx.send(StreamItem::Data(json)).await.map_err(|e| {
+                WriteError::UploadFailed(format!("Sidecar upload channel closed: {}", e))
+            })?;
+            tx.send(StreamItem::Success).await.map_err(|e| {
+                WriteError::UploadFailed(format!("Sidecar upload channel closed: {}", e))
+            })?;
+            self.uploader
+                .upload_stream(sidecar_uri, rx)
+                .await
+                .map_err(|e| WriteError::UploadFailed(format!("Sidecar upload failed: {:?}", e)))?;
+            self.sidecar_deks.insert(sidecar_uri.clone(), merged);
+        }
+
+        self.audit_buffer.push(AuditEvent {
+            timestamp: Utc::now(),
+            user_hash: self.user_hash,
+            trust_level: self.trust_level,
+            file_signature: self.target,
+            accessed_columns: None,
+            business_purpose: self.purpose,
+            action: Action::Write,
+        });
+
+        Ok(bytes)
+    }
 }
 
 pub struct WriteOrchestrator {
@@ -190,39 +272,42 @@ impl WriteOrchestrator {
             .unwrap_or(&[])
     }
 
+    fn needs_mock_guard(&self, user_ctx: &UserContext) -> bool {
+        self.is_mock_kms
+            || self.is_mock_auth
+            || self.crypto_manager.requires_target_uri_guard()
+            || user_ctx.trust_level == IdentityTrustLevel::Mock
+    }
+
     fn enforce_mock_guard_if_active(
         &self,
         user_ctx: &UserContext,
         target_uri: &str,
         effective_endpoint: Option<&str>,
     ) -> Result<(), WriteError> {
-        if self.is_mock_kms
-            || self.is_mock_auth
-            || self.crypto_manager.requires_target_uri_guard()
-            || user_ctx.trust_level == IdentityTrustLevel::Mock
-        {
+        if self.needs_mock_guard(user_ctx) {
             guard_mock_target(Some(target_uri), effective_endpoint, "Write")
                 .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
         }
         Ok(())
     }
 
-    // @trace TASK-057
-    pub async fn write(
+    async fn prepare_write_plan(
         &self,
         batch: &RecordBatch,
         target: &str,
         purpose: Option<&str>,
         user_ctx: &UserContext,
         explicit_contract_json: Option<&str>,
-    ) -> Result<(), WriteError> {
+        max_row_group_row_count: Option<usize>,
+    ) -> Result<PreparedWritePlan, WriteError> {
         let user_hash = user_ctx.identity();
         let valid_purpose = match purpose {
-            Some(p) if !p.trim().is_empty() => p.trim(),
+            Some(p) if !p.trim().is_empty() => p.trim().to_string(),
             _ => return Err(WriteError::MissingPurpose),
         };
 
-        // Step 2 & 3: Validate (Hierarchical Contract Resolution: Registry > explicit > local fallback)
+        // Hierarchical Contract Resolution: Registry > explicit > local fallback
         let contract_str = if let Some(canonical) = self.governance_manager.resolve_contract(target)
         {
             canonical
@@ -242,25 +327,18 @@ impl WriteOrchestrator {
             return Err(WriteError::LintFailed(lint_errors));
         }
 
-        // Fetch the effective policy
-        let discovered_policies = self
-            .policy_manager
-            .discover_policies(target)
-            .map_err(|e| WriteError::EncryptionFailed(format!("Policy discovery failed: {}", e)))?;
         let merged_policy = self
             .policy_manager
-            .merge_layers(&discovered_policies)
-            .map_err(|e| WriteError::EncryptionFailed(format!("Policy merge failed: {}", e)))?;
+            .resolve_cached_policy_stack(target)
+            .map_err(|e| WriteError::EncryptionFailed(format!("Policy discovery failed: {}", e)))?;
 
-        // Enforce credential purpose & TTL bounds identically on writes and reads.
         GovernanceManager::check_credential_constraints(
             user_ctx,
             &merged_policy,
-            Some(valid_purpose),
+            Some(&valid_purpose),
         )
         .map_err(|e| WriteError::AccessDenied(e.to_string()))?;
 
-        // @trace TASK-071
         let mut columns_to_encrypt = self
             .policy_manager
             .resolve_columns_to_encrypt(&validator.contract, &merged_policy);
@@ -272,12 +350,7 @@ impl WriteOrchestrator {
 
         self.enforce_mock_guard_if_active(user_ctx, target, self.storage_endpoint.as_deref())?;
 
-        let partition_root = if let Some(idx) = target.rfind('/') {
-            target[..idx].trim_end_matches('/')
-        } else {
-            target.trim_end_matches('/')
-        };
-
+        let mut sidecar_entries = Vec::new();
         let mut props_builder = if should_encrypt {
             let footer_key_id = PolicyManager::resolve_footer_key_id(
                 &merged_policy,
@@ -290,7 +363,7 @@ impl WriteOrchestrator {
             let footer_dek = PmeEncryptor::generate_or_get_dek_for_format_with_target(
                 &self.crypto_manager,
                 validator.contract.name.as_str(),
-                valid_purpose,
+                &valid_purpose,
                 "__footer__",
                 &user_hash,
                 KeyMaterialFormat::Holonomy,
@@ -317,7 +390,7 @@ impl WriteOrchestrator {
                 let col_dek = PmeEncryptor::generate_or_get_dek_for_format_with_target(
                     &self.crypto_manager,
                     validator.contract.name.as_str(),
-                    valid_purpose,
+                    &valid_purpose,
                     col,
                     &user_hash,
                     KeyMaterialFormat::Holonomy,
@@ -333,9 +406,7 @@ impl WriteOrchestrator {
                 }
             }
 
-            use crate::manager::sidecar::SidecarKeyEntry;
             use base64::Engine;
-
             let make_aad = |col_name: &str| {
                 let mut aad = std::collections::BTreeMap::new();
                 aad.insert("tool".to_string(), "holonomy".to_string());
@@ -344,17 +415,16 @@ impl WriteOrchestrator {
                 aad
             };
 
-            let mut keys_to_append = vec![SidecarKeyEntry {
-                purpose: valid_purpose.to_string(),
+            sidecar_entries.push(SidecarKeyEntry {
+                purpose: valid_purpose.clone(),
                 column: "__footer__".to_string(),
                 wrapped_dek: base64::engine::general_purpose::STANDARD.encode(&footer_dek.wrapped),
                 master_key_id: footer_key_id.clone(),
                 aad: Some(make_aad("__footer__")),
-            }];
-
+            });
             for (col, dek) in &wrapped_column_deks {
-                keys_to_append.push(SidecarKeyEntry {
-                    purpose: valid_purpose.to_string(),
+                sidecar_entries.push(SidecarKeyEntry {
+                    purpose: valid_purpose.clone(),
                     column: col.clone(),
                     wrapped_dek: base64::engine::general_purpose::STANDARD.encode(dek),
                     master_key_id: column_master_key_ids
@@ -365,19 +435,7 @@ impl WriteOrchestrator {
                 });
             }
 
-            {
-                let mut sidecar = self
-                    .sidecar_deks
-                    .entry(partition_root.to_string())
-                    .or_default();
-                for key in keys_to_append {
-                    if !sidecar.keys.contains(&key) {
-                        sidecar.keys.push(key);
-                    }
-                }
-            }
-
-            let encryptor = PmeEncryptor::new(
+            let mut encryptor = PmeEncryptor::new(
                 validator.contract.name.clone(),
                 footer_dek.plaintext,
                 footer_dek.wrapped,
@@ -386,50 +444,185 @@ impl WriteOrchestrator {
             )
             .with_master_key_id(footer_key_id)
             .with_column_master_key_ids(column_master_key_ids);
+            if let Some(max_rows) = max_row_group_row_count {
+                encryptor = encryptor.with_max_row_group_row_count(Some(max_rows));
+            }
             encryptor.get_writer_properties_builder()
         } else {
-            parquet::file::properties::WriterProperties::builder()
-                .set_writer_version(parquet::file::properties::WriterVersion::PARQUET_2_0)
+            let mut b = parquet::file::properties::WriterProperties::builder()
+                .set_writer_version(parquet::file::properties::WriterVersion::PARQUET_2_0);
+            if let Some(max_rows) = max_row_group_row_count {
+                b = b.set_max_row_group_row_count(Some(max_rows));
+            }
+            b
         };
 
-        // Extract semantic tags from DataContract and inject into KeyValue metadata
         let kv_metadata = Self::build_tags_kv_metadata(&validator.contract);
-
         if !kv_metadata.is_empty() {
             props_builder = props_builder.set_key_value_metadata(Some(kv_metadata));
         }
 
-        let props = props_builder.build();
+        Ok(PreparedWritePlan {
+            validator,
+            valid_purpose,
+            user_hash,
+            trust_level: user_ctx.trust_level,
+            props: props_builder.build(),
+            sidecar_entries,
+            needs_mock_guard: self.needs_mock_guard(user_ctx),
+        })
+    }
+
+    /// Validates `first_batch`, resolves policy/contract/DEKs, and opens a bounded-memory
+    /// streaming write session flushing `STREAMING_ROW_GROUP_ROWS`-row groups in exact
+    /// `STREAMING_CHUNK_SIZE` (`8 MiB`) multipart chunks.
+    pub async fn open_streaming_write(
+        &self,
+        first_batch: &RecordBatch,
+        target: &str,
+        target_key: &str,
+        purpose: Option<&str>,
+        user_ctx: &UserContext,
+        explicit_contract_json: Option<&str>,
+    ) -> Result<StreamingWriteSession, WriteError> {
+        let plan = self
+            .prepare_write_plan(
+                first_batch,
+                target,
+                purpose,
+                user_ctx,
+                explicit_contract_json,
+                Some(STREAMING_ROW_GROUP_ROWS),
+            )
+            .await?;
+
+        let sidecar_uri = if !plan.sidecar_entries.is_empty() {
+            let uri = crate::schema::key_boundaries::sidecar_uri_for_parquet(target);
+            if let Some(ref s_uri) = uri
+                && plan.needs_mock_guard
+            {
+                guard_mock_target(
+                    Some(s_uri),
+                    self.storage_endpoint.as_deref(),
+                    "WriteSidecar",
+                )
+                .map_err(|e| WriteError::EncryptionFailed(e.to_string()))?;
+            }
+            uri
+        } else {
+            None
+        };
+
+        let mut channel_writer = ChannelWriter::spawn_streaming(
+            first_batch.schema(),
+            Some(plan.props),
+            self.uploader.clone(),
+            target_key.to_string(),
+            STREAMING_CHUNK_SIZE,
+        );
+        if let Err(err) = channel_writer.send(first_batch.clone()).await {
+            channel_writer.abort_and_join().await;
+            return Err(WriteError::UploadFailed(err));
+        }
+
+        Ok(StreamingWriteSession {
+            target: target.to_string(),
+            validator: plan.validator,
+            channel_writer: Some(channel_writer),
+            uploader: self.uploader.clone(),
+            audit_buffer: self.audit_buffer.clone(),
+            user_hash: plan.user_hash,
+            trust_level: plan.trust_level,
+            purpose: plan.valid_purpose,
+            sidecar_entries: plan.sidecar_entries,
+            sidecar_uri,
+            sidecar_deks: self.sidecar_deks.clone(),
+            aborted: false,
+        })
+    }
+
+    // @trace TASK-057
+    pub async fn write(
+        &self,
+        batch: &RecordBatch,
+        target: &str,
+        purpose: Option<&str>,
+        user_ctx: &UserContext,
+        explicit_contract_json: Option<&str>,
+    ) -> Result<(), WriteError> {
+        let plan = self
+            .prepare_write_plan(
+                batch,
+                target,
+                purpose,
+                user_ctx,
+                explicit_contract_json,
+                None,
+            )
+            .await?;
+
+        if !plan.sidecar_entries.is_empty() {
+            let partition_root = if let Some(idx) = target.rfind('/') {
+                target[..idx].trim_end_matches('/')
+            } else {
+                target.trim_end_matches('/')
+            };
+            let mut sidecar = self
+                .sidecar_deks
+                .entry(partition_root.to_string())
+                .or_default();
+            for key in plan.sidecar_entries {
+                if !sidecar.keys.contains(&key) {
+                    sidecar.keys.push(key);
+                }
+            }
+        }
+
+        let props = plan.props;
 
         // Step 5 & 7: Serialize DataFrame to Arrow Buffer and stream to S3 (Zero-Copy)
         // @trace TASK-039
         let (tx, rx) = tokio::sync::mpsc::channel(10);
-        let chunk_size = 5 * 1024 * 1024; // 5MB minimum for S3 multipart
+        let chunk_size = STREAMING_CHUNK_SIZE;
         let bytes_written = Arc::new(AtomicU64::new(0));
         let bytes_written_clone = bytes_written.clone();
+        let aborted_flag = Arc::new(AtomicBool::new(false));
+        let aborted_flag_clone = aborted_flag.clone();
+        let tail_send_failed = Arc::new(AtomicBool::new(false));
+        let tail_send_failed_clone = tail_send_failed.clone();
 
         let batch_clone = batch.clone();
         let schema_clone = batch.schema();
 
         let tx_clone = tx.clone();
         let write_task = tokio::task::spawn_blocking(move || {
-            let writer_sink = ChannelWriter {
-                buffer: Vec::with_capacity(chunk_size),
+            let writer_sink = ChunkedStreamSink::new(
                 chunk_size,
-                tx: tx_clone.clone(),
-                has_failed: false,
-                failed_flag: None,
-                bytes_written: bytes_written_clone,
-            };
+                tx_clone.clone(),
+                aborted_flag_clone.clone(),
+                tail_send_failed_clone.clone(),
+                bytes_written_clone,
+            );
 
-            let mut writer = ArrowWriter::try_new(writer_sink, schema_clone, Some(props))
-                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
-            writer
-                .write(&batch_clone)
-                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
-            writer
-                .close()
-                .map_err(|e| WriteError::SerializationError(e.to_string()))?;
+            let mut writer =
+                ArrowWriter::try_new(writer_sink, schema_clone, Some(props)).map_err(|e| {
+                    aborted_flag_clone.store(true, Ordering::Release);
+                    WriteError::SerializationError(e.to_string())
+                })?;
+            writer.write(&batch_clone).map_err(|e| {
+                aborted_flag_clone.store(true, Ordering::Release);
+                WriteError::SerializationError(e.to_string())
+            })?;
+            writer.close().map_err(|e| {
+                aborted_flag_clone.store(true, Ordering::Release);
+                WriteError::SerializationError(e.to_string())
+            })?;
+
+            if tail_send_failed_clone.load(Ordering::Acquire) {
+                return Err(WriteError::UploadFailed(
+                    "Upload stream closed while flushing tail chunk".to_string(),
+                ));
+            }
 
             // Explicitly signal success to the upload task
             let _ = tx_clone.blocking_send(StreamItem::Success);
@@ -437,31 +630,26 @@ impl WriteOrchestrator {
             Ok::<(), WriteError>(())
         });
 
-        // Step 8: Record write audit event *before* remote side effect
-        let event = AuditEvent {
-            timestamp: Utc::now(),
-            user_hash,
-            trust_level: user_ctx.trust_level,
-            file_signature: target.to_string(),
-            accessed_columns: None,
-            business_purpose: valid_purpose.to_string(),
-            action: Action::Write,
-        };
-
-        self.audit_buffer.push(event);
-
-        // Step 7: Upload encrypted payload to S3
-        let target_copy = target.to_string();
-
-        // We must drop our end of `tx` so the channel closes if the write_task panics
+        // Drop our end of `tx` so the channel closes if the write_task panics.
         drop(tx);
 
+        let target_copy = target.to_string();
         let upload_future = self.uploader.upload_stream(&target_copy, rx);
-
         let (upload_res, write_res) = tokio::join!(upload_future, write_task);
 
-        write_res.map_err(|_| WriteError::SerializationError("Task panicked".to_string()))??;
+        // Surface upload errors before secondary "upload channel closed" serializer errors.
         upload_res.map_err(|e| WriteError::UploadFailed(format!("{:#?}", e)))?;
+        write_res.map_err(|_| WriteError::SerializationError("Task panicked".to_string()))??;
+
+        self.audit_buffer.push(AuditEvent {
+            timestamp: Utc::now(),
+            user_hash: plan.user_hash,
+            trust_level: plan.trust_level,
+            file_signature: target_copy,
+            accessed_columns: None,
+            business_purpose: plan.valid_purpose,
+            action: Action::Write,
+        });
 
         Ok(())
     }
@@ -746,29 +934,30 @@ impl WriteOrchestrator {
         let props = props_builder.build();
 
         let (tx, rx) = tokio::sync::mpsc::channel(10);
-        let chunk_size = 5 * 1024 * 1024;
+        let chunk_size = STREAMING_CHUNK_SIZE;
         let bytes_written = Arc::new(AtomicU64::new(0));
         let bytes_written_clone = bytes_written.clone();
         let rows_written = Arc::new(AtomicU64::new(0));
         let rows_written_clone = rows_written.clone();
-        let stream_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream_failed = Arc::new(AtomicBool::new(false));
         let stream_failed_clone = stream_failed.clone();
+        let tail_send_failed = Arc::new(AtomicBool::new(false));
+        let tail_send_failed_clone = tail_send_failed.clone();
 
         let schema_clone = annotated_schema.clone();
         let tx_clone = tx.clone();
         let write_task = tokio::task::spawn_blocking(move || {
-            let writer_sink = ChannelWriter {
-                buffer: Vec::with_capacity(chunk_size),
+            let writer_sink = ChunkedStreamSink::new(
                 chunk_size,
-                tx: tx_clone.clone(),
-                has_failed: false,
-                failed_flag: Some(stream_failed_clone.clone()),
-                bytes_written: bytes_written_clone,
-            };
+                tx_clone.clone(),
+                stream_failed_clone.clone(),
+                tail_send_failed_clone.clone(),
+                bytes_written_clone,
+            );
 
             let mut writer = ArrowWriter::try_new(writer_sink, schema_clone.clone(), Some(props))
                 .map_err(|e| {
-                stream_failed_clone.store(true, Ordering::Relaxed);
+                stream_failed_clone.store(true, Ordering::Release);
                 WriteError::SerializationError(e.to_string())
             })?;
 
@@ -777,11 +966,11 @@ impl WriteOrchestrator {
                 let annotated =
                     RecordBatch::try_new(schema_clone.clone(), raw_batch.columns().to_vec())
                         .map_err(|e| {
-                            stream_failed_clone.store(true, Ordering::Relaxed);
+                            stream_failed_clone.store(true, Ordering::Release);
                             WriteError::SerializationError(e.to_string())
                         })?;
                 writer.write(&annotated).map_err(|e| {
-                    stream_failed_clone.store(true, Ordering::Relaxed);
+                    stream_failed_clone.store(true, Ordering::Release);
                     WriteError::SerializationError(e.to_string())
                 })
             };
@@ -790,7 +979,7 @@ impl WriteOrchestrator {
 
             for next in reader {
                 let batch = next.map_err(|e| {
-                    stream_failed_clone.store(true, Ordering::Relaxed);
+                    stream_failed_clone.store(true, Ordering::Release);
                     WriteError::SerializationError(e.to_string())
                 })?;
                 if batch.num_rows() == 0 {
@@ -798,16 +987,22 @@ impl WriteOrchestrator {
                 }
                 let batch_errors = validator.validate(&batch);
                 if !batch_errors.is_empty() {
-                    stream_failed_clone.store(true, Ordering::Relaxed);
+                    stream_failed_clone.store(true, Ordering::Release);
                     return Err(WriteError::LintFailed(batch_errors));
                 }
                 write_annotated(batch)?;
             }
 
             writer.close().map_err(|e| {
-                stream_failed_clone.store(true, Ordering::Relaxed);
+                stream_failed_clone.store(true, Ordering::Release);
                 WriteError::SerializationError(e.to_string())
             })?;
+
+            if tail_send_failed_clone.load(Ordering::Acquire) {
+                return Err(WriteError::UploadFailed(
+                    "Upload stream closed while flushing tail chunk".to_string(),
+                ));
+            }
 
             let _ = tx_clone.blocking_send(StreamItem::Success);
             Ok::<(), WriteError>(())
@@ -826,8 +1021,14 @@ impl WriteOrchestrator {
             tokio::join!(self.uploader.upload_stream(&object_key, rx), write_task)
         };
 
-        write_res.map_err(|_| WriteError::SerializationError("Task panicked".to_string()))??;
+        let write_outcome =
+            write_res.map_err(|_| WriteError::SerializationError("Task panicked".to_string()))?;
+        if let Err(err @ WriteError::LintFailed(_)) = write_outcome {
+            return Err(err);
+        }
+        // Surface upload errors before secondary "upload channel closed" serializer errors.
         upload_res.map_err(|e| WriteError::UploadFailed(format!("{:#?}", e)))?;
+        write_outcome?;
 
         let event = AuditEvent {
             timestamp: Utc::now(),
