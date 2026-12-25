@@ -1,17 +1,24 @@
 <div align="center">
   <h1>Holonomy</h1>
-  <p><strong>Client-side data minimization for Parquet in Python</strong></p>
+  <p><strong>Client-side data minimization for Parquet and Apache Iceberg in Python</strong></p>
 
   <a href="https://pypi.org/project/holonomy/"><img alt="PyPI" src="https://img.shields.io/pypi/v/holonomy" /></a>
   <a href="https://github.com/kpruntov/holonomy-source/blob/main/LICENSE"><img alt="License: BSL-1.1" src="https://img.shields.io/badge/License-BSL--1.1-blue.svg" /></a>
   <a href="https://kpruntov.github.io/holonomy-source/"><img alt="Docs" src="https://img.shields.io/badge/docs-read-green.svg" /></a>
 </div>
 
-Holonomy is a library for reading and writing encrypted Parquet files with per-role, per-purpose visibility rules. Instead of duplicating tables for every team or routing queries through a proxy, each Python process fetches only the columns KMS allows and masks or filters the rest in memory.
+Holonomy lets you store sensitive Parquet and Apache Iceberg data once and give each team only the view their role and purpose allow. It runs right inside your Python process—decrypting permitted columns, masking or filtering the rest in memory, and handing Arrow data straight to Polars, DuckDB, or PyArrow with no proxy servers.
 
-KMS is the hard security boundary; in-process masking and telemetry are pragmatic guardrails for trusted teams, not adversarial isolation against a compromised local machine. See [Security & Trust Boundaries](https://github.com/kpruntov/holonomy-source/blob/main/docs/trust_boundaries.md) for the exact threat model.
+Your key manager (KMS) is the hard security boundary; in-memory masking and audit logs are practical guardrails for trusted teams, not adversarial isolation against a compromised local machine. See [Security & Trust Boundaries](https://github.com/kpruntov/holonomy-source/blob/main/docs/trust_boundaries.md) for the exact threat model.
 
-![Holonomy Demo](Holonomy_demo.gif)
+## What's New in v0.4
+
+- **Partitioned Iceberg writes** across all 7 standard transforms, with atomic overwrites and reused keys to keep KMS costs low.
+- **Streaming `holonomy.Writer`** with bounded memory and automatic cleanup when a write stops early.
+- **Built-in policy & key caching** with configurable TTLs and `holonomy.kms_stats()` to track KMS calls.
+- **Key lifecycle CLI**: `holonomy inspect --keys`, `holonomy verify-erasure`, and optional `holonomy reencrypt`.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
 **Supported Stack:**
 - **KMS:** AWS KMS, GCP KMS, HashiCorp Vault (experimental), self-managed `keyfile`/`env`, write-only `age` X25519, guardrail-only `none`, and guarded `mock` (localhost/`file:///` only).
@@ -129,6 +136,7 @@ Comprehensive documentation is available in the [`docs/`](https://github.com/kpr
 
 ### Cookbooks
 - [Apache Iceberg & Catalogs](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_iceberg_catalogs.md)
+- [Arrow Flight & Edge Streaming](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_arrow_flight.md)
 - [Pseudonymization for Analytics](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_pseudonymization.md)
 - [Purpose-Based Access Control](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_purpose_based_access.md)
 - [Crypto-Shredding & Data Retention](https://github.com/kpruntov/holonomy-source/blob/main/docs/cookbook_data_retention.md)
@@ -145,6 +153,7 @@ Comprehensive documentation is available in the [`docs/`](https://github.com/kpr
 
 ## License
 
-Holonomy is licensed under the Business Source License (BSL). The BSL is an alternative to closed source or open core licensing models. Under the BSL, the source code is always publicly available. Non-production use of the code is always free, and the licensor can also make an Additional Use Grant allowing limited production use. On a specified Change Date, the BSL license converts into a standard open source license. 
+Holonomy is licensed under the [Business Source License (BSL 1.1)](LICENSE). Source code is publicly available, non-production use (development, testing, and proof-of-concepts) is free for everyone, and every release converts automatically to **MIT** after 4 years (`v0.4.1` converts on **2030-12-31**).
 
-For Holonomy, the Change Date is 2029-01-01, at which point the license converts to MIT. Our Additional Use Grant permits you to use the Licensed Work for development, testing, and internal production on unlimited nodes. See the [LICENSE](LICENSE) file for full details and commercial exceptions.
+- **Free internal production:** Entities (including Affiliates) with **fewer than 15 employees and contractors** AND **under EUR 2,000,000 in gross annual revenue** (regardless of external funding raised).
+- **Commercial license:** Required for internal production at larger organizations (`15+` people or `EUR 2,000,000+` annual revenue), hosted/managed services, and embedding in commercial products distributed to third parties. Contact [license@holonomy.eu](mailto:license@holonomy.eu).

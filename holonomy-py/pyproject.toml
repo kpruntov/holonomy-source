@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "holonomy"
-version = "0.4.0"
+version = "0.4.1"
 description = "Python SDK bridge for Holonomy"
 requires-python = ">=3.10"
 readme = "../README.md"
@@ -21,6 +21,12 @@ dependencies = [
 [tool.maturin]
 python-source = "python"
 module-name = "holonomy._holonomy"
+
+[project.urls]
+Homepage = "https://kpruntov.github.io/holonomy-source/"
+Documentation = "https://kpruntov.github.io/holonomy-source/"
+Repository = "https://github.com/kpruntov/holonomy-source"
+Changelog = "https://github.com/kpruntov/holonomy-source/blob/main/CHANGELOG.md"
 
 [project.scripts]
 holonomy = "holonomy.cli:main"

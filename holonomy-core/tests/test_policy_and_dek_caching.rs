@@ -145,19 +145,28 @@ cache_ttl_secs = 120
     );
     assert_eq!(zero_hours.policy.cache_ttl_secs, 0);
 
+    struct EnvCleanupGuard(&'static str);
+    impl Drop for EnvCleanupGuard {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var(self.0);
+            }
+        }
+    }
+
     // Invalid env vars fail closed.
     unsafe {
         std::env::set_var("HOLONOMY_POLICY_CACHE_TTL_SECS", "not_a_number");
     }
+    let policy_guard = EnvCleanupGuard("HOLONOMY_POLICY_CACHE_TTL_SECS");
     assert!(validate_cache_ttl_env_vars().is_err());
+    drop(policy_guard);
     unsafe {
-        std::env::remove_var("HOLONOMY_POLICY_CACHE_TTL_SECS");
         std::env::set_var("HOLONOMY_DEK_CACHE_TTL_SECS", "-5");
     }
+    let dek_guard = EnvCleanupGuard("HOLONOMY_DEK_CACHE_TTL_SECS");
     assert!(validate_cache_ttl_env_vars().is_err());
-    unsafe {
-        std::env::remove_var("HOLONOMY_DEK_CACHE_TTL_SECS");
-    }
+    drop(dek_guard);
     assert!(validate_cache_ttl_env_vars().is_ok());
 }
 
@@ -398,6 +407,7 @@ async fn test_probe_key_unavailability_clears_cache_and_distinguishes_errors() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_build_kms_audit_state_works_without_policy_bucket() {
     let cfg = resolve_configuration(
         Some(Configuration {

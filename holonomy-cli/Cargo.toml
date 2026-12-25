@@ -1,6 +1,6 @@
 [package]
 name = "holonomy-cli"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Holonomy CLI for schema inspection, contract publishing, policy signing, and authentication"
 license-file = "../LICENSE"
@@ -8,12 +8,12 @@ license-file = "../LICENSE"
 [dependencies]
 clap = { version = "4.6.1", features = ["derive"] }
 hex = "0.4.3"
-holonomy-core = { version = "0.4.0", path = "../holonomy-core" }
+holonomy-core = { version = "0.4.1", path = "../holonomy-core" }
 tokio = { version = "1.52.3", features = ["full"] }
 parquet = "59.0.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2", "macos-system-configuration", "json"] }
 serde_json = "1.0.150"
-aws-config = { version = "1.8.18", default-features = false, features = ["behavior-version-latest", "client-hyper", "rt-tokio"] }
+aws-config = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "client-hyper", "rt-tokio"] }
 aws-sdk-s3 = { version = "1.137.0", default-features = false, features = ["rt-tokio"] }
 dotenvy = "0.15.7"
 thiserror = "1.0"

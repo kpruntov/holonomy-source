@@ -307,6 +307,7 @@ async fn test_age_write_only_and_keyfile_fallback_migration() {
     );
 
     // 2. Switch primary KMS to write-only `age` + read-only `keyfile` fallback
+    #[allow(deprecated)]
     let identity = age::x25519::Identity::generate();
     let recipient_str = identity.to_public().to_string();
     let age_key_id = format!("age://{}", recipient_str);
@@ -569,8 +570,11 @@ async fn test_bare_age_key_id_multi_alias_and_0644_recipient_file() {
         r#"{"version":"1.0","principals":{},"encryption":{"required_tags":["pii"]}}"#,
     );
 
-    let id1 = age::x25519::Identity::generate();
-    let id2 = age::x25519::Identity::generate();
+    #[allow(deprecated)]
+    let (id1, id2) = (
+        age::x25519::Identity::generate(),
+        age::x25519::Identity::generate(),
+    );
     let rec1 = id1.to_public().to_string();
     let rec2 = id2.to_public().to_string();
 

@@ -163,6 +163,7 @@ async fn test_keyfile_env_provider() {
 async fn test_age_write_only_sealing_and_aad_verification() {
     use age::secrecy::ExposeSecret;
 
+    #[allow(deprecated)]
     let identity = age::x25519::Identity::generate();
     let recipient_str = identity.to_public().to_string();
     let identity_str = identity.to_string().expose_secret().to_string();
@@ -324,8 +325,11 @@ async fn test_adversarial_local_kms_and_mock_guard_oracles() {
     }
 
     // 3. Age rejects mock ciphertext, wrong master_key_id, and wrong identity
-    let id1 = age::x25519::Identity::generate();
-    let id2 = age::x25519::Identity::generate();
+    #[allow(deprecated)]
+    let (id1, id2) = (
+        age::x25519::Identity::generate(),
+        age::x25519::Identity::generate(),
+    );
     let writer = AgeSealKmsAdapter::new("age://k1".to_string())
         .with_recipient_str("age://k1", &id1.to_public().to_string())
         .unwrap();

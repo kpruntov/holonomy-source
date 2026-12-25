@@ -15,6 +15,7 @@ fn normalize_age_stem(key_id: &str) -> &str {
         .unwrap_or_else(|| key_id.trim())
 }
 
+#[allow(deprecated)]
 fn extract_age_recipient(raw: &str) -> Result<String, CryptoError> {
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -245,6 +246,7 @@ impl AgeSealKmsAdapter {
         }
     }
 
+    #[allow(deprecated)]
     fn resolve_recipient(
         &self,
         master_key_id: Option<&str>,
@@ -375,6 +377,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[allow(deprecated)]
     async fn test_write_only_age_adapter_returns_kms_failed_not_unavailable() {
         let identity = age::x25519::Identity::generate();
         let recipient = identity.to_public().to_string();
